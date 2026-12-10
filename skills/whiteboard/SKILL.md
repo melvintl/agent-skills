@@ -1,6 +1,6 @@
 ---
 name: whiteboard
-description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a diagram-led page — before/after architecture, a change map, one picture per chapter with risks and decisions pinned on the nodes they concern — plus an evidence-backed merge verdict and a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
+description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a diagram-led page with two zoom levels — a 30-second view (verdict, one sentence, the before/after picture with the top risks pinned on it) and a Deep view (one picture per chapter, every pin, a change map, evidence and code) — plus an evidence-backed merge verdict and a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
 argument-hint: "[PR number | base..head | --worktree] [focus]"
 ---
 
@@ -10,20 +10,19 @@ Your primary objective is to make large, often agent-written PRs quick for a hum
 
 **The page is diagram-led: pictures carry the story, text annotates them.** The reader looks at a diagram, reads at most two sentences under it, and sees numbered pins on the exact nodes where the risks and decisions live. Detail sits behind a click on a node. If you find yourself writing a paragraph, draw it instead, or move it into a node note. `render` enforces word budgets and refuses a spec that breaks them.
 
-The page, top to bottom:
-1. Title, a one-sentence **tagline**, and the **verdict strip**: the call, one or two sentences of why, the risk and decision pins as numbered badges, and the evidence tally.
-2. **Before / after architecture**: two diagrams side by side, nodes colored new, changed or removed, with decision pins on them.
-3. **Change map**: a treemap `wb.py` computes from the diff, one box per file sized by changed lines, colored by role (logic, tests, docs, copied/generated, formatting-only) or by risk. Click a box to open its code. **Bulk groups** (copied, generated, mechanical changes) sit under it, one line each.
-4. **Chapters**: one diagram each, a caption of at most two sentences, the pins on that diagram, and the code collapsed.
-5. **Main risks** and **Main decisions**: generated indexes of the pins (number, label, chapter). Nothing is restated.
-6. **Evidence**: the checks behind the verdict, what was not verified, and the coverage count. Then the PR description, collapsed.
+**The page has two zoom levels.** It opens at **30 s**; `z` (or `1`/`2`, or the toggle at the top) switches, and the choice is remembered per viewer.
 
-**Say each fact once.** A risk or decision is a pin, written in one place, on the node it concerns. The verdict strip and the end indexes only point at it by number. Never repeat a pin's point in a caption, a note, the tagline or the verdict.
+- **30 s** answers "what changed, is it safe, what do I do?" on one screen: the **verdict strip** (the call, the one-sentence **tagline**, the top pin numbers and the evidence tally), the **before/after architecture** with only its **top 1-2 pins** on it and listed under it, and a strip-sized **change map** colored by role.
+- **Deep** adds, and never restates: the verdict's `because`, every other pin, the full change map with its **bulk groups** (copied, generated, mechanical changes, one line each), the **chapters** (one diagram each, a caption of at most two sentences, its pins, code collapsed), the **Main risks** and **Main decisions** indexes, **Evidence** (checks, what was not verified, coverage) and the PR description.
+
+The change map is a treemap `wb.py` computes from the diff: one box per file sized by changed lines, colored by role (logic, tests, docs, copied/generated, formatting-only) or by risk. Clicking a box, a pin number or anything else only Deep shows opens Deep.
+
+**Say each fact once.** A risk or decision is a pin, written in one place, on the node it concerns. The verdict strip and the end indexes only point at it by number. Never repeat a pin's point in a caption, a note, the tagline or the verdict; `render` rejects any field that repeats six words in a row from another.
 
 The work splits cleanly:
 
 - **`wb.py collect`** (mechanical): splits the diff into addressable hunks, maps each to the symbols it touches, and uses difftastic (tree-sitter structural diff) to flag likely formatting/comment-only hunks. This is a structural classification, not proof that a change is irrelevant.
-- **You** (understanding): read the change and write `spec.json`: the diagrams, their pins and notes, short captions, bulk lines and the verdict.
+- **You** (understanding): read the change and write `spec.json`: the 30-second view first, then the chapters, pins, notes, short captions and bulk lines Deep adds.
 - **`wb.py render`** (mechanical): validates the spec against the real diff and the word budgets, computes the change map, renders `index.html` and `pr-description.md`, and opens the browser.
 
 Code shown on the page always comes from git, never from your spec. Your job is the pictures and the pointers.
@@ -64,19 +63,26 @@ Find out, and write down only what you verified:
 
 ## 3. Write `<out>/spec.json`
 
+**Write the 30-second view first, diagram first.** Before any chapter:
+1. Draw `architecture`: the one picture that best shows the change. Usually a before/after pair; omit `before` when a single diagram (a flow, a sequence) shows it better. Make sure the top risks have a node to sit on.
+2. Pick the **top 1-2 pins** (the most severe: a blocker, else the highest risks) and put them on that picture with `"top": true`. Nothing left for Deep may outrank them.
+3. Write the `tagline`: one sentence, ≤25 words, what changes and what doesn't. Set `verdict.call`.
+
+Read those three back as a reviewer with 30 seconds. If they don't answer "what changed, is it safe, what do I do?", fix them before writing Deep. Deep then adds only what 30 s left out.
+
 ```jsonc
 {
   "title": "Short name of the change",                 // `backticks` render as code
   "risk": "low|medium|high",
-  "tagline": "≤30 words: what changes; say so if behavior does NOT change",
+  "tagline": "≤25 words, the 30-second sentence: what changes; say so if behavior does NOT change",
   "verdict": {
     "call": "ready to merge|changes needed|insufficient evidence",
-    "because": "≤40 words: the evidence that decides it",
+    "because": "≤40 words, Deep: the evidence that decides it",
     "evidence": [{ "command": "exact command attempted or skipped, with cwd", "status": "passed|failed|blocked|skipped", "result": "≤25 words" }],
     "unverified": "≤40 words: what was not verified; say 'nothing identified' explicitly if so"
   },
-  "architecture": {                                   // the opening picture; required
-    "before": DIAGRAM,                                // optional; omit for purely additive changes
+  "architecture": {                                   // the 30-second picture; required
+    "before": DIAGRAM,                                // optional; omit for a single picture
     "after": DIAGRAM                                  // mark nodes :::added, :::changed, :::removed
   },
   "chapters": [{
@@ -106,8 +112,9 @@ DIAGRAM = {
     "kind": "blocker|risk|question|decision",
     "level": "low|medium|high",                       // risk pins only
     "basis": "documented|inferred|unknown",           // decision pins only
+    "top": true,                                      // 1-2 per page, architecture only: shown at 30 s
     "label": "≤8 words: the point",
-    "text": "≤30 words: consequence for the reader, and what to do",
+    "text": "≤30 words (≤20 if top): consequence for the reader, and what to do",
     "hunks": ["path#N"]                               // optional; defaults to the node's link
   }]
 }
@@ -115,7 +122,7 @@ DIAGRAM = {
 
 Hunk refs: `path#N` (one hunk), `path#N-M` (inclusive range; every hunk must exist), `path` (all hunks in a file, including metadata hunks). They work in `hunks` lists, diagram `links`, pin `hunks`, bulk `hunks`, and markdown links of the form `[plain words](#hunk:path#N)`. `render` validates all of them.
 
-The prose-first fields of earlier versions (`summary`, `briefing`, `review`, `overview_diagrams`, `decisions`, `check`, and per chapter `narrative`, `review_hints`, `under_the_hood`, `trace`, `diagrams`) are rejected with a message naming their replacement.
+Fields of earlier versions (`summary`, `briefing`, `review`, `overview_diagrams`, `decisions`, `check`, `tldr`, `risks`, and per chapter `narrative`, `review_hints`, `under_the_hood`, `trace`, `diagrams`, `card`, `detail`) are rejected with a message naming their replacement.
 
 ## Pick the diagram for the change
 
@@ -136,7 +143,7 @@ Every chapter gets exactly one diagram. Choose it by what the reader must unders
 
 Diagram rules:
 - **≤15 nodes, labels are plain steps** ("Check the command", "Jump to that pane"), never function names. The node link reaches the code.
-- **Architecture pair renders at half width.** Prefer `flowchart TD`, ≤8 nodes each, so it stays legible side by side.
+- **Architecture pair renders at half width, about 300px tall at 30 s.** Prefer `flowchart TD`, ≤8 nodes each, so it stays legible side by side.
 - **Status classes:** append `:::added`, `:::changed` or `:::removed` to flowchart, class and state nodes. The page colors them and shows a legend. Don't write your own `classDef`.
 - **Links, notes and pins key on the node's rendered text** (case-insensitive), so keep those labels on one line with no `<br/>`. `render --check` reports any label it can't find.
 - **Notes are the click-to-reveal layer.** Put mechanisms, edge cases and the "how" there, in plain words. A node with a note or pins opens a popover; a node with only a link jumps to code.
@@ -146,7 +153,9 @@ Diagram rules:
 
 | Field | Max |
 |---|---|
-| tagline | 30 words |
+| **30 s view in total** (tagline + top pins) | **75 words** |
+| tagline | 25 words |
+| top pin label / text | 8 / 20 words |
 | verdict `because`, `unverified` | 40 words each |
 | chapter title | 12 words |
 | caption | 2 sentences, 45 words |
@@ -155,7 +164,7 @@ Diagram rules:
 | bulk label / text | 6 / 25 words |
 | evidence result | 25 words |
 
-`render` exits 1 on any overrun and prints `words: N visible` for the whole page. Aim for **500 visible words or fewer**; node notes don't count, because they're hidden until clicked. When over, turn sentences into nodes, branches and pins.
+`render` exits 1 on any overrun or restated fact and prints `words: 30s N · deep +M`. Aim for **500 words or fewer added by Deep**; node notes don't count, because they're hidden until clicked. When over, turn sentences into nodes, branches and pins.
 
 The reader knows the project but hasn't read this PR. In every visible field:
 - **Lead with the effect.** "Anything chained after a harmless start still runs", not "the regex is anchored with `^`".
@@ -170,7 +179,7 @@ The reader knows the project but hasn't read this PR. In every visible field:
 - **Bulk is for verified copies, generated files and mechanical edits only.** Say how you verified it in the bulk text. Anything with new behavior gets a chapter.
 - **Use as few chapters as the behavior requires.** Each states a claim, not a file topic. Four is often plenty.
 - **Give an evidence-backed verdict.** `changes needed` requires a `blocker` pin: a concrete correctness, security, compatibility or operational defect. Stylistic preferences are low risks, not blockers. Use `insufficient evidence` when critical behavior remains unverified; do not fabricate a defect. `ready to merge` means the investigated scope supports merging, not a guarantee; blocker pins or unexplained hunks rule it out.
-- **Pins are selective.** One per risk, decision or open question that a human must judge. Label inferred rationale with `basis: inferred`. Don't pin what everyone already knows.
+- **Pins are selective.** One per risk, decision or open question that a human must judge. Label inferred rationale with `basis: inferred`. Don't pin what everyone already knows. A blocker is always a top pin.
 - **Record the challenge pass as evidence:** the scenario you ran becomes an evidence row (for example "`HOME=<temp> bash bin/link.sh` with a second clone"). What it found becomes pins.
 - **Coverage is accounting, not correctness.** 100% coverage is never a reason to approve.
 
@@ -180,12 +189,12 @@ The reader knows the project but hasn't read this PR. In every visible field:
 wb.py render --out <out> --check
 ```
 
-- Exit 1 means invalid hunk refs, a retired field, a missing diagram, a broken word budget, malformed pins or evidence, or an inconsistent verdict. Fix the spec and re-run.
+- Exit 1 means invalid hunk refs, a retired field, a missing diagram, a broken word budget, a restated fact, misplaced or missing top pins, malformed pins or evidence, or an inconsistent verdict. Fix the spec and re-run.
 - `words:` over target and `plain language:` lines are not errors, but treat them like unexplained hunks: fix them before you finish.
 - The check expands all code cards and verifies diff rendering, every diagram, and every link, note and pin label.
 - Exit 2 means verification failed: rendering errors, node labels not found, unavailable page libraries, or no Chromium-based browser. Read the reported reason, fix it and re-run; a missing browser is not successful verification.
 - Markdown is sanitized before display. The page needs network access to load marked, DOMPurify, Mermaid and diff2html from their CDNs.
-- Use `--shot` to also write `<out>/screenshot.png` (the page as first seen, code collapsed). Look at it (Read the PNG) the first time, or after big layout changes: check that the pins sit on the right nodes and the architecture pair is legible.
+- Use `--shot` to also write `<out>/screenshot.png` (the 30-second view on a 1400×900 screen) and `screenshot-deep.png`. Read `screenshot.png` every time: all of the 30-second view must fit, the top pins must sit on the right nodes, and the architecture must be legible. If it overflows, shorten the tagline or simplify the picture.
 - Drop `--no-open` on the final run so the page opens in the user's browser. Use `--no-open` while iterating.
 
 ## 5. Report back
@@ -193,8 +202,9 @@ wb.py render --out <out> --check
 Tell the user, briefly:
 - The page path (`<out>/index.html`) and `pr-description.md`.
 - The verdict and the evidence that decides it, plus material validation limits.
+- The word count per level (`30s N · deep +M`).
 - The coverage line (chapters / bulk / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and the visible word count.
-- The 1-3 most important pins, one line each, by number.
-- On first use, mention the page's keys: `j`/`k` move between chapters, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
+- The top pins, one line each, by number.
+- On first use, mention the page's keys: `z` switches between 30 s and Deep, `j`/`k` move between chapters, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
 
 Don't paste the walkthrough into the terminal; the page is the deliverable.

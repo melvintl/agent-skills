@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""whiteboard: turn a git diff into a diagram-led review page.
+"""whiteboard: turn a git diff into a diagram-led review page with two zoom levels.
 
   wb.py collect [--base REF] [--head REF | --worktree] [--repo DIR] [--out DIR]
       Parse the diff into addressable hunks, map each hunk to the symbols it
@@ -10,10 +10,11 @@
   wb.py render [--out DIR] [--no-open] [--check] [--shot]
       Validate <out>/spec.json against hunks.json (every hunk must be explained,
       in a chapter or a bulk group, or flagged as noise; every reference must
-      exist; every text field must fit its word budget), compute the change
-      map, then write index.html and pr-description.md and open the page. --check loads the page in
-      headless Chromium and reports diagram/link errors; --shot also saves
-      screenshot.png for visual review.
+      exist; every text field must fit its word budget; the 30-second tier
+      keeps to its limit; no fact is written twice), compute the change map,
+      then write index.html and pr-description.md and open the page. --check
+      loads the page in headless Chromium and reports diagram/link errors;
+      --shot also saves screenshot.png (30 s) and screenshot-deep.png.
 
 Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
@@ -431,13 +432,21 @@ JARGON_LIMIT = 5  # code terms per 100 words in visible text
 # The page is diagram-led: pictures carry the story, text annotates them.
 # Every visible text field has a word budget, and render refuses a spec that
 # breaks one. Node notes are click-to-reveal, so they get the roomiest budget.
+# Fields shown at 30 seconds (the tagline and the top pins) get tighter ones.
 BUDGET = {
-    "tagline": 30, "verdict.because": 40, "verdict.unverified": 40,
+    "tagline": 25, "top pin label": 8, "top pin text": 20,
+    "verdict.because": 40, "verdict.unverified": 40,
     "chapter title": 12, "caption": 45, "pin label": 8, "pin text": 30,
     "node note": 50, "bulk label": 6, "bulk text": 25, "evidence result": 25,
 }
 CAPTION_SENTENCES = 2
-VISIBLE_WORDS_TARGET = 500  # whole page, excluding node notes and code
+# Two zoom levels. 30 s shows the verdict, the tagline, the architecture
+# picture and its top pins; Deep adds everything else and never restates it.
+TIERS = ("30s", "deep")
+GLANCE_WORDS = 75  # hard limit: a 30-second view that needs reading has failed
+DEEP_WORDS_TARGET = 500  # words Deep adds, excluding node notes and code
+MAX_TOP_PINS = 2
+SHINGLE = 6  # this many words in a row, found in two fields, is a restated fact
 VERDICTS = ("ready to merge", "changes needed", "insufficient evidence")
 PIN_KINDS = ("blocker", "risk", "question", "decision")
 LEVELS = ("low", "medium", "high")
@@ -451,11 +460,14 @@ RETIRED = {
     "summary": "tagline", "briefing": "architecture (before/after diagrams)",
     "review": "verdict", "overview_diagrams": "architecture",
     "decisions": "decision pins on diagram nodes", "check": "risk pins on diagram nodes",
+    "tldr": "tagline, verdict.call and architecture (the 30-second tier)",
+    "risks": "risk pins on diagram nodes; mark the top ones \"top\": true",
 }
 RETIRED_CHAPTER = {
     "narrative": "caption (2 sentences) and node notes", "summary": "caption",
     "review_hints": "pins", "under_the_hood": "node notes", "trace": "a sequenceDiagram",
     "diagrams": "diagram (exactly one)", "risk_note": "pins",
+    "card": "title", "detail": "caption and node notes",
 }
 
 
@@ -493,34 +505,41 @@ def spec_diagrams(spec):
 
 
 def visible_fields(spec):
-    """(where, budget key, text) for every prose field shown on the page."""
+    """(tier, where, budget key, text) for every prose field shown on the page,
+    the 30-second tier first."""
     verdict = spec.get("verdict") if isinstance(spec.get("verdict"), dict) else {}
-    yield "tagline", "tagline", spec.get("tagline")
-    yield "verdict.because", "verdict.because", verdict.get("because")
-    yield "verdict.unverified", "verdict.unverified", verdict.get("unverified")
+    yield "30s", "tagline", "tagline", spec.get("tagline")
+    pins = [(where, i, p) for where, d in spec_diagrams(spec)
+            for i, p in enumerate(d.get("pins") or []) if isinstance(p, dict)]
+    for where, i, p in pins:
+        if p.get("top") is True:
+            yield "30s", f"{where} pin {i + 1} label", "top pin label", p.get("label")
+            yield "30s", f"{where} pin {i + 1} text", "top pin text", p.get("text")
+    yield "deep", "verdict.because", "verdict.because", verdict.get("because")
+    yield "deep", "verdict.unverified", "verdict.unverified", verdict.get("unverified")
     for i, e in enumerate(verdict.get("evidence") or []):
         if isinstance(e, dict):
-            yield f"evidence {i + 1} result", "evidence result", e.get("result")
+            yield "deep", f"evidence {i + 1} result", "evidence result", e.get("result")
     for i, b in enumerate(spec.get("bulk") or []):
         if isinstance(b, dict):
-            yield f"bulk {i + 1} label", "bulk label", b.get("label")
-            yield f"bulk {i + 1} text", "bulk text", b.get("text")
+            yield "deep", f"bulk {i + 1} label", "bulk label", b.get("label")
+            yield "deep", f"bulk {i + 1} text", "bulk text", b.get("text")
     for ch in spec.get("chapters") or []:
         if isinstance(ch, dict):
-            yield f"chapter {ch.get('id')!r} title", "chapter title", ch.get("title")
-            yield f"chapter {ch.get('id')!r} caption", "caption", ch.get("caption")
+            yield "deep", f"chapter {ch.get('id')!r} title", "chapter title", ch.get("title")
+            yield "deep", f"chapter {ch.get('id')!r} caption", "caption", ch.get("caption")
     for where, d in spec_diagrams(spec):
         for label, note in (d.get("notes") or {}).items() if isinstance(d.get("notes"), dict) else ():
-            yield f"{where} note {label!r}", "node note", note
-        for i, p in enumerate(d.get("pins") or []):
-            if isinstance(p, dict):
-                yield f"{where} pin {i + 1} label", "pin label", p.get("label")
-                yield f"{where} pin {i + 1} text", "pin text", p.get("text")
+            yield "deep", f"{where} note {label!r}", "node note", note
+    for where, i, p in pins:
+        if p.get("top") is not True:
+            yield "deep", f"{where} pin {i + 1} label", "pin label", p.get("label")
+            yield "deep", f"{where} pin {i + 1} text", "pin text", p.get("text")
 
 
 def plain_language_report(spec):
     """Visible fields that read like code."""
-    for where, _, text in visible_fields(spec):
+    for _, where, _, text in visible_fields(spec):
         if not isinstance(text, str):
             continue
         d, count = code_density(text)
@@ -529,15 +548,67 @@ def plain_language_report(spec):
 
 
 def word_count(spec):
-    """(visible words, words behind click-to-reveal node notes)."""
-    shown = hidden = 0
-    for _, key, text in visible_fields(spec):
+    """Words each zoom level shows, plus those behind click-to-reveal node notes.
+    Deep counts only what it adds to the 30-second view."""
+    counts = {"30s": 0, "deep": 0, "notes": 0}
+    for tier, _, key, text in visible_fields(spec):
         if isinstance(text, str):
-            if key == "node note":
-                hidden += words(text)
-            else:
-                shown += words(text)
-    return shown, hidden
+            counts["notes" if key == "node note" else tier] += words(text)
+    return counts
+
+
+def shingles(text):
+    text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text)
+    tokens = re.findall(r"[a-z0-9']+", text.lower())
+    return {" ".join(tokens[i:i + SHINGLE]) for i in range(len(tokens) - SHINGLE + 1)}
+
+
+def repetition_errors(spec):
+    """Each fact is written once. Deep adds to the 30-second view; a pin, note
+    or caption that restates another field is refused."""
+    seen, errors = {}, []
+    for tier, where, _, text in visible_fields(spec):
+        if not isinstance(text, str):
+            continue
+        own = shingles(text)
+        clash = next((s for s in sorted(own) if s in seen and seen[s][1] != where), None)
+        if clash:
+            first_tier, first = seen[clash]
+            hint = ("Deep adds to the 30-second view and never restates it"
+                    if first_tier != tier else "say it once, where it belongs")
+            errors.append(f"repeat: {where} restates {first} (\"{clash} …\"); {hint}")
+        for s in own:
+            seen.setdefault(s, (tier, where))
+    return errors
+
+
+def top_pin_errors(spec):
+    """The 30-second view shows 1-2 top pins on the architecture picture, and
+    nothing hidden behind Deep may outrank them."""
+    pins = [(where, p) for where, d in spec_diagrams(spec) for p in d.get("pins") or [] if isinstance(p, dict)]
+    errors = [f"{where}: \"top\" must be true or absent" for where, p in pins if p.get("top") not in (None, True)]
+    top = [(where, p) for where, p in pins if p.get("top") is True]
+    if len(top) > MAX_TOP_PINS:
+        errors.append(f"{len(top)} top pins; the 30-second view shows at most {MAX_TOP_PINS}")
+    for where, p in top:
+        if not where.startswith("architecture."):
+            errors.append(f"{where}: top pin {p.get('label')!r} must sit on the architecture picture, "
+                          "the only diagram shown at 30 seconds; add a node for it there")
+    if pins and not top:
+        errors.append("mark the 1-2 pins that matter most \"top\": true; they are the 30-second view's only pins")
+    elif top:
+        worst = min(pin_rank(p) for _, p in top)
+        for where, p in pins:
+            if p.get("top") is not True and pin_rank(p) < worst:
+                errors.append(f"{where}: pin {p.get('label')!r} outranks every top pin; "
+                              "the 30-second view must show the most severe pins")
+    return errors
+
+
+def pin_rank(p):
+    """Severity order, most severe first; matches the page's PIN_ORDER."""
+    key = p.get("level") if p.get("kind") == "risk" else p.get("kind")
+    return {"blocker": 0, "high": 1, "medium": 2, "question": 3, "low": 4, "decision": 5}.get(key, 6)
 
 
 def diagram_errors(where, d):
@@ -641,25 +712,35 @@ def spec_errors(spec):
         if is_text(ch.get("caption")) and sentences(ch["caption"]) > CAPTION_SENTENCES:
             errors.append(f"{at}: caption has {sentences(ch['caption'])} sentences; "
                           f"keep {CAPTION_SENTENCES} and move the rest into node notes")
-    for where, key, text in visible_fields(spec):
+    for tier, where, key, text in visible_fields(spec):
         if isinstance(text, str) and words(text) > BUDGET[key]:
-            errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]}); "
+            errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]} at {tier}); "
                           f"cut it, or move detail into a node note")
-    return errors
+    if errors:
+        return errors
+    glance = word_count(spec)["30s"]
+    if glance > GLANCE_WORDS:
+        errors.append(f"budget: the 30-second view has {glance} words (max {GLANCE_WORDS}); "
+                      "shorten the tagline or the top pins")
+    return errors + top_pin_errors(spec) + repetition_errors(spec)
 
 
 def collect_pins(spec):
-    """Number every pin in page order. Pins are the single home of each risk
-    and decision; the end-of-page lists only index them."""
+    """Number every pin: the top pins first, as the 30-second view shows them,
+    then the rest in page order. Pins are the single home of each risk and
+    decision; the end-of-page lists only index them."""
     pins = []
     for where, d in spec_diagrams(spec):
         links = {k.strip().lower(): v for k, v in (d.get("links") or {}).items()}
         for p in d.get("pins") or []:
-            p["n"] = len(pins) + 1
+            p["top"] = p.get("top") is True
             p["where"] = where.removeprefix("chapter ").strip("'")
             if not p.get("hunks") and links.get(p["node"].strip().lower()):
                 p["hunks"] = [links[p["node"].strip().lower()]]
             pins.append(p)
+    pins.sort(key=lambda p: not p["top"])  # stable: page order within each tier
+    for i, p in enumerate(pins):
+        p["n"] = i + 1
     return pins
 
 
@@ -804,8 +885,10 @@ def cmd_render(a):
     if errors:
         fail(errors)
 
+    counts = word_count(spec)
     page = {"meta": data["meta"], "files": data["files"], "hunks": by_id, "spec": spec,
             "noise": noise, "unexplained": unexplained, "pins": pins,
+            "tiers": {"30s": counts["30s"], "deep": counts["deep"]},
             "map": change_map(data, spec, pins, set(unexplained))}
     template = (HERE / "template.html").read_text()
     # Escape every '<': HTML script parsing also treats '<!-- <script>' specially.
@@ -821,11 +904,11 @@ def cmd_render(a):
     print(f"page: {out / 'index.html'}")
     if pr:
         print(f"pr description: {out / 'pr-description.md'}")
-    shown, hidden = word_count(spec)
-    print(f"words: {shown} visible (target {VISIBLE_WORDS_TARGET} or fewer), {hidden} behind node notes; "
-          f"{sum(1 for _ in spec_diagrams(spec))} diagrams, {len(pins)} pins")
-    if shown > VISIBLE_WORDS_TARGET:
-        print("words: over target; turn sentences into nodes, pins or notes")
+    print(f"words: 30s {counts['30s']} (max {GLANCE_WORDS}) · deep +{counts['deep']} "
+          f"(target {DEEP_WORDS_TARGET} or fewer) · {counts['notes']} behind node notes; "
+          f"{sum(1 for _ in spec_diagrams(spec))} diagrams, {len(pins)} pins ({sum(p['top'] for p in pins)} top)")
+    if counts["deep"] > DEEP_WORDS_TARGET:
+        print("words: deep over target; turn sentences into nodes, pins or notes")
     for where, n, count in plain_language_report(spec):
         print(f"plain language: {where} has {n} code terms per 100 words (aim for 5 or fewer; "
               f"say it in everyday words and let the node link reach the code)")
@@ -855,26 +938,29 @@ def find_browser():
     return None
 
 
+# One shot per zoom level, code collapsed. The 30-second view must fit one screen.
+SHOTS = (("screenshot.png", 1, 900), ("screenshot-deep.png", 2, 7000))
+
+
 def check_page(out, shot):
     """Render the page headlessly; report errors the page recorded. Returns True on failure."""
     b = find_browser()
     if not b:
         print("check: NOT VERIFIED — no Chromium-based browser found")
         return True
-    url = (out / "index.html").as_uri() + "#expand"
+    page = (out / "index.html").as_uri()
     with tempfile.TemporaryDirectory() as prof:
         base = [b, "--headless=new", "--disable-gpu", f"--user-data-dir={prof}",
                 "--virtual-time-budget=25000", "--hide-scrollbars"]
         for _ in range(2):  # one retry: CDN fetches occasionally fail in headless runs
-            r = subprocess.run(base + ["--dump-dom", url], capture_output=True, text=True, timeout=180)
+            r = subprocess.run(base + ["--dump-dom", page + "#expand"], capture_output=True, text=True, timeout=180)
             if "not loaded" not in r.stdout:
                 break
         if shot:
-            # The shot shows the page as a reader first sees it: code collapsed.
-            subprocess.run(base + ["--window-size=1400,4200", f"--screenshot={out / 'screenshot.png'}",
-                                   (out / "index.html").as_uri()],
-                           capture_output=True, text=True, timeout=180)
-            print(f"screenshot: {out / 'screenshot.png'}")
+            for name, zoom, height in SHOTS:
+                subprocess.run(base + [f"--window-size=1400,{height}", f"--screenshot={out / name}",
+                                       f"{page}#zoom={zoom}"], capture_output=True, text=True, timeout=180)
+                print(f"screenshot: {out / name}")
     m = re.search(r'<script type="application/json" id="wb-status">(.*?)</script>', r.stdout, re.S)
     if not m:
         print("check: page did not finish rendering (CDN unreachable or script error)")
@@ -899,7 +985,7 @@ def main():
     r.add_argument("--out")
     r.add_argument("--no-open", action="store_true")
     r.add_argument("--check", action="store_true", help="verify diagrams render in headless Chromium")
-    r.add_argument("--shot", action="store_true", help="--check plus save screenshot.png")
+    r.add_argument("--shot", action="store_true", help="--check plus screenshot.png (30 s) and screenshot-deep.png")
     a = p.parse_args()
     {"collect": cmd_collect, "render": cmd_render}[a.cmd](a)
 

@@ -72,7 +72,8 @@ const esc = s => String(s).replace(/[&<>"']/g,
 
 
 def spec_fixture():
-    """Smallest valid diagram-led spec: one chapter covering the fixture hunk."""
+    """Smallest valid spec: a top pin on the architecture picture (the 30-second
+    view) and one chapter, with a lesser pin, covering the fixture hunk."""
     return {
         "title": "Guard the old entry point",
         "risk": "low",
@@ -84,7 +85,10 @@ def spec_fixture():
             "unverified": "External integration behavior was not exercised.",
         },
         "architecture": {"after": {"mermaid": 'flowchart LR\n  A["Old entry point"] --> G["New guard"]:::added',
-                                   "links": {"New guard": "file#1"}}},
+                                   "links": {"New guard": "file#1"},
+                                   "pins": [{"node": "New guard", "kind": "risk", "level": "medium", "top": True,
+                                             "label": "Unsigned callers break",
+                                             "text": "Scripts that never signed requests now get refused."}]}},
         "chapters": [{
             "id": "guard", "title": "Every request meets the guard", "risk": "low",
             "caption": "Requests from the old entry point now meet the guard first.",
@@ -92,8 +96,8 @@ def spec_fixture():
                 "mermaid": 'flowchart LR\n  R["Request"] --> G["Check the guard"]',
                 "links": {"Check the guard": "file#1"},
                 "notes": {"Check the guard": "Refuses unsigned requests."},
-                "pins": [{"node": "Check the guard", "kind": "risk", "level": "medium",
-                          "label": "Unsigned callers break", "text": "Scripts that never signed requests now get refused."}],
+                "pins": [{"node": "Check the guard", "kind": "risk", "level": "low",
+                          "label": "Refused callers retry at once", "text": "Watch the error rate after deploy."}],
             },
             "hunks": ["file#1"],
         }],
@@ -143,7 +147,8 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(wb.spec_errors(spec_fixture()), [])
         _, _, stdout = render_spec(spec_fixture())
         self.assertIn("words:", stdout)
-        self.assertIn("2 diagrams, 1 pins", stdout)
+        self.assertIn("2 diagrams, 2 pins (1 top)", stdout)
+        self.assertRegex(stdout, r"words: 30s \d+ \(max 75\) · deep \+\d+")
 
     def test_retired_prose_fields_are_rejected(self):
         for key in wb.RETIRED:
@@ -179,7 +184,8 @@ class SchemaTests(unittest.TestCase):
     def test_word_budgets_are_errors(self):
         long = lambda n: " ".join(["word"] * n)
         cases = [
-            (lambda s: s.__setitem__("tagline", long(31)), "tagline"),
+            (lambda s: s.__setitem__("tagline", long(26)), "tagline"),
+            (lambda s: s["architecture"]["after"]["pins"][0].__setitem__("text", long(21)), "pin 1 text"),
             (lambda s: s["verdict"].__setitem__("because", long(41)), "verdict.because"),
             (lambda s: s["chapters"][0]["diagram"]["pins"][0].__setitem__("text", long(31)), "pin 1 text"),
             (lambda s: s["chapters"][0]["diagram"]["notes"].__setitem__("Check the guard", long(51)), "note"),
@@ -193,7 +199,10 @@ class SchemaTests(unittest.TestCase):
                 self.assertTrue(any(e.startswith("budget:") and where in e for e in errors), errors)
         # Exactly at budget is fine; link targets don't count as words.
         spec = spec_fixture()
-        spec["tagline"] = long(29) + " [here](#hunk:file#1)"
+        spec["tagline"] = long(24) + " [here](#hunk:file#1)"
+        self.assertEqual(wb.spec_errors(spec), [])
+        # A Deep pin keeps the roomier budget a top pin doesn't get.
+        spec["chapters"][0]["diagram"]["pins"][0]["text"] = " ".join(f"w{i}" for i in range(30))
         self.assertEqual(wb.spec_errors(spec), [])
 
     def test_pins_need_kind_specific_fields(self):
@@ -236,15 +245,95 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("chapter 'guard' pin 1 text", fields)
 
 
+class ZoomTests(unittest.TestCase):
+    """30 s shows the verdict, one sentence, the architecture and its top pins;
+    Deep adds the rest and never restates it."""
+
+    def top_pin(self, **change):
+        pin = {"node": "Old entry point", "kind": "risk", "level": "medium", "top": True,
+               "label": "Old callers stay unguarded", "text": "Anything that bypasses the old entry point skips the guard."}
+        return {**pin, **change}
+
+    def test_top_pins_are_one_or_two_on_the_architecture(self):
+        spec = spec_fixture()
+        spec["architecture"]["after"]["pins"].append(self.top_pin())
+        self.assertEqual(wb.spec_errors(spec), [])
+        spec["architecture"]["after"]["pins"].append(self.top_pin(label="A third top pin", text="Too many."))
+        self.assertTrue(any("at most 2" in e for e in wb.spec_errors(spec)))
+        spec = spec_fixture()
+        spec["chapters"][0]["diagram"]["pins"][0]["top"] = True
+        self.assertTrue(any("architecture picture" in e for e in wb.spec_errors(spec)))
+        spec = spec_fixture()
+        spec["architecture"]["after"]["pins"][0]["top"] = "yes"
+        self.assertTrue(any('"top" must be true' in e for e in wb.spec_errors(spec)))
+        spec = spec_fixture()
+        del spec["architecture"]["after"]["pins"][0]["top"]
+        self.assertTrue(any("mark the 1-2 pins" in e for e in wb.spec_errors(spec)))
+        spec["architecture"]["after"]["pins"] = []
+        spec["chapters"][0]["diagram"]["pins"] = []
+        self.assertEqual(wb.spec_errors(spec), [])  # no pins, nothing to mark
+
+    def test_nothing_hidden_in_deep_outranks_a_top_pin(self):
+        for kind, level, outranks in (("blocker", None, True), ("risk", "high", True),
+                                      ("risk", "medium", False), ("question", None, False)):
+            with self.subTest(kind=kind, level=level):
+                spec = spec_fixture()
+                spec["chapters"][0]["diagram"]["pins"][0].update(kind=kind, level=level)
+                errors = wb.spec_errors(spec)
+                self.assertEqual(any("outranks every top pin" in e for e in errors), outranks, errors)
+
+    def test_the_30_second_view_has_a_hard_word_limit(self):
+        spec = spec_fixture()
+        spec["tagline"] = " ".join(f"t{i}" for i in range(25))
+        spec["architecture"]["after"]["pins"][0].update(label=" ".join(f"a{i}" for i in range(8)),
+                                                        text=" ".join(f"b{i}" for i in range(20)))
+        self.assertEqual(wb.spec_errors(spec), [])  # 53 words
+        spec["architecture"]["after"]["pins"].append(self.top_pin(
+            label=" ".join(f"c{i}" for i in range(8)), text=" ".join(f"d{i}" for i in range(20))))
+        errors = wb.spec_errors(spec)
+        self.assertIn("budget: the 30-second view has 81 words (max 75); shorten the tagline or the top pins", errors)
+        rejects(self, spec)
+
+    def test_restated_facts_are_rejected(self):
+        spec = spec_fixture()
+        spec["chapters"][0]["caption"] = "As said: the old entry point now passes through the new guard."
+        errors = [e for e in wb.spec_errors(spec) if e.startswith("repeat:")]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("chapter 'guard' caption restates tagline", errors[0])
+        self.assertIn("Deep adds to the 30-second view", errors[0])
+        rejects(self, spec)
+        spec = spec_fixture()
+        spec["verdict"]["unverified"] = "Scripts that never signed requests were not run."
+        self.assertEqual(wb.spec_errors(spec), [])  # five shared words in a row is not a restatement
+        spec["chapters"][0]["diagram"]["notes"]["Check the guard"] = "Scripts that never signed requests now fail."
+        self.assertTrue(any("restates" in e for e in wb.spec_errors(spec)))
+
+    def test_each_level_shows_its_own_words(self):
+        counts = wb.word_count(spec_fixture())
+        self.assertEqual(counts["30s"], 10 + 3 + 8)  # tagline and the top pin
+        self.assertEqual(counts["notes"], 3)
+        self.assertGreater(counts["deep"], 0)
+
+    def test_page_keys_and_shots_cover_both_levels(self):
+        template = (HERE / "template.html").read_text()
+        for snippet in ('if (k === "z")', 'else if (k === "1") setZoom("glance")', 'else if (k === "2") setZoom("deep")',
+                        "<kbd>z</kbd> or <kbd>1</kbd> <kbd>2</kbd>", 'prefs.get("zoom") === "deep" ? "deep" : "glance"'):
+            self.assertIn(snippet, template)
+        self.assertNotIn("3 min", template)
+        self.assertEqual([(name, zoom) for name, zoom, _ in wb.SHOTS],
+                         [("screenshot.png", 1), ("screenshot-deep.png", 2)])
+        self.assertEqual(dict((n, h) for n, _, h in wb.SHOTS)["screenshot.png"], 900)  # one screen
+
+
 class VerdictTests(unittest.TestCase):
     def test_verdict_follows_blocker_pins_and_coverage(self):
         spec = spec_fixture()
         render_spec(spec)
-        spec["chapters"][0]["diagram"]["pins"][0].update(kind="blocker")
+        spec["architecture"]["after"]["pins"][0].update(kind="blocker")
         rejects(self, spec)  # ready to merge with a blocker
         spec["verdict"]["call"] = "changes needed"
         render_spec(spec)
-        spec["chapters"][0]["diagram"]["pins"][0].update(kind="question")
+        spec["architecture"]["after"]["pins"][0].update(kind="question")
         rejects(self, spec)  # changes needed without a blocker
         spec["verdict"]["call"] = "insufficient evidence"
         render_spec(spec)
@@ -284,16 +373,20 @@ class VerdictTests(unittest.TestCase):
 
 
 class PinAndMapTests(unittest.TestCase):
-    def test_pins_are_numbered_in_page_order_and_inherit_node_links(self):
+    def test_top_pins_are_numbered_first_then_page_order(self):
         spec = spec_fixture()
-        spec["architecture"]["after"]["pins"] = [{"node": "New guard", "kind": "decision", "basis": "inferred",
-                                                  "label": "Guard, not rewrite", "text": "Keeps the old entry point."}]
+        spec["architecture"]["after"]["pins"].insert(0, {
+            "node": "New guard", "kind": "decision", "basis": "inferred",
+            "label": "Guard, not rewrite", "text": "Keeps the old entry point."})
         restored, _, _ = render_spec(spec)
         pins = restored["pins"]
-        self.assertEqual([p["n"] for p in pins], [1, 2])
-        self.assertEqual([p["where"] for p in pins], ["architecture.after", "guard"])
+        self.assertEqual([(p["n"], p["label"], p["top"]) for p in pins],
+                         [(1, "Unsigned callers break", True), (2, "Guard, not rewrite", False),
+                          (3, "Refused callers retry at once", False)])
+        self.assertEqual([p["where"] for p in pins], ["architecture.after", "architecture.after", "guard"])
         self.assertEqual(pins[0]["hunks"], ["file#1"])  # from the node's link
-        self.assertEqual(restored["spec"]["chapters"][0]["diagram"]["pins"][0]["n"], 2)
+        self.assertEqual(restored["spec"]["chapters"][0]["diagram"]["pins"][0]["n"], 3)
+        self.assertEqual(restored["tiers"]["30s"], wb.word_count(spec_fixture())["30s"])
 
     def test_file_roles(self):
         cases = {
@@ -317,6 +410,7 @@ class PinAndMapTests(unittest.TestCase):
         spec = spec_fixture()
         spec["architecture"]["after"]["links"] = {}
         spec["chapters"][0]["diagram"]["links"] = {"Check the guard": "src/a.py#1"}
+        spec["chapters"][0]["diagram"]["pins"][0]["level"] = "medium"
         spec["chapters"][0]["hunks"] = ["src/a.py#1"]
         spec["verdict"]["call"] = "insufficient evidence"
         spec["bulk"] = [{"label": "Vendored library", "text": "Copied unchanged.", "hunks": ["vendored/x/lib.js"]}]
@@ -378,8 +472,8 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
             spec["architecture"]["before"] = {"mermaid": 'flowchart LR\n  A["Old entry point"]'}
             restored, _, _ = render_spec(spec, fixture_data(tmp))
         functions = template_parts(
-            "renderMain", "verdictStrip", "archBlock", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
-            "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "pinBadge",
+            "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
+            "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
             "STATUS_LEGEND", "diagramN", "diagrams")
         harness = """
 const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks;
@@ -393,15 +487,22 @@ const $ = () => main, $$ = () => [], linkInline = () => {};
 """
         html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
                                json.dumps(restored)], capture_output=True, text=True, check=True).stdout
-        order = ["ready to merge", "<header>Before", "<header>After", 'id="ch-guard"', 'id="risks"',
-                 'id="decisions"', 'id="evidence"']
+        order = ["ready to merge", "<header>Before", "<header>After", 'class="zoom-next" data-only="glance"',
+                 '<div id="deep" data-tier="deep">', 'id="ch-guard"', 'id="risks"', 'id="decisions"', 'id="evidence"']
         positions = [html.lower().index(marker.lower()) for marker in order]
         self.assertEqual(positions, sorted(positions))
-        # The pin's text is written once, under its diagram; indexes link to it.
+        # Each pin's text is written once, under its diagram; indexes link to it.
         visible = re.sub(r'title="[^"]*"', "", html)
-        self.assertEqual(visible.count(spec["chapters"][0]["diagram"]["pins"][0]["text"]), 1)
-        self.assertEqual(visible.count("Unsigned callers break"), 2)  # pin list and Main risks index
-        self.assertIn('class="pin-n pc-medium" data-pin="1"', html)
+        for pin in (spec["architecture"]["after"]["pins"][0], spec["chapters"][0]["diagram"]["pins"][0]):
+            self.assertEqual(visible.count(pin["text"]), 1)
+            self.assertEqual(visible.count(pin["label"]), 2)  # pin list and Main risks index
+        self.assertEqual(visible.count(spec["tagline"]), 1)
+        self.assertIn('class="pin-n pc-medium" data-pin="1" title', html)  # top pin: shown at 30 s
+        self.assertIn('class="pin-n pc-low" data-pin="2" data-tier="deep"', html)
+        self.assertIn('<li class="pc-medium" data-hunk', html)
+        self.assertIn('<li class="pc-low" data-tier="deep"', html)
+        self.assertIn('<p class="why" data-tier="deep">' + spec["verdict"]["because"], html)
+        self.assertIn("+1 more in Deep", html)
         self.assertIn("External integration behavior was not exercised.", html)
         self.assertIn('<details class="code">', html)  # code stays collapsed
         self.assertNotIn('<details class="code" open', html)

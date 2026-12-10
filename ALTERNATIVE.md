@@ -1,13 +1,14 @@
-# Alternative 2: diagram-led whiteboard
+# Alternative 6: diagram-led + two-level zoom
 
-**Idea:** pictures carry the story and text only annotates them. Each risk or decision is a numbered pin on the node it concerns, written once.
+**Idea:** the diagram-led page, with a 30 s / Deep switch on top (`z`, or `1`/`2`; remembered per viewer; opens at 30 s).
 
-**What the reader sees first:** the title and a one-line tagline. Next comes a verdict strip with the pin numbers and the evidence tally. Then a before/after architecture pair, with nodes colored new, changed or removed. Last is a treemap of the diff, colored by role or risk, where clicking a box opens its code. Each chapter is one diagram, a caption of two sentences or fewer, and its pins.
+**30 s (one 1400×900 screen):** verdict strip (call, one sentence, top pin numbers, evidence tally), the before/after pair with only its top 2 pins, those pins listed, a strip-sized change map, and a "Deep adds…" bar.
 
-**Words (PR #1, visible prose):** about 940 with UI labels. The spec's own prose is 496 words, plus 287 in node notes. The baseline has about 3,360. Diagrams go from 3 to 6.
+**Words (PR #1, authored):** 69 at 30 s (hard limit 75). Deep adds 415, plus 287 in click-to-reveal node notes.
 
-**Enforced:** `render` rejects the old prose fields, any chapter without a diagram, and any field over its word budget.
+**From diagram-led:** the whole Deep page, pins written once, one diagram per chapter, word budgets.
+**From progressive zoom:** the tier toggle, keys, stored choice, a word count per tier, the 6-word restatement check, and "top risk first", which becomes `"top": true` pins on the architecture that nothing in Deep may outrank.
 
-**Trade-offs:** Authoring effort moves into mermaid, and labels must match node text exactly. Notes are invisible to skimmers and in print. Lockfiles dominate a map sized by line count. A design rationale fits only in a pin or a note.
+**Trade-offs:** the top risks must have a node on the architecture picture, so one PR #1 pin moved there from chapter 1. The 30 s budget makes the wording terse. The restatement check misses paraphrases. Clicking anything Deep-only switches levels without saving the choice.
 
-**Output:** `~/.cache/whiteboard/alt-wb-diagram-led/pr-1/` (`index.html`, `screenshot.png`)
+**Output:** `~/.cache/whiteboard/alt-wb-diagram-zoom/pr-1/` (`index.html`, `screenshot.png` = 30 s, `screenshot-deep.png`)
