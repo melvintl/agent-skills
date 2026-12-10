@@ -1,20 +1,32 @@
 ---
 name: whiteboard
-description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a visual briefing, guided walkthrough, main decisions, main risks and an evidence-backed merge assessment, plus a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
+description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a diagram-led page — before/after architecture, a change map, one picture per chapter with risks and decisions pinned on the nodes they concern — plus an evidence-backed merge verdict and a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
 argument-hint: "[PR number | base..head | --worktree] [focus]"
 ---
 
 # Whiteboard
 
-Your primary objective is to make large, often agent-written PRs quick for a human to review, without hiding uncertainty. The user knows the existing architecture. Explain what changes, how the changed pieces fit together, which decisions matter, and whether the evidence supports merging. Do not reteach the project or turn the page into a prettier file-by-file diff.
+Your primary objective is to make large, often agent-written PRs quick for a human to review and decide on, without hiding uncertainty. The user knows the existing architecture. Show what changes, how the changed pieces fit together, which decisions matter, and whether the evidence supports merging.
 
-Optimize the reader's time, not the depth of your investigation. There is no effort-budget setting. Put a compact briefing first, the guided walkthrough second, and the main decisions, main risks and detailed merge assessment near the end. Keep code and supporting inventories collapsed until needed. The work splits cleanly:
+**The page is diagram-led: pictures carry the story, text annotates them.** The reader looks at a diagram, reads at most two sentences under it, and sees numbered pins on the exact nodes where the risks and decisions live. Detail sits behind a click on a node. If you find yourself writing a paragraph, draw it instead, or move it into a node note. `render` enforces word budgets and refuses a spec that breaks them.
+
+The page, top to bottom:
+1. Title, a one-sentence **tagline**, and the **verdict strip**: the call, one or two sentences of why, the risk and decision pins as numbered badges, and the evidence tally.
+2. **Before / after architecture**: two diagrams side by side, nodes colored new, changed or removed, with decision pins on them.
+3. **Change map**: a treemap `wb.py` computes from the diff, one box per file sized by changed lines, colored by role (logic, tests, docs, copied/generated, formatting-only) or by risk. Click a box to open its code. **Bulk groups** (copied, generated, mechanical changes) sit under it, one line each.
+4. **Chapters**: one diagram each, a caption of at most two sentences, the pins on that diagram, and the code collapsed.
+5. **Main risks** and **Main decisions**: generated indexes of the pins (number, label, chapter). Nothing is restated.
+6. **Evidence**: the checks behind the verdict, what was not verified, and the coverage count. Then the PR description, collapsed.
+
+**Say each fact once.** A risk or decision is a pin, written in one place, on the node it concerns. The verdict strip and the end indexes only point at it by number. Never repeat a pin's point in a caption, a note, the tagline or the verdict.
+
+The work splits cleanly:
 
 - **`wb.py collect`** (mechanical): splits the diff into addressable hunks, maps each to the symbols it touches, and uses difftastic (tree-sitter structural diff) to flag likely formatting/comment-only hunks. This is a structural classification, not proof that a change is irrelevant.
-- **You** (understanding): read the change and write `spec.json`, which holds the story, chapters, diagrams, traces, decisions and risks.
-- **`wb.py render`** (mechanical): validates the spec against the real diff, renders `index.html` and `pr-description.md`, and opens the browser.
+- **You** (understanding): read the change and write `spec.json`: the diagrams, their pins and notes, short captions, bulk lines and the verdict.
+- **`wb.py render`** (mechanical): validates the spec against the real diff and the word budgets, computes the change map, renders `index.html` and `pr-description.md`, and opens the browser.
 
-Code shown on the page always comes from git, never from your spec. Your job is the explanation and the pointers.
+Code shown on the page always comes from git, never from your spec. Your job is the pictures and the pointers.
 
 Script: `wb.py` in this skill's directory (stdlib Python; uses `difft` and `chromium` when present).
 
@@ -42,98 +54,125 @@ Discover the repository's existing validation commands from its own configuratio
 After drafting the explanation, perform a separate **challenge pass**: seek contradictions, unreachable new code, wiring gaps, old paths bypassing new behavior, deleted guarantees, regressions, and changes unnecessary for the stated goal. Check at least one concrete end-to-end scenario through the changed pieces, including a relevant failure path. Record what you investigated and any remaining uncertainty; this pass need not use another agent.
 
 Find out, and write down only what you verified:
-- What the change does in behavior terms, and what *doesn't* change. Start with one concrete before/after example and the biggest design consequences.
-- For each behavior-oriented chapter: the trigger, outcome or side effect, failure behavior, and relevant test evidence. Put these in its narrative or technical detail, not a repetitive form the reader must wade through.
+- What the change does in behavior terms, and what *doesn't* change. Sketch the before/after architecture first: which boxes and arrows are new, which moved, which went away.
+- For each behavior-oriented chapter: the trigger, outcome or side effect, failure behavior, and relevant test evidence. These become nodes, branches and pins in its diagram, not paragraphs.
 - The order a reader needs: what the new concept is, then where it's wired in, then what tests cover it. Use dependency order, not file order.
 - The call paths a request or event takes through changed code.
 - Which tests exercise new behavior and which only pin existing behavior. Agent-written PRs often have a lot of the second kind.
-- Non-obvious decisions, behavior changes at the edges, and anything a human must judge.
+- Which hunks are copied, generated or mechanical. Verify that claim (diff against the source, regenerate), then give them one bulk line instead of a chapter.
+- Non-obvious decisions, behavior changes at the edges, and anything a human must judge. Each becomes one pin on one node.
 
 ## 3. Write `<out>/spec.json`
 
 ```jsonc
 {
-  "title": "Short name of the change",          // `backticks` render as code
+  "title": "Short name of the change",                 // `backticks` render as code
   "risk": "low|medium|high",
-  "summary": "markdown: what and why in 3-6 sentences; say explicitly if behavior does NOT change",
-  "briefing": {
-    "before": "markdown: one concrete example before this change",
-    "after": "markdown: the same example after this change",
-    "unchanged": "markdown: important guarantees that stay the same",
-    "consequences": ["markdown: the most important new design or operational consequences"]
+  "tagline": "≤30 words: what changes; say so if behavior does NOT change",
+  "verdict": {
+    "call": "ready to merge|changes needed|insufficient evidence",
+    "because": "≤40 words: the evidence that decides it",
+    "evidence": [{ "command": "exact command attempted or skipped, with cwd", "status": "passed|failed|blocked|skipped", "result": "≤25 words" }],
+    "unverified": "≤40 words: what was not verified; say 'nothing identified' explicitly if so"
   },
-  "review": {
-    "verdict": "ready to merge|changes needed|insufficient evidence",
-    "rationale": "markdown: concise evidence-backed explanation; link key findings",
-    "findings": [{ "kind": "blocker|suggestion|question", "text": "markdown: consequence, evidence, and action needed", "hunks": ["path#N"] }],
-    "validation": [{ "command": "exact command attempted or skipped, including relevant cwd", "status": "passed|failed|blocked|skipped", "result": "plain-language result, scope, and reason if not run" }],
-    "challenge": "markdown: what the challenge pass investigated and found",
-    "limits": "markdown: unverified behavior, tests only inspected, remaining uncertainty; explicitly say if none identified"
+  "architecture": {                                   // the opening picture; required
+    "before": DIAGRAM,                                // optional; omit for purely additive changes
+    "after": DIAGRAM                                  // mark nodes :::added, :::changed, :::removed
   },
-  "overview_diagrams": [ /* diagram objects, optional; explain the architectural delta, not the existing system */ ],
   "chapters": [{
     "id": "slug",
-    "title": "…", "summary": "one line", "risk": "low|medium|high",
-    "narrative": "markdown, PLAIN LANGUAGE (see Voice). Link plain words to code with [the safety check](#hunk:path#N).",
-    "diagrams": [{
-      "title": "…",
-      "mermaid": "flowchart LR\n  A[\"label\"] --> B[\"other\"]",
-      "links": { "exact node or participant text": "path#N" },   // makes the node clickable
-      "caption": "markdown, optional"
-    }],
-    "trace": { "title": "Call stack when …", "frames": [
-      { "symbol": "Outer.call", "file": "src/x.py", "note": "markdown", "changed": true, "hunk": "src/x.py#3" }
-    ]},
-    "review_hints": ["markdown bullet", "…"],
-    "under_the_hood": "markdown, collapsed by default: function names, mechanisms, edge-case detail",
-    "hunk_notes": { "path#N": "one-line note shown above that hunk" },
-    "hunks": ["path#N", "path#2-5", "whole/file.py"]           // the code behind this chapter
+    "title": "≤12 words, a claim: \"Option now tracks explicit names\"",
+    "risk": "low|medium|high",
+    "diagram": DIAGRAM,                               // exactly one, required
+    "caption": "≤2 sentences, ≤45 words, shown under the diagram",
+    "hunks": ["path#N", "path#2-5", "whole/file.py"], // the code behind this chapter
+    "hunk_notes": { "path#N": "optional one-line note shown above that hunk" }
   }],
-  "decisions": [{ "title": "…", "choice": "…", "basis": "documented|inferred|unknown", "why": "markdown: source of documented rationale, or explicitly labeled inference/unknown", "alternatives": ["documented alternative, or explicitly labeled possible alternative"], "hunks": ["path#N"] }],
-  "check": [{ "risk": "high", "text": "markdown: what a human should verify and why", "hunks": ["path#N"] }],
+  "bulk": [{                                          // copied, generated or mechanical changes: one line each
+    "label": "≤6 words", "text": "≤25 words, including how you verified it",
+    "role": "bulk|docs|tests|logic",                  // change-map color; default bulk (copied/generated)
+    "hunks": ["path", "dir/file#1-9"]
+  }],
   "pr_description": "markdown PR body; end with the attribution line from the system prompt if one is given"
+}
+
+DIAGRAM = {
+  "title": "…",
+  "mermaid": "flowchart LR\n  A[\"Check the command\"] --> B[\"Run it\"]:::added",
+  "links": { "exact node text": "path#N" },            // node opens that code
+  "notes": { "exact node text": "≤50 words, revealed on hover and click" },
+  "pins": [{
+    "node": "exact node text",                        // the pin is drawn on this node's corner
+    "kind": "blocker|risk|question|decision",
+    "level": "low|medium|high",                       // risk pins only
+    "basis": "documented|inferred|unknown",           // decision pins only
+    "label": "≤8 words: the point",
+    "text": "≤30 words: consequence for the reader, and what to do",
+    "hunks": ["path#N"]                               // optional; defaults to the node's link
+  }]
 }
 ```
 
-For new specs, label each decision's `basis` as `documented`, `inferred`, or `unknown`. The renderer accepts an omitted `basis` for legacy specs and displays "rationale not classified"; any supplied value must be one of those three (not null or free-form text).
+Hunk refs: `path#N` (one hunk), `path#N-M` (inclusive range; every hunk must exist), `path` (all hunks in a file, including metadata hunks). They work in `hunks` lists, diagram `links`, pin `hunks`, bulk `hunks`, and markdown links of the form `[plain words](#hunk:path#N)`. `render` validates all of them.
 
-Hunk refs: `path#N` (one hunk), `path#N-M` (inclusive range; every hunk must exist), `path` (all hunks in a file, including metadata hunks). They work in `hunks` lists, in diagram `links`, and in markdown links of the form `[plain words](#hunk:path#N)`. `render` validates all three.
+The prose-first fields of earlier versions (`summary`, `briefing`, `review`, `overview_diagrams`, `decisions`, `check`, and per chapter `narrative`, `review_hints`, `under_the_hood`, `trace`, `diagrams`) are rejected with a message naming their replacement.
 
-## Voice: write for someone who hasn't read the code
+## Pick the diagram for the change
 
-The reader knows the project and its existing architecture, but hasn't read this PR. Don't recap familiar architecture; explain new concepts and changed relationships. If the page reads like the code, they might as well open the diff. Every visible sentence should make the change or the merge decision easier to understand.
+Every chapter gets exactly one diagram. Choose it by what the reader must understand, not by what is easiest to draw:
 
-**Two layers.** `summary`, `briefing`, `review`, `narrative`, `review_hints`, `check` and `decisions` are the plain layer, and they're what the reader sees. Exact validation commands are evidence and may stay technical. Each chapter's `under_the_hood` is the technical layer, collapsed by default. Function names, regexes, hook names, data formats and line-level mechanics go there. A reader who stops at the plain layer should still know what changed, why, and what could go wrong.
+| The change… | Draw | Pin risks on |
+|---|---|---|
+| adds a component, rewires who talks to whom, moves a responsibility | `flowchart` with `:::added` / `:::changed` / `:::removed` nodes (the architecture pair is this) | the new or rewired node |
+| changes a runtime path: a request, an event, a command calling other parts | `sequenceDiagram` (`participant X as Plain Name`) | the participant whose behavior changed |
+| adds branching: guards, validation, "what happens when…" | `flowchart TD` decision tree, one node per outcome | the outcome node where it can go wrong |
+| changes a lifecycle or status field | `stateDiagram-v2` | the new or changed transition's target state |
+| changes data shapes: types, schemas, config formats | `classDiagram` or `erDiagram`, changed parts marked | the field or entity |
+| routes inputs to targets: config, flags, permissions, who-gets-what | `flowchart LR` from inputs to targets | the rule with the surprising default |
+| adds or reshapes tests | `sequenceDiagram` of one test: what's faked, what's real, what's asserted | the real part nobody tests |
+| adds a pipeline, build or CI stage | `flowchart LR` of stages | the stage that can fail silently |
+| refactors without behavior change | before/after structure (`flowchart`), same leaves | only real behavior risks |
+| copies, generates or mechanically edits files | no diagram: a **bulk** line | — |
 
-In the plain layer:
-- **Lead with the effect, then the reason.** Write "Plan mode only checks how a command *starts*, so anything chained after a harmless start still runs", not "`isSafeCommand` tests SAFE_PATTERNS with a `^` anchor".
-- **Use everyday words for the things in the code.** "the safety check", "the settings file", "the session picker". To point at code, link those words: `[the safety check](#hunk:…)`. Don't drop a function name into the sentence.
-- **Define a term the first time you can't avoid it**, in a short clause: "Ollama (runs AI models on your own computer)".
-- **Use short sentences, and give one idea per paragraph.** Use lists for steps. Use tables only for side-by-side comparisons, such as "command → what it does → allowed?", and keep their cells in plain words too.
-- **Make concrete examples beat abstractions.** "`ls && npm test` gets through" lands; "chained commands bypass the prefix check" doesn't. Commands and file names the reader would type are fine in backticks. Internal identifiers aren't.
-- **Phrase risks as consequences for the reader:** "it won't start on your Linux machine", not "hard-coded darwin paths".
-- **Write diagram labels as plain steps** ("Check the command", "Jump to that pane"), not function names. The node links still reach the code.
+Diagram rules:
+- **≤15 nodes, labels are plain steps** ("Check the command", "Jump to that pane"), never function names. The node link reaches the code.
+- **Architecture pair renders at half width.** Prefer `flowchart TD`, ≤8 nodes each, so it stays legible side by side.
+- **Status classes:** append `:::added`, `:::changed` or `:::removed` to flowchart, class and state nodes. The page colors them and shows a legend. Don't write your own `classDef`.
+- **Links, notes and pins key on the node's rendered text** (case-insensitive), so keep those labels on one line with no `<br/>`. `render --check` reports any label it can't find.
+- **Notes are the click-to-reveal layer.** Put mechanisms, edge cases and the "how" there, in plain words. A node with a note or pins opens a popover; a node with only a link jumps to code.
+- **Mermaid hygiene:** quote labels with punctuation (`A["foo(bar)"]`); don't use `end` as a node id.
 
-`render` prints a `plain language:` warning for any visible field with more than 5 code terms per 100 words. Treat each warning like an unexplained hunk: rewrite the field, or move the detail into `under_the_hood`.
+## Word budgets and voice
+
+| Field | Max |
+|---|---|
+| tagline | 30 words |
+| verdict `because`, `unverified` | 40 words each |
+| chapter title | 12 words |
+| caption | 2 sentences, 45 words |
+| pin label / text | 8 / 30 words |
+| node note | 50 words |
+| bulk label / text | 6 / 25 words |
+| evidence result | 25 words |
+
+`render` exits 1 on any overrun and prints `words: N visible` for the whole page. Aim for **500 visible words or fewer**; node notes don't count, because they're hidden until clicked. When over, turn sentences into nodes, branches and pins.
+
+The reader knows the project but hasn't read this PR. In every visible field:
+- **Lead with the effect.** "Anything chained after a harmless start still runs", not "the regex is anchored with `^`".
+- **Use everyday words for the things in the code** and let links reach the code: `[the safety check](#hunk:…)`. Internal identifiers stay out; commands and file names the reader would type are fine in backticks.
+- **Phrase pins as consequences** plus what to do: "Link from a worktree, delete it, and both agents lose every skill."
+- **Make concrete examples beat abstractions.** "`ls && npm test` gets through" lands; "chained commands bypass the prefix check" doesn't.
+
+`render` prints a `plain language:` warning for a visible field with more than 5 code terms per 100 words. Rewrite it.
 
 ### Authoring rules
-- **Cover every non-noise hunk, including metadata hunks.** Explain binary assets, renamed paths, executable-bit changes and empty-file changes where applicable. Each one belongs to some chapter. `render` lists leftovers, and the page shows them in a red "Unexplained changes" section. Aim for zero, but never stretch a chapter's narrative to absorb a hunk you don't understand; leaving it unexplained is the honest result.
-- **Use as few chapters as the behavior requires.** Four to nine may suit a large PR, but do not force a quota. Each chapter should state a claim ("Option now tracks explicit names"), not a file topic. Group generated files, mechanical edits and repetitive tests compactly; keep their code collapsed.
-- **The opening is the fast review route.** Require `briefing` and `review` for new specs. Keep the summary, example, consequences and verdict short enough to scan without reading chapters. Link to the details rather than repeating them.
-- **Preserve Main decisions and Main risks near the end.** `decisions` explains consequential choices and trade-offs; `check` holds the main risks, assumptions and human checks, phrased as consequences. Keep both arrays present, even when empty; explicitly state when no material decisions or risks were identified. Don't merge them into a generic findings list.
-- **Give an evidence-backed merge recommendation.** `changes needed` requires a concrete correctness, security, compatibility or operational blocker. Stylistic preferences are suggestions, not blockers. Use `insufficient evidence` when critical behavior remains unverified; do not fabricate a defect. `ready to merge` means the investigated scope supports merging, not a guarantee of correctness. Unexplained non-noise hunks preclude that verdict. `review.findings` separates blockers, suggestions and unresolved questions; do not duplicate the full risk list there.
-- **Coverage is accounting, not correctness.** Explain every meaningful change, including comments or directives classified as noise. Inspect those classifications before excluding them. Separately report test evidence and checks actually run; 100% chapter coverage is never a reason to approve.
-- **One focused diagram per chapter at most**, with no more than about 15 nodes. Choose the type by what you're explaining:
-  - `sequenceDiagram`: calls or messages across components. Use this for runtime flow.
-  - `flowchart`: decisions, pipelines, data flow.
-  - `classDiagram` / `erDiagram`: new or changed types and data models.
-  - `stateDiagram-v2`: state machines and lifecycles.
-  - `pie`: where the lines went (source vs tests vs docs), useful in the overview for large PRs.
-- **Trace** is for "follow one concrete request through the stack". Mark the changed frames and link them to hunks. Its frames are code-level by nature, so use one only when the path matters to the reader; otherwise describe the flow in plain steps and put the call chain in `under_the_hood`.
-- **Link diagram nodes** to the hunks that implement them. The link key must equal the node's rendered text exactly (case-insensitive), so keep linked labels on one line, with no `<br/>`.
-- **Mermaid hygiene:** quote labels that contain punctuation (`A["foo(bar)"]`); don't use `end` as a node id; in sequence diagrams use `participant X as Display Name` and link on the display name.
-- `check` is the **Main risks** section. List behavior changes at the edges, risky assumptions, things the tests don't cover, and anything you're unsure of. Say what a human should verify and why. Don't pad it. Keep the **Main decisions** section equally selective and explicitly label inferred rationale.
-- Explain in behavior terms ("now warns when…"). Don't paraphrase the code line by line, since the user can expand the code. Follow **Voice** above for everything outside `under_the_hood`.
+- **Cover every non-noise hunk, including metadata hunks**, in a chapter or a bulk group. Explain binary assets, renamed paths, executable-bit changes and empty-file changes where applicable. `render` lists leftovers, and the page outlines them in red on the change map and in an "Unexplained changes" section. Never stretch a chapter to absorb a hunk you don't understand; leaving it unexplained is the honest result.
+- **Bulk is for verified copies, generated files and mechanical edits only.** Say how you verified it in the bulk text. Anything with new behavior gets a chapter.
+- **Use as few chapters as the behavior requires.** Each states a claim, not a file topic. Four is often plenty.
+- **Give an evidence-backed verdict.** `changes needed` requires a `blocker` pin: a concrete correctness, security, compatibility or operational defect. Stylistic preferences are low risks, not blockers. Use `insufficient evidence` when critical behavior remains unverified; do not fabricate a defect. `ready to merge` means the investigated scope supports merging, not a guarantee; blocker pins or unexplained hunks rule it out.
+- **Pins are selective.** One per risk, decision or open question that a human must judge. Label inferred rationale with `basis: inferred`. Don't pin what everyone already knows.
+- **Record the challenge pass as evidence:** the scenario you ran becomes an evidence row (for example "`HOME=<temp> bash bin/link.sh` with a second clone"). What it found becomes pins.
+- **Coverage is accounting, not correctness.** 100% coverage is never a reason to approve.
 
 ## 4. Render and verify
 
@@ -141,21 +180,21 @@ In the plain layer:
 wb.py render --out <out> --check
 ```
 
-- Exit 1 means invalid hunk refs, malformed briefing/review data, an invalid decision basis, or an inconsistent verdict (for example, approval with unexplained changes). Fix the spec and re-run. Legacy specs without the new sections still render, explicitly marked as not assessed.
-- `plain language:` lines mean a visible field reads like code. Rewrite it, or move the detail into `under_the_hood`, before you finish.
-- The check expands all code cards and verifies diff rendering as well as diagrams and diagram links.
-- Exit 2 means verification failed: rendering errors, unmatched diagram-link labels, unavailable page libraries, or no Chromium-based browser. Read the reported reason, fix it and re-run; a missing browser is not successful verification.
-- Markdown is sanitized before display. The page requires network access to load marked, DOMPurify, Mermaid and diff2html from their CDNs.
-- Use `--shot` to also write `<out>/screenshot.png`. Look at it (Read the PNG) the first time, or after big layout changes.
+- Exit 1 means invalid hunk refs, a retired field, a missing diagram, a broken word budget, malformed pins or evidence, or an inconsistent verdict. Fix the spec and re-run.
+- `words:` over target and `plain language:` lines are not errors, but treat them like unexplained hunks: fix them before you finish.
+- The check expands all code cards and verifies diff rendering, every diagram, and every link, note and pin label.
+- Exit 2 means verification failed: rendering errors, node labels not found, unavailable page libraries, or no Chromium-based browser. Read the reported reason, fix it and re-run; a missing browser is not successful verification.
+- Markdown is sanitized before display. The page needs network access to load marked, DOMPurify, Mermaid and diff2html from their CDNs.
+- Use `--shot` to also write `<out>/screenshot.png` (the page as first seen, code collapsed). Look at it (Read the PNG) the first time, or after big layout changes: check that the pins sit on the right nodes and the architecture pair is legible.
 - Drop `--no-open` on the final run so the page opens in the user's browser. Use `--no-open` while iterating.
 
 ## 5. Report back
 
 Tell the user, briefly:
 - The page path (`<out>/index.html`) and `pr-description.md`.
-- The merge recommendation, key supporting evidence and material validation limitations.
-- The coverage line (chapters / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and confirm there are no `plain language:` warnings left.
-- The 1-3 most important main risks or blockers, in one line each. Do not paste the full assessment.
-- On first use, mention the page's keys: `j`/`k` move between chapters, `/` jumps to any file or symbol, `u` goes back after a jump, and `?` lists the rest.
+- The verdict and the evidence that decides it, plus material validation limits.
+- The coverage line (chapters / bulk / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and the visible word count.
+- The 1-3 most important pins, one line each, by number.
+- On first use, mention the page's keys: `j`/`k` move between chapters, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
 
 Don't paste the walkthrough into the terminal; the page is the deliverable.
