@@ -68,7 +68,7 @@ If it says the browser is missing, run `npx playwright install chromium` once. W
 
 ### After pushing
 
-Tell the user the title and the `view:` link the command prints (for example `http://localhost:7777/#a/…`). Do not paste file paths unless they ask.
+Tell the user the title and the `view:` link the command prints (for example `http://localhost:8877/#a/…`). Do not paste file paths unless they ask.
 
 If `push` says the viewer is not running, the screenshot is still saved. Tell the user to start it with `screenshot-inbox`; do not start it yourself, because a server started from your shell stops when your session ends.
 
