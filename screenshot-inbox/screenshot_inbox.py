@@ -1,0 +1,2456 @@
+#!/usr/bin/env python3
+"""Screenshot Inbox: pass screenshots between you and your coding agents on a
+remote dev box, through a small web page you open over an SSH tunnel.
+
+  screenshot-inbox                     serve the web page on 127.0.0.1:7777
+  screenshot-inbox push IMAGE... ...   publish agent screenshots with metadata
+  screenshot-inbox list [--inbox]      list screenshots
+  screenshot-inbox path C              print the file of inbox screenshot C
+  screenshot-inbox prune --older-than 7d
+
+Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
+default /tmp/screenshot-inbox; the port comes from $SCREENSHOT_INBOX_PORT,
+default 7777.
+
+Layout of the data directory:
+
+  inbox/<label>.<ext> + <label>.json      what you pasted: A, B, C...
+  inbox/.next                             the next label's index
+  archive/<stamp>/                        cleared inboxes
+  agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
+  .thumbs/<id>                            thumbnails, made by the browser
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import gzip
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+DEFAULT_DIR = "/tmp/screenshot-inbox"
+DEFAULT_PORT = 7777
+MAX_IMAGE = 50 * 1024 * 1024
+MAX_THUMB = 4 * 1024 * 1024
+MAX_TITLE = 60
+MAX_NOTE = 500
+KINDS = ("mock", "live")
+TYPES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+# Every request that changes something must carry this header. A web page on
+# another origin cannot add it without a CORS preflight, which we never grant.
+WRITE_HEADER = "X-Screenshot-Inbox"
+ID_RE = re.compile(r"[0-9a-f]{12}")
+LABEL_RE = re.compile(r"[A-Z]+")
+
+
+class UserError(Exception):
+    """A problem to report in one line, without a traceback."""
+
+
+# ---------------------------------------------------------------- settings
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("SCREENSHOT_INBOX_DIR") or DEFAULT_DIR).expanduser()
+
+
+def default_port() -> int:
+    value = os.environ.get("SCREENSHOT_INBOX_PORT") or str(DEFAULT_PORT)
+    if not value.isdigit():
+        raise UserError(f"SCREENSHOT_INBOX_PORT is not a port number: {value}")
+    return int(value)
+
+
+def ensure_root(root: Path) -> Path:
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as e:
+        raise UserError(f"cannot create {root}: {e.strerror}") from e
+    if hasattr(os, "getuid") and root.stat().st_uid != os.getuid():
+        raise UserError(
+            f"{root} belongs to another user; point SCREENSHOT_INBOX_DIR at a directory of your own"
+        )
+    return root
+
+
+# ------------------------------------------------------------------ images
+
+
+def sniff(data: bytes) -> str | None:
+    """The image type from its first bytes, or None."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def image_size(data: bytes, ext: str) -> tuple[int, int]:
+    """Width and height read from the header, or (0, 0) if unreadable."""
+    try:
+        if ext == "png":
+            return struct.unpack(">II", data[16:24])
+        if ext == "gif":
+            return struct.unpack("<HH", data[6:10])
+        if ext == "webp":
+            return _webp_size(data)
+        if ext == "jpg":
+            return _jpeg_size(data)
+    except (struct.error, IndexError, ValueError):
+        pass
+    return (0, 0)
+
+
+def _webp_size(data: bytes) -> tuple[int, int]:
+    chunk = data[12:16]
+    if chunk == b"VP8 ":
+        w, h = struct.unpack("<HH", data[26:30])
+        return (w & 0x3FFF, h & 0x3FFF)
+    if chunk == b"VP8L":
+        bits = int.from_bytes(data[21:25], "little")
+        return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    if chunk == b"VP8X":
+        return (int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1)
+    return (0, 0)
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        (length,) = struct.unpack(">H", data[i + 2 : i + 4])
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+            return (w, h)
+        i += 2 + length
+    return (0, 0)
+
+
+# ------------------------------------------------------------------ naming
+
+
+def label_for(n: int) -> str:
+    """0 -> A, 25 -> Z, 26 -> AA."""
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def label_index(label: str) -> int:
+    n = 0
+    for ch in label:
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def new_id() -> str:
+    return secrets.token_hex(6)
+
+
+def slugify(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return slug[:48].rstrip("-") or "screenshot"
+
+
+def path_part(name: str) -> str:
+    """A repo or worktree name made safe as one path component."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "_"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def epoch_ms(iso: str) -> int:
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def parse_duration(text: str) -> float:
+    """'90s', '15m', '4h', '7d', '2w' -> seconds."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*", text.lower())
+    if not m:
+        raise UserError(f"not a duration: {text!r} (use e.g. 30m, 4h, 7d)")
+    return float(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m[2]]
+
+
+def ago(seconds: float) -> str:
+    if seconds < 45:
+        return "just now"
+    if seconds < 3600:
+        return f"{max(1, int(seconds // 60))}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def write_json(path: Path, obj: dict) -> None:
+    write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+# --------------------------------------------------------------------- git
+
+
+def git_context(cwd: Path) -> dict:
+    """The repo, worktree and branch that cwd belongs to, or {} outside git.
+
+    The repo is named after the main checkout, found through the common git
+    directory, so every worktree of a repo shares one name. The main checkout
+    itself is reported as worktree "main".
+    """
+
+    def git(*args: str) -> str | None:
+        try:
+            r = subprocess.run(
+                ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=5
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    out = git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
+    lines = out.splitlines() if out else []
+    if len(lines) != 2:
+        return {}
+    common, top = Path(lines[0]).resolve(), Path(lines[1]).resolve()
+    main = common.parent if common.name == ".git" else common
+    name = main.name[:-4] if main.name.endswith(".git") else main.name
+    return {
+        "project": name,
+        "worktree": "main" if top == main else top.name,
+        "branch": git("symbolic-ref", "--short", "-q", "HEAD") or "",
+    }
+
+
+def detect_agent() -> str:
+    return "claude" if os.environ.get("CLAUDECODE") else ""
+
+
+# ------------------------------------------------------------------- store
+
+
+class Store:
+    """The data directory. Metadata files are the source of truth; reads are
+    cached by file mtime so a poll over hundreds of screenshots stays cheap."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.inbox = root / "inbox"
+        self.agent = root / "agent"
+        self.archive = root / "archive"
+        self.thumbs = root / ".thumbs"
+        self.lock = threading.RLock()
+        self._cache: dict[Path, tuple[int, dict]] = {}
+
+    # reading
+
+    def _meta_files(self):
+        if self.inbox.is_dir():
+            for p in self.inbox.glob("*.json"):
+                yield "inbox", p
+        if self.agent.is_dir():
+            for p in self.agent.glob("*/*/*.json"):
+                yield "agent", p
+
+    @staticmethod
+    def _read_meta(path: Path) -> dict | None:
+        try:
+            meta = json.loads(path.read_text())
+            if not (isinstance(meta, dict) and ID_RE.fullmatch(str(meta.get("id", "")))):
+                return None
+            if "/" in meta["file"] or meta["file"].startswith("."):
+                return None
+            meta["t"] = epoch_ms(meta["created_at"])
+            return meta
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def snapshot(self) -> tuple[dict, str]:
+        """({"inbox": [...], "agent": [...]}, etag), each list newest first."""
+        with self.lock:
+            try:
+                thumbs = set(os.listdir(self.thumbs))
+            except OSError:
+                thumbs = set()
+            out: dict[str, list] = {"inbox": [], "agent": []}
+            sig, seen = [], set()
+            for section, path in self._meta_files():
+                try:
+                    mtime = path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                seen.add(path)
+                cached = self._cache.get(path)
+                if cached and cached[0] == mtime:
+                    meta = cached[1]
+                else:
+                    meta = self._read_meta(path)
+                    if meta is None:
+                        continue
+                    self._cache[path] = (mtime, meta)
+                if not (path.parent / meta["file"]).is_file():
+                    continue
+                out[section].append(self._item(section, path, meta, thumbs))
+                sig.append(f"{path}:{mtime}")
+            for path in list(self._cache):
+                if path not in seen:
+                    del self._cache[path]
+            # Ties: later labels first in the inbox, and a group's images in
+            # the order they were pushed.
+            out["inbox"].sort(key=lambda i: (i["t"], label_index(i.get("label", "A"))), reverse=True)
+            out["agent"].sort(key=lambda i: (i["t"], -i.get("group_index", 0)), reverse=True)
+            sig.sort()
+            sig.append(",".join(sorted(thumbs)))
+            etag = '"' + hashlib.sha1("\n".join(sig).encode()).hexdigest()[:20] + '"'
+            return out, etag
+
+    def _item(self, section: str, meta_path: Path, meta: dict, thumbs: set) -> dict:
+        rel = meta_path.parent.relative_to(self.root) / meta["file"]
+        item = dict(meta)
+        item["section"] = section
+        item["path"] = str(self.root / rel)
+        item["src"] = "/f/" + quote(rel.as_posix()) + "?v=" + meta["id"]
+        item["thumb"] = f"/t/{meta['id']}" if meta["id"] in thumbs else None
+        return item
+
+    def find(self, item_id: str) -> tuple[str, Path, dict] | None:
+        with self.lock:
+            self.snapshot()
+            for path, (_, meta) in self._cache.items():
+                if meta.get("id") == item_id:
+                    section = "inbox" if path.parent == self.inbox else "agent"
+                    return section, path, meta
+        return None
+
+    # the inbox
+
+    def _next_label(self) -> int:
+        try:
+            return int((self.inbox / ".next").read_text())
+        except (OSError, ValueError):
+            used = [label_index(p.stem) for p in self.inbox.glob("*.json") if LABEL_RE.fullmatch(p.stem)]
+            return max(used, default=-1) + 1
+
+    def add_inbox(self, data: bytes, note: str = "") -> dict:
+        ext = sniff(data)
+        if not ext:
+            raise UserError("not a PNG, JPEG, GIF or WebP image")
+        w, h = image_size(data, ext)
+        with self.lock:
+            self.inbox.mkdir(parents=True, exist_ok=True)
+            n = self._next_label()
+            label = label_for(n)
+            for old in self.inbox.glob(f"{label}.*"):
+                old.unlink()
+            meta = {
+                "id": new_id(),
+                "label": label,
+                "created_at": now_iso(),
+                "file": f"{label}.{ext}",
+                "note": note.strip()[:MAX_NOTE],
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+            }
+            write_atomic(self.inbox / meta["file"], data)
+            write_json(self.inbox / f"{label}.json", meta)
+            (self.inbox / ".next").write_text(str(n + 1))
+            meta["t"] = epoch_ms(meta["created_at"])
+            return self._item("inbox", self.inbox / f"{label}.json", meta, set())
+
+    def set_note(self, item_id: str, note: str) -> None:
+        with self.lock:
+            found = self.find(item_id)
+            if not found or found[0] != "inbox":
+                raise KeyError(item_id)
+            _, path, meta = found
+            meta = {k: v for k, v in meta.items() if k != "t"}
+            meta["note"] = note.strip()[:MAX_NOTE]
+            write_json(path, meta)
+
+    def clear_inbox(self) -> int:
+        """Move the inbox to archive/<stamp>/ and start the labels again at A."""
+        with self.lock:
+            if not self.inbox.is_dir():
+                return 0
+            files = [p for p in self.inbox.iterdir() if p.name != ".next" and not p.name.startswith(".")]
+            metas = [p for p in files if p.suffix == ".json"]
+            for p in metas:
+                meta = self._read_meta(p)
+                if meta:
+                    (self.thumbs / meta["id"]).unlink(missing_ok=True)
+            if files:
+                dest = self.archive / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                dest.mkdir(parents=True)
+                for p in files:
+                    shutil.move(str(p), str(dest / p.name))
+            (self.inbox / ".next").unlink(missing_ok=True)
+            return len(metas)
+
+    # agent screenshots
+
+    def add_agent(self, images: list[tuple[str, bytes, str]], fields: dict) -> list[dict]:
+        """Store images (source name, bytes, ext) under one push; fields holds
+        kind, title, description, url, tags, ref, project, worktree, branch,
+        cwd and agent."""
+        folder = self.agent / path_part(fields["project"]) / path_part(fields["worktree"] or "_")
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        created = now_iso()
+        group = new_id() if len(images) > 1 else ""
+        base = f"{stamp}-{fields['kind']}-{slugify(fields['title'])}"
+        items = []
+        for i, (source, data, ext) in enumerate(images):
+            stem = base + (f"-{i + 1}" if len(images) > 1 else "")
+            name, n = stem, 1
+            while True:
+                # Reserve the name: two agents pushing in the same second with
+                # the same title must not overwrite each other.
+                try:
+                    with open(folder / f"{name}.json", "x"):
+                        break
+                except FileExistsError:
+                    n += 1
+                    name = f"{stem}-{n}"
+            w, h = image_size(data, ext)
+            meta = {
+                "id": new_id(),
+                "kind": fields["kind"],
+                "title": fields["title"],
+                "description": fields.get("description", ""),
+                "url": fields.get("url", ""),
+                "tags": fields.get("tags", []),
+                "ref": fields.get("ref", ""),
+                "project": fields["project"],
+                "worktree": fields["worktree"],
+                "branch": fields.get("branch", ""),
+                "cwd": fields.get("cwd", ""),
+                "agent": fields.get("agent", ""),
+                "created_at": created,
+                "file": f"{name}.{ext}",
+                "source_name": source,
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+                "group": group,
+                "group_index": i,
+                "group_size": len(images),
+            }
+            write_atomic(folder / meta["file"], data)
+            write_json(folder / f"{name}.json", meta)
+            meta["t"] = epoch_ms(created)
+            items.append(self._item("agent", folder / f"{name}.json", meta, set()))
+        return items
+
+    # either
+
+    def delete(self, item_id: str) -> bool:
+        with self.lock:
+            found = self.find(item_id)
+            if not found:
+                return False
+            _, path, meta = found
+            (path.parent / meta["file"]).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+            (self.thumbs / item_id).unlink(missing_ok=True)
+            self._cache.pop(path, None)
+            return True
+
+    def save_thumb(self, item_id: str, data: bytes) -> None:
+        if not sniff(data):
+            raise UserError("thumbnail is not an image")
+        if not self.find(item_id):
+            raise KeyError(item_id)
+        self.thumbs.mkdir(exist_ok=True)
+        write_atomic(self.thumbs / item_id, data)
+
+    def prune(self, older_than: float, dry_run: bool = False) -> tuple[list[dict], list[Path]]:
+        """Delete agent screenshots and archived inboxes older than
+        older_than seconds. The current inbox is left alone."""
+        cutoff = time.time() - older_than
+        with self.lock:
+            data, _ = self.snapshot()
+            old = [i for i in data["agent"] if i["t"] / 1000 < cutoff]
+            archives = []
+            if self.archive.is_dir():
+                archives = [p for p in self.archive.iterdir() if p.is_dir() and p.stat().st_mtime < cutoff]
+            if not dry_run:
+                for item in old:
+                    self.delete(item["id"])
+                for p in archives:
+                    shutil.rmtree(p, ignore_errors=True)
+                if self.agent.is_dir():
+                    for d in sorted(self.agent.glob("*/*"), reverse=True) + sorted(self.agent.glob("*")):
+                        if d.is_dir() and not any(d.iterdir()):
+                            d.rmdir()
+            return old, archives
+
+
+# ------------------------------------------------------------------ server
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_handler(store: Store, bind_host: str, port: int):
+    check_host = bind_host in LOOPBACK or bind_host.startswith("127.")
+    hostname = socket.gethostname()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "screenshot-inbox"
+        sys_version = ""
+
+        def log_message(self, *args):
+            pass
+
+        # plumbing
+
+        def _host_ok(self) -> bool:
+            if not check_host:
+                return True
+            host = self.headers.get("Host", "")
+            name = host[1 : host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
+            return name in LOOPBACK or name.startswith("127.")
+
+        def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None):
+            if (
+                len(body) > 1024
+                and ctype.startswith(("text/", "application/json"))
+                and "gzip" in self.headers.get("Accept-Encoding", "")
+            ):
+                body = gzip.compress(body, 5)
+                headers = {**(headers or {}), "Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            if status >= 400:
+                # The request body may be unread; do not reuse the connection.
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: int, obj, headers: dict | None = None):
+            body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode()
+            self._send(status, body, "application/json", {"Cache-Control": "no-store", **(headers or {})})
+
+        def _error(self, status: int, message: str):
+            self._json(status, {"error": message})
+
+        def _body(self, limit: int) -> bytes:
+            length = self.headers.get("Content-Length")
+            if length is None or not length.isdigit():
+                raise _HTTPError(411, "Content-Length required")
+            if int(length) > limit:
+                raise _HTTPError(413, f"larger than {limit // (1024 * 1024)} MB")
+            return self.rfile.read(int(length))
+
+        # routing
+
+        def do_GET(self):
+            self._route("GET")
+
+        def do_HEAD(self):
+            self._route("GET")
+
+        def do_POST(self):
+            self._route("POST")
+
+        def do_DELETE(self):
+            self._route("DELETE")
+
+        def _route(self, method: str):
+            if not self._host_ok():
+                return self._error(403, "unexpected Host header")
+            path = urlsplit(self.path).path
+            if method != "GET" and self.headers.get(WRITE_HEADER) != "1":
+                return self._error(403, f"missing {WRITE_HEADER} header")
+            try:
+                if method == "GET":
+                    self._get(path)
+                elif method == "POST":
+                    self._post(path)
+                else:
+                    self._delete(path)
+            except _HTTPError as e:
+                self._error(e.status, e.message)
+            except UserError as e:
+                self._error(400, str(e))
+            except KeyError:
+                self._error(404, "no such screenshot")
+
+        def _get(self, path: str):
+            if path in ("/", "/index.html"):
+                data, etag = store.snapshot()
+                boot = {"items": data, "etag": etag, "root": str(store.root), "host": hostname, "port": port}
+                body = PAGE.replace("null/*__BOOT__*/", json.dumps(boot, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
+                return self._send(
+                    200,
+                    body.encode(),
+                    "text/html; charset=utf-8",
+                    {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                )
+            if path == "/api/items":
+                data, etag = store.snapshot()
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                return self._json(200, data, {"ETag": etag, "Cache-Control": "no-cache"})
+            if path == "/api/ping":
+                return self._json(200, {"app": "screenshot-inbox"})
+            if path.startswith("/f/"):
+                return self._file(unquote(path[3:]))
+            if path.startswith("/t/"):
+                return self._thumb(path[3:])
+            raise _HTTPError(404, "not found")
+
+        def _file(self, rel: str):
+            root = store.root.resolve()
+            target = (root / rel).resolve()
+            ext = target.suffix[1:].lower()
+            if root not in target.parents or ext not in TYPES or not target.is_file():
+                raise _HTTPError(404, "not found")
+            self._stream(target, TYPES[ext])
+
+        def _thumb(self, item_id: str):
+            target = store.thumbs / item_id
+            if not ID_RE.fullmatch(item_id) or not target.is_file():
+                raise _HTTPError(404, "not found")
+            with open(target, "rb") as f:
+                ext = sniff(f.read(16)) or "png"
+            self._stream(target, TYPES[ext])
+
+        def _stream(self, target: Path, ctype: str):
+            size = target.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            # Every URL carries the item's id, so its bytes never change.
+            self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(target, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 256 * 1024)
+
+        def _post(self, path: str):
+            if path == "/api/inbox":
+                note = unquote(self.headers.get("X-Note", ""))
+                return self._json(201, store.add_inbox(self._body(MAX_IMAGE), note))
+            if path == "/api/inbox/clear":
+                return self._json(200, {"cleared": store.clear_inbox()})
+            m = re.fullmatch(r"/api/thumb/([0-9a-f]{12})", path)
+            if m:
+                store.save_thumb(m[1], self._body(MAX_THUMB))
+                return self._json(200, {"thumb": f"/t/{m[1]}"})
+            m = re.fullmatch(r"/api/item/([0-9a-f]{12})/note", path)
+            if m:
+                try:
+                    note = json.loads(self._body(64 * 1024) or b"{}").get("note", "")
+                except (ValueError, AttributeError):
+                    raise _HTTPError(400, "expected JSON {\"note\": ...}")
+                store.set_note(m[1], str(note))
+                return self._json(200, {"ok": True})
+            raise _HTTPError(404, "not found")
+
+        def _delete(self, path: str):
+            m = re.fullmatch(r"/api/item/([0-9a-f]{12})", path)
+            if not m or not store.delete(m[1]):
+                raise _HTTPError(404, "no such screenshot")
+            self._json(200, {"ok": True})
+
+    return Handler
+
+
+class _HTTPError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def server_running(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_serve(args) -> None:
+    store = Store(ensure_root(data_dir()))
+    port = args.port if args.port is not None else default_port()
+    Server.address_family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+    try:
+        server = Server((args.host, port), make_handler(store, args.host, port))
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            if server_running(port):
+                raise UserError(f"port {port} is taken (already running? open http://localhost:{port}); pick another with --port") from e
+            raise UserError(f"port {port} is in use; pick another with --port") from e
+        raise UserError(f"cannot listen on {args.host}:{port}: {e.strerror}") from e
+    shown = "localhost" if args.host in LOOPBACK or args.host.startswith("127.") else args.host
+    print("Screenshot Inbox", flush=True)
+    print(f"  open    http://{shown}:{port}")
+    print(f"  data    {store.root}")
+    if shown == "localhost":
+        print(f"  tunnel  ssh -N -L {port}:127.0.0.1:{port} {socket.gethostname()}   (from your laptop)")
+    print("  stop    Ctrl-C", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+def cmd_push(args) -> None:
+    title = " ".join(args.title.split())
+    if not title:
+        raise UserError("--title is empty")
+    if len(title) > MAX_TITLE:
+        raise UserError(f"--title is {len(title)} characters; keep it to {MAX_TITLE} or fewer")
+    images = []
+    for name in args.images:
+        p = Path(name)
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            raise UserError(f"{name}: {e.strerror}") from e
+        if len(data) > MAX_IMAGE:
+            raise UserError(f"{name}: larger than {MAX_IMAGE // (1024 * 1024)} MB")
+        ext = sniff(data)
+        if not ext:
+            raise UserError(f"{name}: not a PNG, JPEG, GIF or WebP image")
+        images.append((p.name, data, ext))
+    cwd = Path.cwd()
+    ctx = git_context(cwd)
+    project = args.project or ctx.get("project") or cwd.name or "unknown"
+    worktree = args.worktree if args.worktree is not None else ctx.get("worktree", "")
+    store = Store(ensure_root(data_dir()))
+    items = store.add_agent(
+        images,
+        {
+            "kind": args.kind,
+            "title": title,
+            "description": (args.desc or "").strip(),
+            "url": (args.url or "").strip(),
+            "tags": [t.strip() for t in (args.tags or "").split(",") if t.strip()],
+            "ref": (args.ref or "").strip().upper().removeprefix("SCREENSHOT").strip(),
+            "project": project,
+            "worktree": worktree,
+            "branch": ctx.get("branch", ""),
+            "cwd": str(cwd),
+            "agent": args.agent if args.agent is not None else detect_agent(),
+        },
+    )
+    port = default_port()
+    link = f"http://localhost:{port}/#a/{items[0]['id']}"
+    if args.json:
+        print(json.dumps({"link": link, "items": items}, indent=2, ensure_ascii=False))
+        return
+    where = project + (f" › {worktree}" if worktree else "")
+    plural = "s" if len(items) > 1 else ""
+    print(f"Pushed {len(items)} {args.kind} screenshot{plural} · {where}")
+    for item in items:
+        print(f"  {item['path']}")
+    print(f"  view: {link}")
+    if not server_running(port):
+        print("  (the viewer is not running; start it with: screenshot-inbox)")
+
+
+def _match_label(text: str) -> str:
+    return re.sub(r"(?i)^\s*screenshot\s*", "", text).strip().upper()
+
+
+def cmd_path(args) -> None:
+    store = Store(data_dir())
+    inbox = store.snapshot()[0]["inbox"]
+    by_label = {i["label"]: i for i in inbox}
+    missing = []
+    for raw in args.labels:
+        label = _match_label(raw)
+        if label in ("LATEST", "LAST", "NEWEST") and inbox:
+            print(inbox[0]["path"])
+        elif label in by_label:
+            print(by_label[label]["path"])
+        else:
+            missing.append(raw)
+    if missing:
+        have = ", ".join(sorted(by_label, key=label_index)) or "none; the inbox is empty"
+        raise UserError(f"no inbox screenshot {', '.join(missing)} (current: {have})")
+
+
+def cmd_list(args) -> None:
+    store = Store(data_dir())
+    data = store.snapshot()[0]
+    now = time.time()
+    if args.inbox:
+        items = data["inbox"]
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print("The inbox is empty.")
+            return
+        for i in items:
+            size = f"{i['width']}×{i['height']}" if i.get("width") else ""
+            note = f"  “{i['note']}”" if i.get("note") else ""
+            print(f"{i['label']:<3} {ago(now - i['t'] / 1000):<9} {size:<10} {i['path']}{note}")
+        return
+    items = data["agent"]
+    if args.since:
+        cutoff = (now - parse_duration(args.since)) * 1000
+        items = [i for i in items if i["t"] >= cutoff]
+    if args.project:
+        items = [i for i in items if i["project"] == args.project]
+    if args.worktree:
+        items = [i for i in items if i["worktree"] == args.worktree]
+    items = items[: args.limit] if args.limit else items
+    if args.json:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return
+    if not items:
+        print("No agent screenshots.")
+        return
+    for i in items:
+        where = i["project"] + (f" › {i['worktree']}" if i["worktree"] else "")
+        print(f"{ago(now - i['t'] / 1000):<9} {i['kind'].upper():<4}  {where}  {i['title']}\n          {i['path']}")
+
+
+def cmd_prune(args) -> None:
+    store = Store(data_dir())
+    old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
+    verb = "Would delete" if args.dry_run else "Deleted"
+    print(f"{verb} {len(old)} agent screenshot(s) and {len(archives)} archived inbox(es) older than {args.older_than}.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="screenshot-inbox",
+        description="Pass screenshots between you and your coding agents. With no command, serves the web page.",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    p = sub.add_parser("serve", help="serve the web page (the default)")
+    p.add_argument("--host", default="127.0.0.1", help="address to bind (default 127.0.0.1)")
+    p.add_argument("--port", type=int, help=f"port (default $SCREENSHOT_INBOX_PORT or {DEFAULT_PORT})")
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("push", help="publish agent screenshots")
+    p.add_argument("images", nargs="+", metavar="IMAGE", help="PNG, JPEG, GIF or WebP files; several make one group")
+    p.add_argument("--kind", required=True, choices=KINDS, help="live: a real capture of the running app; mock: anything else")
+    p.add_argument("--title", required=True, help=f"what it shows, at most {MAX_TITLE} characters")
+    p.add_argument("--desc", help="what it shows, what changed, what to look at")
+    p.add_argument("--url", help="the page or app that was captured")
+    p.add_argument("--tags", help="comma-separated tags")
+    p.add_argument("--ref", help="the inbox label this answers, e.g. C")
+    p.add_argument("--project", help="override the repo name detected from git")
+    p.add_argument("--worktree", help="override the worktree name detected from git")
+    p.add_argument("--agent", help="the agent's name (detected for Claude Code)")
+    p.add_argument("--json", action="store_true", help="print the stored metadata as JSON")
+    p.set_defaults(func=cmd_push)
+
+    p = sub.add_parser("list", help="list agent screenshots, or the inbox with --inbox")
+    p.add_argument("--inbox", action="store_true", help="list your inbox instead")
+    p.add_argument("--since", help="only newer than this, e.g. 15m, 4h")
+    p.add_argument("--project")
+    p.add_argument("--worktree")
+    p.add_argument("--limit", type=int, default=20, help="at most this many (default 20, 0 for all)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("path", help="print the file of inbox screenshots, e.g. C or latest")
+    p.add_argument("labels", nargs="+", metavar="LABEL")
+    p.set_defaults(func=cmd_path)
+
+    p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
+    p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_prune)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["serve", *argv]
+    args = build_parser().parse_args(argv)
+    try:
+        args.func(args)
+    except UserError as e:
+        print(f"screenshot-inbox: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+# -------------------------------------------------------------------- page
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Screenshot Inbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='6' width='26' height='20' rx='5' fill='none' stroke='%2361afef' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%2361afef'/%3E%3C/svg%3E">
+<style>
+:root{
+  color-scheme:dark;
+  /* One Dark */
+  --bg:#282c34;--bg2:#2c313a;--raise:#21252b;--raise2:#1d2026;--hi:#3a3f4b;
+  --line:#21252b;--line2:#3b4048;
+  --text:#dcdfe4;--dim:#abb2bf;--faint:#7f848e;--ghost:#5c6370;
+  --accent:#61afef;--accent-soft:rgba(97,175,239,.18);
+  --mock:#e5c07b;--mock-soft:rgba(229,192,123,.14);
+  --live:#98c379;--live-soft:rgba(152,195,121,.14);
+  --danger:#e06c75;
+  --ease:cubic-bezier(.2,.75,.25,1);
+  --font:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,"JetBrains Mono",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body{display:grid;grid-template-rows:auto 1fr}
+body.boot *{transition:none!important}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+::selection{background:var(--accent-soft)}
+[hidden]{display:none!important}
+kbd{display:inline-block;min-width:19px;text-align:center;font:500 11px/1 var(--font);color:var(--faint);border:1px solid var(--line2);border-bottom-width:2px;border-radius:5px;padding:3px 5px 2px;background:var(--bg2)}
+img{-webkit-user-drag:none;user-select:none}
+
+/* toolbar */
+.top{user-select:none;border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;gap:10px;height:50px;padding:0 14px 0 12px;background:#21252b;min-width:0}
+.bar .seg{background:transparent}
+.bar .seg button[aria-selected=true]{background:var(--bg2)}
+.bar2{display:flex;align-items:center;gap:12px;height:56px;padding:10px 24px 0;min-width:0}
+.bar2 .search{width:440px;flex:0 1 440px;height:36px}
+.bar2 .seg button{height:28px}
+.bar3{display:flex;align-items:center;gap:16px;height:64px;padding:0 24px;min-width:0}
+select.ptitle{flex:none;height:42px;max-width:340px;margin-left:-10px;padding:0 32px 0 10px;border-radius:10px;font-size:21px;font-weight:650;letter-spacing:-.01em;color:var(--text);background-color:transparent;background-position:right 11px center}
+select.ptitle:hover,select.ptitle.on{color:var(--text)}
+select.ptitle:hover{background-color:var(--bg2)}
+.vsep{flex:none;width:1px;height:26px;background:var(--line2)}
+.chips{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;padding:3px 2px;scrollbar-width:none;mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
+.chips::-webkit-scrollbar{display:none}
+.chip{--h:220;flex:none;display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 14px;border-radius:16px;font-size:14px;font-weight:600;white-space:nowrap;background:hsl(var(--h) 38% 52% / .17);color:hsl(var(--h) 62% 77%);transition:background-color .12s,box-shadow .12s,color .12s}
+.chip:hover{background:hsl(var(--h) 42% 56% / .3)}
+.chip.on{box-shadow:inset 0 0 0 1.5px hsl(var(--h) 62% 72% / .85)}
+.chip.neutral{background:var(--bg2);color:var(--dim)}
+.chip.neutral:hover{background:var(--hi);color:var(--text)}
+.chip.neutral.on{background:var(--hi);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.chip b{font-weight:500;opacity:.65;font-variant-numeric:tabular-nums}
+.chips-none{color:var(--faint);white-space:nowrap}
+.summary{flex:none;margin-left:auto;padding-left:12px;color:var(--faint);white-space:nowrap;font-variant-numeric:tabular-nums}
+/* One worktree picked: its chip says it all. */
+.one-wt .whead,.one-wt .arow2 .wpill{display:none}
+.seg{display:inline-flex;flex:none;gap:2px;padding:3px;border-radius:10px;background:var(--raise)}
+.seg button{height:26px;padding:0 10px;border-radius:7px;color:var(--faint);font-weight:500;white-space:nowrap;transition:color .12s,background-color .12s,box-shadow .12s}
+.seg button:hover{color:var(--text)}
+.seg button[aria-selected=true]{background:var(--hi);color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 1px 2px rgba(0,0,0,.35)}
+.tabs button{height:28px;padding:0 12px;color:var(--dim)}
+.count{margin-left:7px;color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
+.tabs button[aria-selected=true] .count{color:var(--dim)}
+.tools{display:flex;align-items:center;gap:8px;min-width:0}
+.search{display:flex;align-items:center;gap:7px;height:32px;width:250px;min-width:120px;flex:0 1 250px;padding:0 6px 0 10px;border-radius:9px;background:var(--raise);border:1px solid transparent;transition:border-color .12s,background-color .12s;cursor:text}
+.search:hover{background:var(--raise2)}
+.search:focus-within{border-color:var(--line2);background:var(--raise2)}
+.search svg{flex:none;color:var(--faint)}
+.search input{flex:1;min-width:0;height:100%;padding:0;background:none;border:0;color:var(--text);font:inherit;outline:none}
+.search input::placeholder{color:var(--faint)}
+.search input::-webkit-search-cancel-button{display:none}
+.search kbd{transition:opacity .12s}
+.search:focus-within kbd,.search.has kbd{opacity:0}
+.times button{padding:0 9px;font-variant-numeric:tabular-nums}
+select{appearance:none;-webkit-appearance:none;height:32px;max-width:190px;min-width:0;padding:0 28px 0 11px;border-radius:9px;border:1px solid transparent;color:var(--dim);font:inherit;cursor:pointer;text-overflow:ellipsis;transition:background-color .12s,color .12s;
+  background:var(--raise) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237f848e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center}
+select:hover{background-color:var(--raise2);color:var(--text)}
+select.on{color:var(--accent)}
+select option{background:#21252b;color:var(--text)}
+.btn{height:30px;padding:0 11px;border-radius:8px;color:var(--dim);white-space:nowrap;transition:background-color .12s,color .12s}
+.btn:hover{background:var(--raise);color:var(--text)}
+.btn.danger{color:var(--danger)}
+.btn.danger:hover{background:rgba(224,108,117,.1)}
+.q{color:var(--dim);margin-right:2px;white-space:nowrap}
+.icon{width:30px;height:30px;flex:none;border-radius:8px;color:var(--faint);display:grid;place-items:center;font-weight:600;transition:background-color .12s,color .12s}
+.icon:hover{background:var(--raise);color:var(--text)}
+
+/* views */
+main{position:relative;min-height:0}
+.view{position:absolute;inset:0;overflow-y:auto;padding:22px 24px 48px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent;transition:opacity .14s var(--ease),visibility 0s}
+.view.off{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .14s var(--ease),visibility 0s .14s}
+.empty{display:none;place-items:center;text-align:center;color:var(--faint);min-height:60vh;padding:24px}
+.is-empty .empty{display:grid}
+.empty h2{margin:0 0 8px;font-size:15px;font-weight:550;color:var(--dim)}
+.empty p{margin:0;line-height:1.9}
+.empty code{font:12px var(--mono);color:var(--dim);background:var(--raise);padding:3px 7px;border-radius:6px}
+@keyframes enter{from{opacity:0;transform:scale(.96)}}
+@keyframes copied{30%{transform:scale(.985)}}
+@keyframes shimmer{to{background-position:-200% 0}}
+
+/* agent screenshots: one section per worktree */
+.wsec{margin-bottom:30px}
+.whead{display:flex;align-items:center;gap:10px;height:28px;margin-bottom:10px}
+.whead .wpill{height:24px;line-height:24px;padding:0 11px;border-radius:12px;font-size:12.5px}
+.wcount{color:var(--dim);font-variant-numeric:tabular-nums}
+.wwhen{color:var(--faint)}
+.wmore{display:block;margin:12px auto 0;height:28px;padding:0 12px;border-radius:8px;color:var(--dim);font-size:12.5px;transition:background-color .12s,color .12s}
+.wmore:hover{background:var(--raise);color:var(--text)}
+.wpill{--h:220;flex:none;display:inline-block;max-width:100%;height:20px;line-height:20px;padding:0 8px;border-radius:10px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:hsl(var(--h) 38% 52% / .17);color:hsl(var(--h) 62% 77%);font-size:11.5px;font-weight:550;transition:background-color .12s,box-shadow .3s}
+.wpill:hover{background:hsl(var(--h) 42% 56% / .3)}
+.wpill.flash{box-shadow:0 0 0 2px hsl(var(--h) 60% 66% / .7)}
+.agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(214px,1fr));gap:14px}
+.acard{position:relative;border-radius:12px;background:var(--bg2);cursor:pointer;user-select:none;box-shadow:0 0 0 2px transparent;transition:background-color .12s,box-shadow .12s}
+.acard:hover{background:#313743}
+/* The selection only shows while the keyboard is in use. */
+body.keys .acard.sel{box-shadow:0 0 0 2px var(--accent)}
+.acard.enter{animation:enter .22s var(--ease)}
+.aimg{position:relative;aspect-ratio:16/10;background:var(--raise);overflow:hidden;border-radius:12px 12px 0 0}
+.aimg.wait{background:linear-gradient(90deg,var(--raise) 0%,var(--raise2) 50%,var(--raise) 100%);background-size:200% 100%;animation:shimmer 1.4s linear infinite}
+.aimg img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block}
+.agrp{position:absolute;top:8px;right:8px;height:18px;padding:0 6px;border-radius:5px;display:flex;align-items:center;background:rgba(33,37,43,.82);color:var(--dim);font:600 10.5px/1 var(--font);font-variant-numeric:tabular-nums}
+.afoot{display:grid;gap:5px;padding:9px 12px 11px}
+.arow{display:flex;align-items:baseline;gap:10px;min-width:0}
+.atitle{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acard.fresh .atitle::before{content:"";display:inline-block;width:6px;height:6px;margin:0 7px 1px 0;border-radius:50%;background:var(--accent);vertical-align:middle}
+.atime{flex:none;color:var(--faint);font-size:12px;font-variant-numeric:tabular-nums}
+.arow2{display:flex;align-items:center;gap:8px;min-width:0;height:20px}
+.arow2 .wpill{max-width:62%}
+.kind{flex:none;font:700 9.5px/1 var(--font);letter-spacing:.08em}
+.kind.mock{color:var(--mock)}
+.kind.live{color:var(--live)}
+.adesc{flex:1;min-width:0;color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.live{display:flex;align-items:center;gap:7px;margin-left:4px;color:var(--faint);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--live);box-shadow:0 0 0 3px rgba(152,195,121,.18)}
+.live.off{color:var(--danger)}
+.live.off i{background:var(--danger);box-shadow:0 0 0 3px rgba(224,108,117,.15)}
+
+/* inbox */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(236px,1fr));gap:16px;align-content:start}
+.card{position:relative;border-radius:12px;background:var(--bg2);border:1px solid var(--line);overflow:hidden;cursor:pointer;user-select:none;transition:border-color .12s,box-shadow .16s,transform .16s var(--ease)}
+.card:hover{border-color:var(--line2)}
+.card.sel{border-color:rgba(97,175,239,.8);box-shadow:0 0 0 3px var(--accent-soft)}
+.card.enter{animation:enter .22s var(--ease)}
+.card.copied{animation:copied .5s var(--ease)}
+.cimg{aspect-ratio:16/10;background:var(--raise);overflow:hidden}
+.cimg img{width:100%;height:100%;object-fit:contain;display:block}
+.cfoot{display:flex;align-items:center;gap:10px;height:50px;padding:0 12px 0 14px;border-top:1px solid var(--line)}
+.lbl{flex:none;min-width:22px;font:650 22px/1 var(--font);letter-spacing:-.01em}
+.pending .lbl{color:var(--ghost)}
+.cnote{flex:1;min-width:0;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:text;border-radius:5px;padding:3px 5px;margin:0 -5px;transition:background-color .12s,color .12s}
+.cnote:hover{background:var(--raise)}
+.cnote.empty{color:transparent}
+.card:hover .cnote.empty,.card.sel .cnote.empty{color:var(--ghost)}
+.note-in{flex:1;min-width:0;height:28px;padding:0 8px;margin:0 -3px;border-radius:7px;border:1px solid var(--line2);background:var(--raise2);color:var(--text);font:inherit;outline:none}
+.note-in:focus{border-color:rgba(97,175,239,.6)}
+.ctime{flex:none;color:var(--faint);font-variant-numeric:tabular-nums}
+.chint{position:absolute;top:9px;right:9px;height:22px;padding:0 8px;border-radius:7px;display:flex;align-items:center;background:rgba(33,37,43,.85);backdrop-filter:blur(6px);color:var(--dim);font-size:11.5px;opacity:0;transform:translateY(-2px);transition:opacity .12s,transform .12s;pointer-events:none}
+.card:hover .chint{opacity:1;transform:none}
+.paste{display:flex;align-items:center;justify-content:center;gap:18px;height:132px;margin-bottom:22px;border:1.5px dashed var(--line2);border-radius:16px;background:var(--bg2);cursor:pointer;user-select:none;transition:border-color .15s,background-color .15s,height .2s var(--ease)}
+.is-empty .paste{height:min(320px,48vh)}
+.paste:hover{border-color:#4b5263;background:#2f343e}
+.paste.ready{border-color:rgba(97,175,239,.42)}
+.paste.over,.paste.got{border-color:var(--accent);border-style:solid;background:rgba(97,175,239,.07)}
+.paste-icon{width:48px;height:48px;flex:none;border-radius:13px;display:grid;place-items:center;background:var(--raise);color:var(--dim);transition:background-color .15s,color .15s}
+.paste.ready .paste-icon,.paste.over .paste-icon,.paste.got .paste-icon{background:var(--accent-soft);color:var(--accent)}
+.paste-title{font-size:16px;font-weight:600;letter-spacing:-.005em}
+.paste-title b{color:var(--accent);font-weight:700}
+.pasted-note{color:var(--dim);font-weight:500}
+.paste-sub{display:flex;align-items:center;gap:6px;margin-top:5px;color:var(--faint);white-space:nowrap}
+.paste-sub .sep{color:var(--ghost);margin:0 3px}
+.paste-sub button{color:var(--dim);text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.paste-sub button:hover{color:var(--text);text-decoration-color:var(--dim)}
+.inbox-tip{display:none;margin:4px 0 0;text-align:center;color:var(--faint)}
+.is-empty .inbox-tip{display:block}
+
+/* zoom view */
+.viewer{position:fixed;inset:0;z-index:20;display:grid;grid-template-rows:minmax(0,1fr) auto;background:rgba(33,37,43,.97);backdrop-filter:blur(8px);transition:opacity .14s var(--ease),visibility 0s}
+.viewer.off{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .14s var(--ease),visibility 0s .14s}
+.stage{position:relative;min-height:0;min-width:0;overflow:hidden;display:grid;place-items:center;padding:36px 84px 14px}
+.stage.actual{overflow:auto;place-items:safe center}
+.frame{position:relative;flex:none;border-radius:10px;background:var(--bg2);box-shadow:0 24px 70px rgba(0,0,0,.4);cursor:zoom-in}
+.stage.actual .frame{cursor:zoom-out}
+.frame img{position:absolute;inset:0;width:100%;height:100%;display:block;border-radius:10px}
+.frame .ph{object-fit:cover;object-position:top center}
+.badge{position:absolute;z-index:2;top:10px;left:10px;height:20px;padding:0 7px;border-radius:6px;display:flex;align-items:center;background:rgba(33,37,43,.85);backdrop-filter:blur(6px);font:700 10px/1 var(--font);letter-spacing:.08em;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.badge.mock{color:var(--mock)}
+.badge.live{color:var(--live)}
+.nav{position:fixed;z-index:4;top:calc(50% - 40px);width:46px;height:46px;border-radius:50%;display:grid;place-items:center;background:rgba(44,49,58,.9);border:1px solid var(--line2);color:var(--dim);box-shadow:0 6px 20px rgba(0,0,0,.45);transition:background-color .12s,color .12s,opacity .12s,transform .12s var(--ease)}
+.nav:hover{background:#3e4451;color:var(--text)}
+.nav:active{transform:scale(.94)}
+.nav.prev{left:20px}.nav.next{right:20px}
+.nav:disabled{opacity:.22;cursor:default;pointer-events:none}
+.vtop{position:fixed;z-index:5;top:12px;right:16px;display:flex;align-items:center;gap:6px}
+.vtop .btn{display:flex;align-items:center;gap:7px;background:rgba(44,49,58,.8)}
+.vcap{display:grid;align-content:start;gap:3px;height:64px;padding:6px 28px 12px;min-width:0}
+.viewer.agent .vcap{height:108px}
+.cap-row{display:flex;align-items:center;gap:10px;height:28px;min-width:0}
+.cap-row .kind{width:34px}
+.title{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;letter-spacing:-.005em}
+.cap-row .wpill{max-width:40%}
+.grp{flex:none;color:var(--faint);font:11.5px var(--mono);white-space:nowrap}
+.spacer{flex:1;min-width:8px}
+.when,.pos{flex:none;color:var(--faint);white-space:nowrap;font-variant-numeric:tabular-nums}
+.newpill{flex:none;height:22px;padding:0 9px;border-radius:11px;background:var(--accent-soft);color:var(--accent);font-weight:550;font-size:12px;display:flex;align-items:center;gap:6px}
+.newpill:hover{background:rgba(97,175,239,.26)}
+.desc{color:var(--dim);max-width:120ch;height:3em;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.desc.more{cursor:pointer}
+.meta{display:flex;align-items:center;gap:14px;height:18px;color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden}
+.meta a{color:var(--faint);text-decoration:none;overflow:hidden;text-overflow:ellipsis}
+.meta a:hover{color:var(--dim);text-decoration:underline}
+.meta .mono{font-family:var(--mono);font-size:11.5px}
+.meta .tag{color:var(--dim)}
+.vcap .lbl{font-size:24px}
+.vnote{color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.vpath{font:11.5px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.descx{position:absolute;left:84px;right:84px;bottom:14px;z-index:3;max-height:55%;overflow:auto;padding:16px 18px;border-radius:12px;background:rgba(44,49,58,.98);border:1px solid var(--line2);box-shadow:0 18px 50px rgba(0,0,0,.45);opacity:0;transform:translateY(6px);visibility:hidden;transition:opacity .14s var(--ease),transform .14s var(--ease),visibility 0s .14s}
+.descx.show{opacity:1;transform:none;visibility:visible;transition:opacity .14s var(--ease),transform .14s var(--ease),visibility 0s}
+.descx h3{margin:0 0 8px;font-size:14px;font-weight:600}
+.descx p{margin:0 0 12px;color:var(--dim);white-space:pre-wrap;line-height:1.55}
+.descx dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0;font-size:12px}
+.descx dt{color:var(--faint)}
+.descx dd{margin:0;color:var(--dim);overflow-wrap:anywhere}
+.descx dd.mono{font:11.5px var(--mono)}
+
+/* overlays */
+.toast{position:fixed;z-index:40;left:50%;bottom:26px;display:flex;align-items:center;gap:12px;max-width:min(680px,calc(100vw - 32px));padding:9px 10px 9px 15px;border-radius:11px;background:#353b45;border:1px solid var(--line2);box-shadow:0 14px 40px rgba(0,0,0,.45);color:var(--text);font-size:12.5px;opacity:0;transform:translate(-50%,8px);visibility:hidden;transition:opacity .14s var(--ease),transform .14s var(--ease),visibility 0s .14s}
+.toast.show{opacity:1;transform:translate(-50%,0);visibility:visible;transition:opacity .14s var(--ease),transform .14s var(--ease),visibility 0s}
+.toast .msg{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:5px}
+.toast .btn{height:26px;display:flex;align-items:center;gap:7px;padding:0 9px}
+.toast .btn kbd{padding:2px 4px 1px;min-width:0}
+.drop{position:fixed;inset:10px;z-index:30;display:grid;place-items:center;border:2px dashed var(--accent);border-radius:18px;background:rgba(40,44,52,.9);color:var(--text);font-size:15px;font-weight:550;opacity:0;visibility:hidden;transition:opacity .12s,visibility 0s .12s;pointer-events:none}
+.drop.show{opacity:1;visibility:visible;transition:opacity .12s,visibility 0s}
+.help{position:fixed;inset:0;z-index:35;display:grid;place-items:center;background:rgba(33,37,43,.75);backdrop-filter:blur(4px)}
+.help-card{width:min(940px,calc(100vw - 32px));padding:22px 24px 18px;border-radius:14px;background:#2c313a;border:1px solid var(--line2);box-shadow:0 24px 70px rgba(0,0,0,.45);display:grid;grid-template-columns:repeat(3,1fr);gap:4px 32px}
+.help-card h3{margin:0 0 8px;font-size:11px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+.help-col{display:grid;align-content:start;gap:7px}
+.help-row{display:flex;align-items:center;gap:10px;color:var(--dim)}
+.help-row span:first-child{flex:none;width:86px;display:flex;gap:4px}
+.help-foot{grid-column:1/-1;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px;display:flex;gap:18px}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@media (max-width:1100px){.times button{padding:0 7px}.search{flex-basis:180px}}
+@media (max-width:1100px){.summary{display:none}}
+</style>
+</head>
+<body class="boot">
+<header class="top">
+  <div class="bar">
+    <nav class="seg tabs" role="tablist">
+      <button role="tab" data-tab="inbox" aria-selected="false">Screenshot Inbox<span class="count" id="c-inbox"></span></button>
+      <button role="tab" data-tab="agent" aria-selected="false">Agent Screenshots<span class="count" id="c-agent"></span></button>
+    </nav>
+    <span class="spacer"></span>
+    <div class="tools" id="t-inbox" hidden>
+      <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+      <span id="clear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="clear">Clear inbox</button></span>
+    </div>
+    <span class="live" id="live"><i></i><span id="live-t">live</span></span>
+    <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
+  </div>
+  <div class="bar2" id="t-agent" hidden>
+    <label class="search" id="search">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5L14 14"/></svg>
+      <input id="q" type="search" placeholder="Search titles, descriptions, worktrees…" spellcheck="false" autocomplete="off">
+      <kbd>/</kbd>
+    </label>
+    <div class="seg times" id="times"></div>
+  </div>
+  <div class="bar3" id="t-agent2" hidden>
+    <select id="proj" class="ptitle" aria-label="Project"></select>
+    <span class="vsep"></span>
+    <div class="chips" id="chips"></div>
+    <span class="summary" id="summary"></span>
+  </div>
+</header>
+<main>
+  <section class="view off" id="v-agent">
+    <div id="sections"></div>
+    <div class="empty" id="a-empty"></div>
+  </section>
+  <section class="view off" id="v-inbox">
+    <div class="paste" id="paste" role="button" tabindex="0" aria-label="Paste a screenshot from the clipboard">
+      <div class="paste-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 4.5V3.8c0-.7.6-1.3 1.3-1.3h3.4c.7 0 1.3.6 1.3 1.3v.7"/><path d="M9 11h6M9 15h4"/></svg></div>
+      <div><div class="paste-title" id="paste-title"></div><div class="paste-sub" id="paste-sub"></div></div>
+    </div>
+    <div class="grid" id="grid"></div>
+    <p class="inbox-tip">Screenshots are named A, B, C… so you can tell an agent “see screenshot B”.</p>
+  </section>
+</main>
+<div class="viewer off" id="viewer">
+  <div class="stage" id="vstage">
+    <div class="frame" id="vframe"><img class="ph" id="vph" alt=""><img id="vimg" alt=""><span class="badge" id="vbadge"></span></div>
+    <div class="descx" id="descx"></div>
+  </div>
+  <div class="vcap" id="vcap"></div>
+  <button class="nav prev" id="vprev" aria-label="Previous"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <button class="nav next" id="vnext" aria-label="Next"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button>
+  <div class="vtop"><button class="btn" id="vclose">Close <kbd>esc</kbd></button></div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<div class="drop" id="drop">Drop to add to the inbox</div>
+<div class="help" id="help" hidden><div class="help-card" id="help-card"></div></div>
+<script>window.__SI__ = null/*__BOOT__*/;</script>
+<script>
+'use strict';
+const BOOT = window.__SI__ || {items: {inbox: [], agent: []}, etag: null, root: ''};
+const $ = id => document.getElementById(id);
+const W = {'X-Screenshot-Inbox': '1'};
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = MAC ? '⌘' : 'Ctrl';
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
+const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
+const PAD = {x: 168, y: 50};   // the zoom view's stage padding
+
+const saved = {
+  get(k, d) { try { const v = localStorage.getItem('si.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('si.' + k, JSON.stringify(v)); } catch {} },
+};
+
+const S = {
+  tab: saved.get('tab', 'agent') === 'inbox' ? 'inbox' : 'agent',
+  data: {inbox: [], agent: []},
+  etag: BOOT.etag,
+  time: TIMES.some(t => t[0] === saved.get('time')) ? saved.get('time') : 'today',
+  project: saved.get('project', '') || '',
+  worktree: saved.get('worktree', '') || '',
+  q: '',
+  cutoff: 0,
+  list: [],        // agent screenshots after filters, newest first
+  groups: [],      // the same, per worktree: [{key, items}], latest activity first
+  groupOf: new Map(),
+  open: new Set(), // worktree sections showing everything, not just two rows
+  sel: null,       // selected agent screenshot in the grid
+  inSel: null,     // selected inbox screenshot
+  viewer: null,    // the zoom view: {tab: 'agent' | 'inbox', id}
+  fit: true,
+  expanded: false,
+  fresh: new Set(),
+  uploading: 0,
+  clearing: false,
+};
+
+const E = {
+  tabs: [...document.querySelectorAll('.tabs button')],
+  live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
+  search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
+  cInbox: $('c-inbox'), cAgent: $('c-agent'),
+  vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
+  grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
+  file: $('file'), clearWrap: $('clear-wrap'),
+  viewer: $('viewer'), vstage: $('vstage'), vframe: $('vframe'), vimg: $('vimg'), vph: $('vph'), vbadge: $('vbadge'), descx: $('descx'),
+  vcap: $('vcap'), vprev: $('vprev'), vnext: $('vnext'), vclose: $('vclose'),
+  toast: $('toast'), drop: $('drop'), help: $('help'), helpCard: $('help-card'), helpBtn: $('help-btn'),
+};
+
+/* ------------------------------------------------------------ helpers */
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const hm = d => d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 45) return 'just now';
+  if (s < 3600) return Math.max(1, Math.floor(s / 60)) + 'm ago';
+  const d = new Date(t), today = new Date(); today.setHours(0, 0, 0, 0);
+  if (t >= +today) return Math.floor(s / 3600) + 'h ago';
+  if (t >= +today - 864e5) return 'Yesterday ' + hm(d);
+  return d.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ' + hm(d);
+}
+const full = t => new Date(t).toLocaleString([], {weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit'});
+const kbd = k => `<kbd>${esc(k)}</kbd>`;
+const kindLabel = it => it.kind === 'live' ? 'LIVE' : 'MOCK';
+// "repo / worktree", or just the worktree once a project is picked.
+const pillText = it => S.project ? (it.worktree || it.project) : it.project + (it.worktree ? ' / ' + it.worktree : '');
+// A stable, muted colour per worktree.
+function hue(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return (h >>> 0) % 360;
+}
+const pillHtml = (it, extra = '') => `<button class="wpill${extra}" data-key="${esc(it.key)}" style="--h:${hue(it.key)}">${esc(pillText(it))}</button>`;
+function clock(t) {
+  const d = new Date(t), today = new Date(); today.setHours(0, 0, 0, 0);
+  if (t >= +today) return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  return d.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ' + hm(d);
+}
+
+let toastTimer = 0, asking = null;
+function toast(msg) {
+  if (asking) return;
+  E.toast.innerHTML = `<span class="msg">${esc(msg)}</span>`;
+  E.toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => E.toast.classList.remove('show'), 1500);
+}
+function ask(msg, action) {
+  return new Promise(resolve => {
+    clearTimeout(toastTimer);
+    asking = resolve;
+    E.toast.innerHTML = `<span class="msg">${esc(msg)}</span><button class="btn danger" data-v="1">${esc(action)} ${kbd('↵')}</button><button class="btn" data-v="0">Cancel ${kbd('esc')}</button>`;
+    E.toast.classList.add('show');
+  });
+}
+function answer(v) {
+  const r = asking; if (!r) return;
+  asking = null; E.toast.classList.remove('show'); r(v);
+}
+E.toast.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) answer(b.dataset.v === '1'); });
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.cssText = 'position:fixed;opacity:0;top:0;left:0';
+  document.body.append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand('copy'); } catch {}
+  ta.remove(); return ok;
+}
+
+async function api(method, url, body, headers) {
+  const r = await fetch(url, {method, body, headers: {...W, ...(headers || {})}});
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch {} throw new Error(m); }
+  return r.json();
+}
+
+/* ------------------------------------------------------------- images */
+
+// Image URLs carry the item id and never change, so a src that decoded once
+// can be shown again at once.
+const loaded = new Set();
+const localSrc = new Map();   // pasted images still in memory: id -> blob URL
+const srcOf = it => it.src || localSrc.get(it.id) || '';
+const thumbOf = it => localSrc.get(it.id) || it.thumb || '';
+
+function showImage(img, ph, it, defer, onReady) {
+  const src = srcOf(it), thumb = thumbOf(it);
+  clearTimeout(img._t);
+  img._want = src;
+  if (loaded.has(src)) {
+    if (img.getAttribute('src') !== src) img.src = src;
+    img.style.visibility = ''; ph.hidden = true;
+    return;
+  }
+  if (thumb) { if (ph.getAttribute('src') !== thumb) ph.src = thumb; ph.hidden = false; }
+  else { ph.hidden = true; ph.removeAttribute('src'); }
+  img.style.visibility = 'hidden';
+  const load = () => {
+    if (img._want !== src) return;
+    img.src = src;
+    img.decode().then(() => {
+      loaded.add(src);
+      if (img._want !== src) return;
+      img.style.visibility = ''; ph.hidden = true;
+      onReady && onReady(img);
+    }, () => {});
+  };
+  // While a key is held, show thumbnails and fetch the full image only once
+  // the user settles.
+  if (defer) img._t = setTimeout(load, 90); else load();
+}
+
+function fitFrame(stage, frame, w, h, fit) {
+  const aw = Math.max(40, stage.clientWidth - PAD.x), ah = Math.max(40, stage.clientHeight - PAD.y);
+  if (!w || !h) { w = aw; h = ah; }
+  const s = fit ? Math.min(aw / w, ah / h, 1) : 1;
+  frame.style.width = Math.max(1, Math.round(w * s)) + 'px';
+  frame.style.height = Math.max(1, Math.round(h * s)) + 'px';
+  stage.classList.toggle('actual', !fit);
+}
+
+function natural(it, img) {
+  if (img.naturalWidth && (img.naturalWidth !== it.w || img.naturalHeight !== it.h)) {
+    it.w = img.naturalWidth; it.h = img.naturalHeight;
+    relayout();
+  }
+  if (!it.thumb && !it.pending) wantThumb(it);
+}
+
+const pre = new Map();
+let preTimer = 0;
+function preloadAround(list, i) {
+  clearTimeout(preTimer);
+  preTimer = setTimeout(() => {
+    const near = [i + 1, i - 1, i + 2, i - 2].map(k => list[k]).filter(Boolean);
+    const keep = new Set(near.map(srcOf));
+    for (const src of pre.keys()) if (!keep.has(src)) pre.delete(src);
+    for (const it of near) {
+      const src = srcOf(it);
+      if (!src || loaded.has(src) || pre.has(src)) continue;
+      const im = new Image();
+      im.decoding = 'async'; im.src = src; pre.set(src, im);
+      im.decode().then(() => { loaded.add(src); natural(it, im); }, () => {});
+    }
+  }, 120);
+}
+
+/* thumbnails: made here, from the full image, and kept by the server */
+const thumbQ = [], thumbWanted = new Set();
+let thumbBusy = 0;
+function wantThumb(it) {
+  if (!it || it.thumb || it.pending || thumbWanted.has(it.id)) return;
+  thumbWanted.add(it.id); thumbQ.push(it); pumpThumbs();
+}
+function pumpThumbs() {
+  while (thumbBusy < 3 && thumbQ.length) {
+    // Most recently wanted first, so what is on screen now wins.
+    const it = thumbQ.pop(); thumbBusy++;
+    makeThumb(it).catch(() => {}).finally(() => { thumbBusy--; pumpThumbs(); });
+  }
+}
+async function makeThumb(it, blob) {
+  blob = blob || await (await fetch(it.src)).blob();
+  let w = it.w, h = it.h;
+  if (!w || !h) { const b = await createImageBitmap(blob); w = b.width; h = b.height; b.close(); }
+  const s = Math.min(1, 560 / w), rw = Math.max(1, Math.round(w * s)), rh = Math.max(1, Math.round(h * s));
+  let bmp;
+  try { bmp = await createImageBitmap(blob, {resizeWidth: rw, resizeHeight: rh, resizeQuality: 'high'}); }
+  catch { bmp = await createImageBitmap(blob); }
+  const c = document.createElement('canvas');
+  c.width = rw; c.height = Math.min(rh, 1400);
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, 0, 0, rw, rh);
+  bmp.close && bmp.close();
+  const out = await new Promise(r => c.toBlob(r, 'image/webp', 0.86));
+  if (!out) return;
+  await api('POST', '/api/thumb/' + it.id, out, {'Content-Type': out.type});
+  it.thumb = '/t/' + it.id;
+  const a = acards.get(it.id); if (a) setCardImage(a, it);
+  const c2 = cardNodes.get(it.id); if (c2) fillCard(c2, it);
+}
+let warmTimer = 0;
+function warmThumbs(list, i) {
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(() => {
+    for (let d = 30; d >= 0; d--) { wantThumb(list[i + d]); if (d && d <= 15) wantThumb(list[i - d]); }
+  }, 200);
+}
+const io = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) wantThumb(byId.get(e.target.dataset.id));
+}, {rootMargin: '700px 0px'});
+
+/* --------------------------------------------------------------- data */
+
+let byId = new Map();
+function prep(data) {
+  for (const it of data.agent) {
+    it.w = it.width || 0; it.h = it.height || 0;
+    // Repo and worktree names are directory names, so neither contains a slash.
+    it.key = it.project + '/' + (it.worktree || '');
+    it.hay = [it.title, it.description, it.file, it.source_name, it.project, it.worktree, it.branch, (it.tags || []).join(' '), it.kind, it.agent, it.url, it.ref].join(' ').toLowerCase();
+  }
+  for (const it of data.inbox) { it.w = it.width || 0; it.h = it.height || 0; }
+  return data;
+}
+
+function apply(data, fromPoll) {
+  prep(data);
+  const known = new Set(S.data.agent.map(i => i.id));
+  for (const it of [...data.agent, ...data.inbox]) {
+    const old = byId.get(it.id);
+    if (old && old.w && (!it.w || !it.h)) { it.w = old.w; it.h = old.h; }
+  }
+  data.inbox = [...S.data.inbox.filter(i => i.pending), ...data.inbox];
+  // A zoom view showing a worktree's newest screenshot follows its new arrivals.
+  const v = S.viewer;
+  const follow = v && v.tab === 'agent' && viewList()[0] && viewList()[0].id === v.id;
+  S.data = data;
+  byId = new Map([...data.agent, ...data.inbox].map(i => [i.id, i]));
+  if (fromPoll) for (const it of data.agent) if (!known.has(it.id)) S.fresh.add(it.id);
+  counts();
+  buildFilters();
+  refreshAgent();
+  renderInbox();
+  if (v) {
+    const list = viewList();
+    if (follow && list[0]) v.id = list[0].id;
+    if (list.some(i => i.id === v.id)) renderViewer(); else closeViewer();
+  }
+}
+
+function counts() {
+  E.cInbox.textContent = S.data.inbox.length || '';
+  E.cAgent.textContent = S.data.agent.length || '';
+}
+
+let polling = false, online = true, lastOk = Date.now();
+async function poll() {
+  if (polling || document.hidden || S.uploading) return;
+  polling = true;
+  try {
+    const r = await fetch('/api/items', {cache: 'no-store', headers: S.etag ? {'If-None-Match': S.etag} : {}});
+    online = r.ok || r.status === 304; if (online) lastOk = Date.now();
+    if (r.status === 200) { S.etag = r.headers.get('ETag'); apply(await r.json(), true); }
+  } catch { online = false; }
+  finally { polling = false; renderLive(); }
+}
+function renderLive() {
+  const s = Math.max(0, Math.round((Date.now() - lastOk) / 1000));
+  E.live.classList.toggle('off', !online);
+  E.liveT.innerHTML = online ? `live<span class="ago"> · updated ${s}s ago</span>` : `offline<span class="ago"> · last update ${ago(lastOk)}</span>`;
+  E.live.title = online ? 'Checking for new screenshots every few seconds' : "Can't reach the server";
+}
+
+/* ------------------------------------------------------------ filters */
+
+function computeCutoff() {
+  if (S.time === 'any') return 0;
+  if (S.time === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return +d; }
+  return Date.now() - TIMES.find(t => t[0] === S.time)[2];
+}
+
+// Time and search: what the chips count.
+function matchBase() {
+  const terms = S.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return it => it.t >= S.cutoff && terms.every(w => it.hay.includes(w));
+}
+function filterAgent() {
+  const base = matchBase();
+  return S.data.agent.filter(it => base(it)
+    && (!S.project || it.project === S.project)
+    && (!S.worktree || it.key === S.worktree));
+}
+
+// The third level: projects as chips, or a project's worktrees as chips.
+let chipsHtml = '';
+function renderChips() {
+  const base = S.data.agent.filter(matchBase());
+  let html;
+  if (!S.project) {
+    const counts = new Map();
+    for (const it of base) counts.set(it.project, (counts.get(it.project) || 0) + 1);
+    html = [...counts].map(([p, n]) => `<button class="chip neutral" data-project="${esc(p)}">${esc(p)} <b>${n}</b></button>`).join('');
+  } else {
+    const inProject = base.filter(i => i.project === S.project), counts = new Map();
+    for (const it of inProject) { const c = counts.get(it.key); if (c) c.n++; else counts.set(it.key, {it, n: 1}); }
+    if (S.worktree && !counts.has(S.worktree)) { const it = byId.get(S.sel) || S.data.agent.find(i => i.key === S.worktree); if (it) counts.set(S.worktree, {it, n: 0}); }
+    html = `<button class="chip neutral${S.worktree ? '' : ' on'}" data-wt="">All worktrees <b>${inProject.length}</b></button>`
+      + [...counts].map(([k, {it, n}]) => `<button class="chip${k === S.worktree ? ' on' : ''}" data-wt="${esc(k)}" style="--h:${hue(k)}">${esc(it.worktree || '(no worktree)')} <b>${n}</b></button>`).join('');
+  }
+  if (!base.length) html = `<span class="chips-none">Nothing ${TIME_WORDS[S.time] || 'yet'}</span>`;
+  if (html !== chipsHtml) { E.chips.innerHTML = html; chipsHtml = html; }
+  const n = S.list.length, w = S.groups.length;
+  E.summary.textContent = `${n} screenshot${n === 1 ? '' : 's'} · ${w} worktree${w === 1 ? '' : 's'}`
+    + ({'5m': ' · last 5 min', '15m': ' · last 15 min', '1h': ' · last hour', '4h': ' · last 4 hours', today: ' · today', any: ''}[S.time]);
+}
+
+let filterSig = '';
+function buildFilters() {
+  const projects = [], wts = [], seenP = new Set(), seenW = new Set();
+  for (const it of S.data.agent) {
+    if (!seenP.has(it.project)) { seenP.add(it.project); projects.push(it.project); }
+    if ((!S.project || it.project === S.project) && !seenW.has(it.key)) { seenW.add(it.key); wts.push(it); }
+  }
+  if (S.project && !seenP.has(S.project)) S.project = '';
+  if (S.worktree && !seenW.has(S.worktree)) S.worktree = '';
+  const sig = projects.join('\n') + '|' + S.project;
+  if (sig === filterSig) return;
+  filterSig = sig;
+  E.proj.innerHTML = '<option value="">All projects</option>' + projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+  E.proj.value = S.project;
+  E.proj.classList.toggle('on', !!S.project);
+  fitTitle();
+}
+// A <select> is as wide as its longest option; size the title to the one shown.
+function fitTitle() {
+  const m = document.createElement('span');
+  m.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:650 21px var(--font);letter-spacing:-.01em';
+  m.textContent = E.proj.selectedOptions[0] ? E.proj.selectedOptions[0].textContent : '';
+  document.body.append(m);
+  E.proj.style.width = Math.ceil(m.getBoundingClientRect().width) + 46 + 'px';
+  m.remove();
+}
+
+function renderTimes() {
+  E.times.innerHTML = TIMES.map(([k, label]) => `<button data-time="${k}" aria-selected="${k === S.time}">${label}</button>`).join('');
+}
+function setTime(k) {
+  S.time = k; saved.set('time', k);
+  S.cutoff = computeCutoff();
+  for (const b of E.times.children) b.setAttribute('aria-selected', String(b.dataset.time === k));
+  refreshAgent({top: true});
+}
+
+/* ---------------------------------------------------------- agent grid */
+
+const acards = new Map(), secNodes = new Map();
+const CARD_MIN = 214, GAP = 14;
+let cols = 0;
+const computeCols = () => Math.max(1, Math.floor((E.sections.clientWidth + GAP) / (CARD_MIN + GAP)));
+
+function setCardImage(n, it) {
+  const img = n._img, s = thumbOf(it);
+  if (s) { if (img.getAttribute('src') !== s) img.src = s; img.hidden = false; n._box.classList.remove('wait'); }
+  else { img.hidden = true; n._box.classList.add('wait'); }
+}
+function acardNode(it) {
+  let n = acards.get(it.id);
+  if (!n) {
+    n = document.createElement('div');
+    n.className = 'acard' + (S.fresh.has(it.id) ? ' enter' : '');
+    n.dataset.id = it.id;
+    n.innerHTML = `<div class="aimg"><img alt="" decoding="async" draggable="false">`
+      + (it.group_size > 1 ? `<span class="agrp">${it.group_index + 1}/${it.group_size}</span>` : '')
+      + `</div><div class="afoot"><div class="arow"><span class="atitle">${esc(it.title)}</span><span class="atime"></span></div>`
+      + `<div class="arow2">${pillHtml(it)}<span class="kind ${it.kind}">${kindLabel(it)}</span><span class="adesc">${esc(it.description || '')}</span></div></div>`;
+    n._box = n.firstChild; n._img = n._box.firstChild;
+    n._time = n.querySelector('.atime'); n._pill = n.querySelector('.wpill');
+    acards.set(it.id, n);
+    io.observe(n);
+  }
+  setCardImage(n, it);
+  n._time.textContent = clock(it.t); n._time.title = ago(it.t) + ' · ' + full(it.t);
+  n._pill.textContent = pillText(it);
+  n.classList.toggle('fresh', S.fresh.has(it.id));
+  return n;
+}
+
+function secNode(g) {
+  let n = secNodes.get(g.key);
+  if (!n) {
+    n = document.createElement('section');
+    n.className = 'wsec'; n.dataset.key = g.key;
+    n.innerHTML = `<header class="whead"><button class="wpill" data-key="${esc(g.key)}" style="--h:${hue(g.key)}"></button><span class="wcount"></span><span class="wwhen">latest <span></span></span></header><div class="agrid"></div><button class="wmore"></button>`;
+    n._pill = n.querySelector('.wpill'); n._count = n.querySelector('.wcount');
+    n._when = n.querySelector('.wwhen span'); n._grid = n.querySelector('.agrid'); n._more = n.querySelector('.wmore');
+    secNodes.set(g.key, n);
+  }
+  const first = g.items[0];
+  n._pill.textContent = pillText(first);
+  n._count.textContent = g.items.length + (g.items.length === 1 ? ' screenshot' : ' screenshots');
+  n._when.textContent = ago(first.t); n._when.dataset.t = first.t;
+  return n;
+}
+
+function emptyAgentHtml() {
+  if (!S.data.agent.length) {
+    return `<div><h2>No agent screenshots yet</h2><p>Agents publish them with <code>screenshot-inbox push shot.png --kind live --title "…"</code></p></div>`;
+  }
+  const bits = [];
+  if (S.q) bits.push(`matching “${esc(S.q)}”`);
+  if (S.project) bits.push('in ' + esc(S.project));
+  if (TIME_WORDS[S.time]) bits.push(TIME_WORDS[S.time]);
+  const hints = [];
+  if (S.time !== 'any') hints.push(`${kbd('6')} any time`);
+  if (S.q) hints.push(`${kbd('esc')} clear search`);
+  if (S.project || S.worktree) hints.push('All projects');
+  return `<div><h2>Nothing ${bits.join(' ')}</h2><p>${hints.join('&nbsp;&nbsp;·&nbsp;&nbsp;')}</p></div>`;
+}
+
+function refreshAgent({top = false} = {}) {
+  const prev = byId.get(S.sel);
+  S.list = filterAgent();
+  S.groups = []; S.groupOf = new Map();
+  for (const it of S.list) {
+    let g = S.groupOf.get(it.key);
+    if (!g) { g = {key: it.key, items: []}; S.groupOf.set(it.key, g); S.groups.push(g); }
+    g.items.push(it);
+  }
+  if (top || !S.list.some(it => it.id === S.sel)) {
+    // Keep the selection at the same point in time when its item goes away.
+    const t = !top && prev ? prev.t : Infinity;
+    const next = S.list.find(it => it.t <= t) || S.list[S.list.length - 1];
+    S.sel = next ? next.id : null;
+  }
+  E.vAgent.classList.toggle('one-wt', !!S.worktree);
+  renderSections();
+  renderChips();
+  E.vAgent.classList.toggle('is-empty', !S.list.length);
+  if (!S.list.length) E.aEmpty.innerHTML = emptyAgentHtml();
+  if (top) E.vAgent.scrollTop = 0;
+}
+
+// Each worktree shows two rows until its "Show all" is clicked.
+function renderSections() {
+  cols = computeCols();
+  const cap = S.worktree ? Infinity : cols * 2;
+  E.sections.replaceChildren(...S.groups.map(g => {
+    const n = secNode(g), open = S.open.has(g.key);
+    n._grid.replaceChildren(...(open ? g.items : g.items.slice(0, cap)).map(acardNode));
+    n._more.hidden = g.items.length <= cap;
+    n._more.textContent = open ? 'Show less' : `Show all ${g.items.length}`;
+    return n;
+  }));
+  for (const [id, n] of acards) if (!byId.has(id)) { io.unobserve(n); acards.delete(id); }
+  for (const key of secNodes.keys()) if (!S.groupOf.has(key)) secNodes.delete(key);
+  selACard = null;
+  markACard();
+}
+
+let selACard = null;
+function markACard(scroll) {
+  const n = S.sel ? acards.get(S.sel) : null;
+  if (n && !n.isConnected) {
+    // The selection is past its section's two rows: open the section.
+    const it = byId.get(S.sel);
+    if (it && S.groupOf.has(it.key) && !S.open.has(it.key)) { S.open.add(it.key); renderSections(); markACard(scroll); }
+    return;
+  }
+  if (selACard !== n) { selACard && selACard.classList.remove('sel'); n && n.classList.add('sel'); selACard = n; }
+  if (n && scroll) n.scrollIntoView({block: 'nearest', behavior: reduceMotion.matches ? 'instant' : 'smooth'});
+}
+
+// The card next to `current` on screen, across sections.
+function spatial(container, current, dir) {
+  const nodes = [...container.querySelectorAll('.acard')];
+  if (!nodes.length) return null;
+  if (!current || !current.isConnected) return nodes[0];
+  if (dir === 'left' || dir === 'right') return nodes[nodes.indexOf(current) + (dir === 'right' ? 1 : -1)] || null;
+  const r = current.getBoundingClientRect(), cx = r.left + r.width / 2, cands = [];
+  for (const n of nodes) {
+    const b = n.getBoundingClientRect();
+    if (dir === 'down' ? b.top > r.top + 4 : b.top < r.top - 4) cands.push([n, b]);
+  }
+  if (!cands.length) return null;
+  const tops = cands.map(c => c[1].top), row = dir === 'down' ? Math.min(...tops) : Math.max(...tops);
+  let best = null, bd = Infinity;
+  for (const [n, b] of cands) {
+    if (Math.abs(b.top - row) > 4) continue;
+    const d = Math.abs(b.left + b.width / 2 - cx);
+    if (d < bd) { bd = d; best = n; }
+  }
+  return best;
+}
+function moveAgent(dir) {
+  const n = spatial(E.sections, acards.get(S.sel), dir);
+  if (n) { S.sel = n.dataset.id; markACard(true); }
+}
+
+function filterToWorktree(key) {
+  const it = S.data.agent.find(x => x.key === key); if (!it) return;
+  S.project = it.project; S.worktree = key;
+  saved.set('project', S.project); saved.set('worktree', key);
+  buildFilters(); refreshAgent({top: true});
+}
+function clearWorktree() {
+  S.worktree = ''; saved.set('worktree', '');
+  buildFilters(); refreshAgent({top: true});
+}
+
+async function deleteAgent(it) {
+  if (!it) return;
+  if (!await ask(`Delete “${it.title}”?`, 'Delete')) return;
+  try {
+    await api('DELETE', '/api/item/' + it.id);
+    const vi = S.viewer ? viewList().indexOf(it) : -1;
+    S.data.agent = S.data.agent.filter(x => x.id !== it.id);
+    byId.delete(it.id); counts(); buildFilters(); refreshAgent();
+    if (S.viewer && S.viewer.tab === 'agent') {
+      const g = S.groupOf.get(it.key), next = g && g.items[Math.min(vi, g.items.length - 1)];
+      if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer();
+    }
+    toast('Deleted');
+  } catch (e) { toast('Could not delete: ' + e.message); }
+}
+
+/* ---------------------------------------------------------- inbox grid */
+
+const cardNodes = new Map();
+function fillCard(n, it) {
+  n.classList.toggle('pending', !!it.pending);
+  n.querySelector('.lbl').textContent = it.label || '·';
+  const note = n.querySelector('.cnote');
+  if (note) { note.textContent = it.note || 'Add a note'; note.classList.toggle('empty', !it.note); }
+  const tm = n.querySelector('.ctime');
+  tm.textContent = ago(it.t); tm.dataset.t = it.t; tm.title = full(it.t);
+  const img = n.querySelector('img'), s = thumbOf(it) || srcOf(it);
+  if (s && img.getAttribute('src') !== s) img.src = s;
+}
+function cardNode(it) {
+  let n = cardNodes.get(it.id);
+  if (!n) {
+    n = document.createElement('div');
+    n.className = 'card' + (it.pending ? ' enter' : '');
+    n.dataset.id = it.id;
+    n.innerHTML = '<div class="cimg"><img alt="" decoding="async" draggable="false"></div><div class="cfoot"><span class="lbl"></span><span class="cnote"></span><span class="ctime"></span></div><span class="chint">Click to copy prompt</span>';
+    cardNodes.set(it.id, n);
+    io.observe(n);
+  }
+  fillCard(n, it);
+  return n;
+}
+function renderInbox() {
+  const items = S.data.inbox;
+  E.grid.replaceChildren(...items.map(cardNode));
+  for (const [id, n] of cardNodes) if (!items.some(i => i.id === id)) { io.unobserve(n); cardNodes.delete(id); }
+  E.vInbox.classList.toggle('is-empty', !items.length);
+  if (!items.some(i => i.id === S.inSel)) S.inSel = items[0] ? items[0].id : null;
+  selCard = null;
+  markCard();
+  E.clearWrap.style.visibility = items.some(i => !i.pending) ? '' : 'hidden';
+}
+let selCard = null;
+function markCard(scroll) {
+  const n = S.inSel ? cardNodes.get(S.inSel) : null;
+  if (selCard !== n) { selCard && selCard.classList.remove('sel'); n && n.classList.add('sel'); selCard = n; }
+  if (n && scroll) n.scrollIntoView({block: 'nearest', behavior: reduceMotion.matches ? 'instant' : 'smooth'});
+}
+const inboxItem = id => S.data.inbox.find(i => i.id === id);
+function moveInbox(delta) {
+  const items = S.data.inbox; if (!items.length) return;
+  const i = Math.max(0, items.findIndex(x => x.id === S.inSel)), j = i + delta;
+  if (j < 0 || j >= items.length) return;
+  S.inSel = items[j].id; markCard(true);
+}
+
+// What goes on the clipboard: a line ready to paste into an agent's prompt.
+function promptFor(items) {
+  const labels = items.map(i => i.label), paths = items.map(i => i.path).join(', ');
+  const which = labels.length === 1 ? 'screenshot ' + labels[0]
+    : 'screenshots ' + labels.slice(0, -1).join(', ') + ' and ' + labels[labels.length - 1];
+  return `Use the screenshot-inbox skill and look at ${which} (${paths})`;
+}
+async function copyRef(it) {
+  if (!it || it.pending) return;
+  const ok = await copyText(promptFor([it]));
+  toast(ok ? `Copied the prompt for screenshot ${it.label}` : 'Could not copy');
+  const n = cardNodes.get(it.id);
+  if (n && ok) { n.classList.remove('copied'); void n.offsetWidth; n.classList.add('copied'); }
+}
+async function copyPath(it) {
+  if (!it) return;
+  toast(await copyText(it.path) ? 'Copied path' : 'Could not copy');
+}
+
+function editNote(it) {
+  const n = cardNodes.get(it.id); if (!n || it.pending) return;
+  const span = n.querySelector('.cnote'); if (!span) return;
+  const inp = document.createElement('input');
+  inp.className = 'note-in'; inp.value = it.note || ''; inp.maxLength = 500;
+  inp.placeholder = 'Note for the agent'; inp.spellcheck = false;
+  span.replaceWith(inp); inp.focus();
+  let done = false;
+  const finish = async save => {
+    if (done) return; done = true;
+    inp.replaceWith(span);
+    const v = inp.value.trim();
+    if (save && v !== (it.note || '')) {
+      it.note = v; fillCard(n, it);
+      try { await api('POST', `/api/item/${it.id}/note`, JSON.stringify({note: v}), {'Content-Type': 'application/json'}); }
+      catch (e) { toast('Could not save the note: ' + e.message); }
+    }
+  };
+  inp.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  inp.addEventListener('blur', () => finish(true));
+  inp.addEventListener('click', e => e.stopPropagation());
+}
+
+async function deleteInbox(it) {
+  if (!it || it.pending) return;
+  if (!await ask(`Delete screenshot ${it.label}?`, 'Delete')) return;
+  try {
+    await api('DELETE', '/api/item/' + it.id);
+    const i = S.data.inbox.indexOf(it);
+    S.data.inbox = S.data.inbox.filter(x => x !== it);
+    const next = S.data.inbox[Math.min(i, S.data.inbox.length - 1)];
+    S.inSel = next ? next.id : null;
+    counts(); renderInbox();
+    if (S.viewer && S.viewer.tab === 'inbox') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
+    toast(`Deleted ${it.label}`);
+  } catch (e) { toast('Could not delete: ' + e.message); }
+}
+
+/* uploads */
+let seq = 0, chain = Promise.resolve();
+const OK_TYPES = /^image\/(png|jpeg|gif|webp)$/;
+function addFiles(files) {
+  const imgs = [...files].filter(f => OK_TYPES.test(f.type));
+  if (!imgs.length) { if (files.length) toast('Only PNG, JPEG, GIF and WebP images'); return; }
+  if (S.viewer) closeViewer();
+  setTab('inbox');
+  // Everything pasted at once shares one prompt, copied when the last is in.
+  const batch = {items: [], left: imgs.length};
+  for (const f of imgs) {
+    const tmp = {id: 'tmp' + (++seq), pending: true, label: '', note: '', t: Date.now(), w: 0, h: 0, src: '', thumb: null};
+    localSrc.set(tmp.id, URL.createObjectURL(f));
+    S.data.inbox.unshift(tmp);
+    S.inSel = tmp.id;
+    S.uploading++;
+    chain = chain.then(() => upload(f, tmp, batch));
+  }
+  counts(); renderInbox(); markCard(true);
+}
+async function batchDone(batch) {
+  if (--batch.left > 0 || !batch.items.length) return;
+  const labels = batch.items.map(i => i.label).join(', ');
+  const ok = await copyText(promptFor(batch.items));
+  pasted(labels, ok);
+}
+async function upload(file, tmp, batch) {
+  try {
+    const r = await fetch('/api/inbox', {method: 'POST', headers: {...W, 'Content-Type': file.type}, body: file});
+    if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch {} throw new Error(m); }
+    const it = await r.json();
+    it.w = it.width || 0; it.h = it.height || 0;
+    localSrc.set(it.id, localSrc.get(tmp.id)); localSrc.delete(tmp.id);
+    const n = cardNodes.get(tmp.id); if (n) { cardNodes.delete(tmp.id); cardNodes.set(it.id, n); n.dataset.id = it.id; }
+    const i = S.data.inbox.indexOf(tmp);
+    if (i >= 0) S.data.inbox[i] = it; else S.data.inbox.unshift(it);
+    byId.set(it.id, it);
+    if (S.inSel === tmp.id) S.inSel = it.id;
+    renderInbox();
+    batch.items.push(it);
+    makeThumb(it, file).catch(() => {});
+  } catch (e) {
+    const url = localSrc.get(tmp.id); if (url) URL.revokeObjectURL(url);
+    localSrc.delete(tmp.id);
+    S.data.inbox = S.data.inbox.filter(x => x !== tmp);
+    counts(); renderInbox();
+    toast('Upload failed: ' + e.message);
+  } finally {
+    S.uploading--;
+    batchDone(batch);
+  }
+}
+
+/* the paste box */
+let pastedTimer = 0;
+function renderPasteBox() {
+  E.paste.classList.toggle('ready', document.hasFocus());
+  if (E.paste.classList.contains('got')) return;
+  E.pasteTitle.textContent = 'Paste a screenshot';
+  E.pasteSub.innerHTML = `${kbd(MOD)}${kbd('V')}<span>or click here</span><span class="sep">·</span><span>drop an image</span><span class="sep">·</span><button id="pick" tabindex="-1">choose a file</button>`;
+}
+function pasted(labels, copied) {
+  E.paste.classList.add('got');
+  const many = labels.includes(',');
+  E.pasteTitle.innerHTML = `Added screenshot${many ? 's' : ''} <b>${esc(labels)}</b>`
+    + (copied ? ' <span class="pasted-note">— prompt copied, paste it to your agent</span>' : ' <span class="pasted-note">— click it to copy the prompt</span>');
+  clearTimeout(pastedTimer);
+  pastedTimer = setTimeout(() => { E.paste.classList.remove('got'); renderPasteBox(); }, 3200);
+}
+async function pasteFromClipboard() {
+  if (!navigator.clipboard || !navigator.clipboard.read) { toast(`Press ${MOD}V to paste`); return; }
+  let items;
+  try { items = await navigator.clipboard.read(); }
+  catch { toast(`Clipboard access was blocked — press ${MOD}V instead`); return; }
+  const files = [];
+  for (const item of items) {
+    const type = item.types.find(t => OK_TYPES.test(t));
+    if (type) files.push(new File([await item.getType(type)], 'clipboard.' + type.split('/')[1], {type}));
+  }
+  if (files.length) addFiles(files); else toast('No image on the clipboard — copy a screenshot first');
+}
+
+function startClear() {
+  const n = S.data.inbox.filter(i => !i.pending).length;
+  if (!n) return;
+  S.clearing = true;
+  E.clearWrap.innerHTML = `<span class="q">Clear ${n} screenshot${n > 1 ? 's' : ''}? Labels restart at A.</span><button class="btn danger" id="clear-yes">Clear</button><button class="btn" id="clear-no">Cancel</button>`;
+  $('clear-yes').onclick = doClear;
+  $('clear-no').onclick = endClear;
+  clearTimeout(startClear.t); startClear.t = setTimeout(endClear, 8000);
+}
+function endClear() {
+  S.clearing = false; clearTimeout(startClear.t);
+  E.clearWrap.innerHTML = '<button class="btn" id="clear">Clear inbox</button>';
+  $('clear').onclick = startClear;
+}
+async function doClear() {
+  endClear();
+  try {
+    const r = await api('POST', '/api/inbox/clear');
+    S.data.inbox = S.data.inbox.filter(i => i.pending);
+    counts(); renderInbox();
+    toast(`Cleared ${r.cleared} — next paste is A`);
+  } catch (e) { toast('Could not clear: ' + e.message); }
+}
+
+/* ----------------------------------------------------------- zoom view */
+
+// Previous / next stay inside the worktree the zoom view is showing.
+function viewList() {
+  const v = S.viewer; if (!v) return [];
+  if (v.tab === 'inbox') return S.data.inbox.filter(i => !i.pending);
+  const it = byId.get(v.id), g = it && S.groupOf.get(it.key);
+  return g ? g.items : [];
+}
+
+function openViewer(tab, id) {
+  S.viewer = {tab, id};
+  S.fit = true;
+  setExpanded(false);
+  E.viewer.classList.toggle('agent', tab === 'agent');
+  E.viewer.classList.remove('off');
+  renderViewer();
+}
+function closeViewer() {
+  const v = S.viewer; if (!v) return;
+  S.viewer = null; E.vimg._want = null;
+  setExpanded(false);
+  E.viewer.classList.add('off');
+  if (v.tab === 'agent') { S.sel = v.id; markACard(true); if (S.tab === 'agent') history.replaceState(null, '', '#a'); }
+  else { S.inSel = v.id; markCard(true); }
+}
+
+let flashPill = false;
+function agentCaption(it, i, n) {
+  const fresh = viewList().filter(x => x.t > it.t && S.fresh.has(x.id)).length;
+  return `<div class="cap-row"><span class="kind ${it.kind}">${kindLabel(it)}</span><span class="title">${esc(it.title)}</span>${pillHtml(it, flashPill ? ' flash' : '')}`
+    + (it.group_size > 1 ? `<span class="grp">${it.group_index + 1}/${it.group_size} · ${esc(it.source_name)}</span>` : '')
+    + `<span class="spacer"></span>`
+    + (fresh && i > 0 ? `<button class="newpill" data-act="newest">${fresh} new ${kbd('Home')}</button>` : '')
+    + `<span class="when" title="${esc(ago(it.t) + ' · ' + full(it.t))}">${clock(it.t)}</span><span class="pos">${i + 1} / ${n}</span></div>`
+    + `<div class="desc${it.description ? ' more' : ''}" data-act="details">${esc(it.description || '')}</div>`
+    + `<div class="meta">${metaHtml(it)}</div>`;
+}
+function inboxCaption(it, i, n) {
+  return `<div class="cap-row"><span class="lbl">${esc(it.label)}</span><span class="vnote">${esc(it.note || '')}</span><span class="spacer"></span>`
+    + `<span class="vpath">${esc(it.path || '')}</span><span class="when" data-t="${it.t}">${ago(it.t)}</span><span class="pos">${i + 1} / ${n}</span></div>`;
+}
+function metaHtml(it) {
+  const out = [];
+  if (it.branch && it.branch !== it.worktree) out.push(`<span class="mono">${esc(it.branch)}</span>`);
+  if (it.agent) out.push(`<span>${esc(it.agent)}</span>`);
+  if (it.ref) out.push(`<span>re: screenshot ${esc(it.ref)}</span>`);
+  for (const t of it.tags || []) out.push(`<span class="tag">#${esc(t)}</span>`);
+  if (it.url) out.push(`<a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.url)}</a>`);
+  return out.join('');
+}
+function descxHtml(it) {
+  const rows = [
+    ['Kind', it.kind === 'live' ? 'Live capture' : 'Mock'],
+    ['Where', it.project + (it.worktree ? ' / ' + it.worktree : '')],
+    ['Branch', it.branch], ['Agent', it.agent], ['Created', full(it.t)],
+    ['Size', it.w ? `${it.w} × ${it.h}` : ''], ['URL', it.url], ['In reply to', it.ref ? 'screenshot ' + it.ref : ''],
+    ['Tags', (it.tags || []).join(', ')], ['Original', it.source_name], ['File', it.path],
+  ].filter(r => r[1]);
+  return `<h3>${esc(it.title)}</h3>${it.description ? `<p>${esc(it.description)}</p>` : ''}<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd class="${k === 'File' || k === 'Branch' ? 'mono' : ''}">${esc(v)}</dd>`).join('')}</dl>`;
+}
+
+function renderViewer(instant) {
+  const v = S.viewer; if (!v) return;
+  const list = viewList(), i = list.findIndex(x => x.id === v.id), it = list[i];
+  if (!it) { closeViewer(); return; }
+  const agent = v.tab === 'agent';
+  E.vbadge.hidden = !agent;
+  if (agent) { E.vbadge.className = 'badge ' + it.kind; E.vbadge.textContent = kindLabel(it); }
+  fitFrame(E.vstage, E.vframe, it.w, it.h, S.fit);
+  showImage(E.vimg, E.vph, it, instant, img => natural(it, img));
+  E.vprev.disabled = i <= 0;
+  E.vnext.disabled = i >= list.length - 1;
+  E.vcap.innerHTML = agent ? agentCaption(it, i, list.length) : inboxCaption(it, i, list.length);
+  if (S.expanded) E.descx.innerHTML = descxHtml(it);
+  if (agent) {
+    S.sel = it.id;
+    const seen = i === 0 ? list.map(x => x.id) : [it.id];
+    for (const id of seen) if (S.fresh.delete(id)) { const n = acards.get(id); if (n) n.classList.remove('fresh'); }
+    history.replaceState(null, '', '#a/' + it.id);
+  } else S.inSel = it.id;
+  preloadAround(list, i);
+  warmThumbs(list, i);
+}
+
+let rafPending = false, rafInstant = false;
+function go(i, instant) {
+  const list = viewList(); if (!list.length) return;
+  if (i < 0 || i >= list.length) { bump(i < 0 ? -1 : 1); return; }
+  if (list[i].id === S.viewer.id) return;
+  S.viewer.id = list[i].id;
+  setExpanded(false);
+  rafInstant = instant;
+  if (!rafPending) {
+    rafPending = true;
+    requestAnimationFrame(() => { rafPending = false; renderViewer(rafInstant); });
+  }
+}
+const viewIndex = () => viewList().findIndex(x => x.id === S.viewer.id);
+
+function bump(dir) {
+  if (reduceMotion.matches) return;
+  E.vframe.animate([{transform: 'none'}, {transform: `translateX(${dir * -7}px)`}, {transform: 'none'}], {duration: 200, easing: 'cubic-bezier(.3,.7,.4,1)'});
+}
+
+// ↑ / ↓ in the zoom view: the newest screenshot of the previous / next worktree.
+function groupStep(dir) {
+  const it = byId.get(S.viewer.id); if (!it) return;
+  const g = S.groups[S.groups.findIndex(x => x.key === it.key) + dir];
+  if (!g) { bump(dir); return; }
+  S.viewer.id = g.items[0].id;
+  flashPill = true;
+  setExpanded(false);
+  renderViewer(false);
+  clearTimeout(groupStep.t);
+  groupStep.t = setTimeout(() => { flashPill = false; const p = E.vcap.querySelector('.wpill'); if (p) p.classList.remove('flash'); }, 700);
+}
+
+function setExpanded(v) {
+  const it = S.viewer && S.viewer.tab === 'agent' ? byId.get(S.viewer.id) : null;
+  S.expanded = v && !!it;
+  if (S.expanded) E.descx.innerHTML = descxHtml(it);
+  E.descx.classList.toggle('show', S.expanded);
+}
+
+function toggleFit() {
+  S.fit = !S.fit;
+  renderViewer();
+  toast(S.fit ? 'Fit to window' : 'Actual size');
+}
+
+/* ------------------------------------------------------------- layout */
+
+function relayout() {
+  if (computeCols() !== cols) renderSections();
+  if (!S.viewer) return;
+  const it = byId.get(S.viewer.id) || inboxItem(S.viewer.id);
+  if (it) fitFrame(E.vstage, E.vframe, it.w, it.h, S.fit);
+}
+let relayoutRaf = 0;
+new ResizeObserver(() => { cancelAnimationFrame(relayoutRaf); relayoutRaf = requestAnimationFrame(relayout); }).observe(document.body);
+
+function setTab(t) {
+  S.tab = t; saved.set('tab', t);
+  for (const b of E.tabs) b.setAttribute('aria-selected', String(b.dataset.tab === t));
+  E.vAgent.classList.toggle('off', t !== 'agent');
+  E.vInbox.classList.toggle('off', t !== 'inbox');
+  E.tAgent.hidden = E.tAgent2.hidden = t !== 'agent';
+  E.tInbox.hidden = t !== 'inbox';
+  history.replaceState(null, '', t === 'agent' ? '#a' : '#i');
+  if (S.clearing && t !== 'inbox') endClear();
+}
+
+function fromHash(hash = location.hash) {
+  const m = hash.match(/^#a\/([0-9a-f]{12})$/);
+  if (m) {
+    const it = S.data.agent.find(i => i.id === m[1]);
+    if (!it) { setTab('agent'); return true; }
+    if (!filterAgent().includes(it)) {
+      S.q = E.q.value = ''; E.search.classList.remove('has');
+      S.project = S.worktree = '';
+      saved.set('project', ''); saved.set('worktree', '');
+      buildFilters();
+      setTime('any');
+    }
+    setTab('agent');
+    S.sel = it.id; markACard(true);
+    openViewer('agent', it.id);
+    return true;
+  }
+  if (hash === '#i') { if (S.viewer) closeViewer(); setTab('inbox'); return true; }
+  if (hash.startsWith('#a')) { if (S.viewer) closeViewer(); setTab('agent'); return true; }
+  return false;
+}
+
+function tickTimes() {
+  for (const n of document.querySelectorAll('[data-t]')) n.textContent = ago(+n.dataset.t);
+}
+
+/* -------------------------------------------------------------- input */
+
+function isTyping(t) { return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable); }
+
+// Mouse users never see a selection outline on the agent grid.
+addEventListener('mousedown', () => document.body.classList.remove('keys'), true);
+document.addEventListener('keydown', e => {
+  if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') document.body.classList.add('keys');
+  if (asking) {
+    if (e.key === 'Enter') { e.preventDefault(); answer(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); answer(false); }
+    else if (e.key === 'Tab') e.preventDefault();
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (isTyping(e.target)) {
+    if (e.target === E.q) {
+      if (e.key === 'Escape') { e.preventDefault(); if (E.q.value) { E.q.value = ''; onSearch(); } else E.q.blur(); }
+      else if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); E.q.blur(); }
+    }
+    return;
+  }
+  if (!E.help.hidden) { if (e.key === 'Escape' || e.key === '?') { e.preventDefault(); toggleHelp(false); } return; }
+  if (e.key === '?') { e.preventDefault(); toggleHelp(true); return; }
+  if (S.viewer) { viewerKeys(e); return; }
+  if (e.key === 'Tab') { e.preventDefault(); setTab(S.tab === 'agent' ? 'inbox' : 'agent'); return; }
+  if (S.clearing && e.key === 'Escape') { e.preventDefault(); endClear(); return; }
+  if (S.tab === 'agent') agentKeys(e); else inboxKeys(e);
+});
+
+function agentKeys(e) {
+  const it = byId.get(S.sel);
+  switch (e.key) {
+    case 'ArrowRight': moveAgent('right'); break;
+    case 'ArrowLeft': moveAgent('left'); break;
+    case 'ArrowDown': moveAgent('down'); break;
+    case 'ArrowUp': moveAgent('up'); break;
+    case 'Home': if (S.list[0]) { S.sel = S.list[0].id; markACard(true); } break;
+    case 'End': { const all = E.sections.querySelectorAll('.acard'), l = all[all.length - 1]; if (l) { S.sel = l.dataset.id; markACard(true); } break; }
+    case 'Enter': case ' ': if (it) openViewer('agent', it.id); break;
+    case '/': E.q.focus(); E.q.select(); break;
+    case '1': case '2': case '3': case '4': case '5': case '6': setTime(TIMES[+e.key - 1][0]); break;
+    case 'c': copyPath(it); break;
+    case 'Delete': case 'Backspace': deleteAgent(it); break;
+    case 'Escape':
+      if (S.q) { E.q.value = ''; onSearch(); }
+      else if (S.worktree) clearWorktree();
+      else return;
+      break;
+    default: return;
+  }
+  e.preventDefault();
+}
+
+function inboxKeys(e) {
+  const it = inboxItem(S.inSel);
+  switch (e.key) {
+    case 'ArrowRight': moveInbox(1); break;
+    case 'ArrowLeft': moveInbox(-1); break;
+    case 'ArrowDown': moveInbox(gridCols(E.grid)); break;
+    case 'ArrowUp': moveInbox(-gridCols(E.grid)); break;
+    case 'Home': if (S.data.inbox[0]) { S.inSel = S.data.inbox[0].id; markCard(true); } break;
+    case 'End': { const l = S.data.inbox[S.data.inbox.length - 1]; if (l) { S.inSel = l.id; markCard(true); } break; }
+    case 'Enter': case ' ': if (it && !it.pending) openViewer('inbox', it.id); break;
+    case 'c': copyRef(it); break;
+    case 'n': if (it) editNote(it); break;
+    case 'Delete': case 'Backspace': deleteInbox(it); break;
+    default: return;
+  }
+  e.preventDefault();
+}
+
+function viewerKeys(e) {
+  const agent = S.viewer.tab === 'agent', it = byId.get(S.viewer.id) || inboxItem(S.viewer.id);
+  switch (e.key) {
+    case 'ArrowRight': go(viewIndex() + 1, e.repeat); break;
+    case 'ArrowLeft': go(viewIndex() - 1, e.repeat); break;
+    case 'ArrowDown': if (agent) groupStep(1); else go(viewIndex() + 1, e.repeat); break;
+    case 'ArrowUp': if (agent) groupStep(-1); else go(viewIndex() - 1, e.repeat); break;
+    case 'Home': go(0, false); break;
+    case 'End': go(viewList().length - 1, false); break;
+    case 'Escape': if (S.expanded) setExpanded(false); else closeViewer(); break;
+    case 'f': toggleFit(); break;
+    case 'i': if (agent) setExpanded(!S.expanded); break;
+    case 'c': if (agent) copyPath(it); else copyRef(it); break;
+    case 'Delete': case 'Backspace': if (agent) deleteAgent(it); else deleteInbox(it); break;
+    case 'Tab': break;
+    default: return;
+  }
+  e.preventDefault();
+}
+
+function onSearch() {
+  S.q = E.q.value.trim();
+  E.search.classList.toggle('has', !!E.q.value);
+  refreshAgent({top: true});
+}
+E.q.addEventListener('input', onSearch);
+
+for (const b of E.tabs) b.addEventListener('click', () => setTab(b.dataset.tab));
+for (const b of [...E.tabs, E.helpBtn, E.paste, E.vprev, E.vnext, E.vclose]) b.addEventListener('mousedown', e => e.preventDefault());
+E.times.addEventListener('mousedown', e => e.preventDefault());
+E.times.addEventListener('click', e => { const b = e.target.closest('[data-time]'); if (b) setTime(b.dataset.time); });
+E.proj.addEventListener('change', () => {
+  S.project = E.proj.value; S.worktree = '';
+  saved.set('project', S.project); saved.set('worktree', '');
+  E.proj.blur(); buildFilters(); refreshAgent({top: true});
+});
+E.chips.addEventListener('mousedown', e => e.preventDefault());
+E.chips.addEventListener('click', e => {
+  const c = e.target.closest('.chip'); if (!c) return;
+  if (c.dataset.project !== undefined) {
+    S.project = c.dataset.project; S.worktree = '';
+    saved.set('project', S.project); saved.set('worktree', '');
+    buildFilters();
+  } else {
+    S.worktree = c.dataset.wt && c.dataset.wt !== S.worktree ? c.dataset.wt : '';
+    saved.set('worktree', S.worktree);
+  }
+  refreshAgent({top: true});
+});
+E.chips.addEventListener('wheel', e => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { E.chips.scrollLeft += e.deltaY; e.preventDefault(); }
+}, {passive: false});
+
+E.sections.addEventListener('click', e => {
+  const pill = e.target.closest('.wpill');
+  if (pill) { filterToWorktree(pill.dataset.key); return; }
+  const more = e.target.closest('.wmore');
+  if (more) {
+    const sec = more.closest('.wsec'), key = sec.dataset.key, g = S.groupOf.get(key);
+    if (S.open.has(key)) {
+      S.open.delete(key);
+      // Collapsing hides the selection: move it to the section's newest.
+      if (g && g.items.findIndex(i => i.id === S.sel) >= cols * 2) S.sel = g.items[0].id;
+    } else S.open.add(key);
+    renderSections();
+    sec.scrollIntoView({block: 'nearest', behavior: reduceMotion.matches ? 'instant' : 'smooth'});
+    return;
+  }
+  const n = e.target.closest('.acard'); if (!n) return;
+  S.sel = n.dataset.id; markACard();
+  openViewer('agent', n.dataset.id);
+});
+E.grid.addEventListener('click', e => {
+  const n = e.target.closest('.card'); if (!n) return;
+  const it = inboxItem(n.dataset.id); if (!it || it.pending) return;
+  S.inSel = it.id; markCard();
+  if (e.target.closest('.cnote')) { editNote(it); return; }
+  copyRef(it);
+});
+E.grid.addEventListener('dblclick', e => {
+  const n = e.target.closest('.card'); if (!n || e.target.closest('.cnote,.note-in')) return;
+  const it = inboxItem(n.dataset.id); if (it && !it.pending) openViewer('inbox', it.id);
+});
+
+E.vprev.addEventListener('click', () => go(viewIndex() - 1, false));
+E.vnext.addEventListener('click', () => go(viewIndex() + 1, false));
+E.vclose.addEventListener('click', closeViewer);
+E.vframe.addEventListener('click', toggleFit);
+E.vstage.addEventListener('click', e => {
+  if (S.expanded) { if (!E.descx.contains(e.target)) setExpanded(false); return; }
+  if (e.target === E.vstage) closeViewer();
+});
+E.vcap.addEventListener('click', e => {
+  const pill = e.target.closest('.wpill');
+  if (pill) { const key = pill.dataset.key; closeViewer(); filterToWorktree(key); return; }
+  const a = e.target.closest('[data-act]'); if (!a) return;
+  if (a.dataset.act === 'newest') go(0, false);
+  else if (a.dataset.act === 'details' && a.classList.contains('more')) setExpanded(!S.expanded);
+});
+
+E.paste.addEventListener('click', e => { if (e.target.closest('#pick')) E.file.click(); else pasteFromClipboard(); });
+E.paste.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); pasteFromClipboard(); } });
+addEventListener('focus', renderPasteBox);
+addEventListener('blur', renderPasteBox);
+E.file.addEventListener('change', () => { addFiles(E.file.files); E.file.value = ''; });
+$('clear').onclick = startClear;
+E.helpBtn.addEventListener('click', () => toggleHelp(E.help.hidden));
+E.help.addEventListener('click', e => { if (e.target === E.help) toggleHelp(false); });
+
+document.addEventListener('paste', e => {
+  const files = [];
+  for (const item of e.clipboardData ? e.clipboardData.items : []) {
+    if (item.kind === 'file' && OK_TYPES.test(item.type)) { const f = item.getAsFile(); if (f) files.push(f); }
+  }
+  if (!files.length) return;
+  e.preventDefault();
+  addFiles(files);
+});
+let dragDepth = 0;
+const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+// Dropping on the inbox tab lights up the paste box instead of covering the page.
+const dropTarget = () => S.tab === 'inbox' && !S.viewer ? E.paste : E.drop;
+addEventListener('dragenter', e => {
+  if (!hasFiles(e)) return; e.preventDefault();
+  if (dragDepth++ === 0) { const t = dropTarget(); t.classList.add(t === E.paste ? 'over' : 'show'); if (t === E.paste) E.pasteTitle.textContent = 'Drop to add'; }
+});
+addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+function endDrag() { dragDepth = 0; E.drop.classList.remove('show'); E.paste.classList.remove('over'); renderPasteBox(); }
+addEventListener('dragleave', e => { if (!hasFiles(e)) return; if (--dragDepth <= 0) endDrag(); });
+addEventListener('drop', e => { if (!hasFiles(e)) return; e.preventDefault(); endDrag(); addFiles(e.dataTransfer.files); });
+
+function toggleHelp(show) {
+  E.help.hidden = !show;
+}
+function helpRow(keys, what) { return `<div class="help-row"><span>${keys.map(kbd).join('')}</span><span>${esc(what)}</span></div>`; }
+E.helpCard.innerHTML =
+  `<div class="help-col"><h3>Agent Screenshots</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Zoom in (or click)') +
+  helpRow(['esc'], 'Clear search, then worktree') +
+  helpRow(['/'], 'Search') +
+  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
+  helpRow(['c'], 'Copy file path') +
+  helpRow(['Del'], 'Delete') +
+  `</div><div class="help-col"><h3>Zoom view</h3>` +
+  helpRow(['←', '→'], 'Previous / next in the worktree') +
+  helpRow(['↑', '↓'], 'Previous / next worktree') +
+  helpRow(['Home'], 'Newest in the worktree') +
+  helpRow(['f'], 'Fit / actual size (or click)') +
+  helpRow(['i'], 'Full description') +
+  helpRow(['esc'], 'Back to the grid') +
+  `</div><div class="help-col"><h3>Screenshot Inbox</h3>` +
+  helpRow([MOD, 'V'], 'Paste (or click the box)') +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Open') +
+  helpRow(['c'], 'Copy prompt (or click)') +
+  helpRow(['n'], 'Edit note') +
+  helpRow(['Del'], 'Delete') +
+  `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Switch tabs</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
+
+/* --------------------------------------------------------------- boot */
+
+renderPasteBox();
+renderTimes();
+S.cutoff = computeCutoff();
+// The first render rewrites the hash, so read the link the page was opened with first.
+const openedWith = location.hash;
+apply(BOOT.items, false);
+if (!fromHash(openedWith)) setTab(S.tab);
+requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.remove('boot')));
+
+setInterval(poll, 2500);
+setInterval(tickTimes, 30000);
+setInterval(renderLive, 1000);
+renderLive();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  S.cutoff = computeCutoff(); refreshAgent(); tickTimes(); poll();
+});
+addEventListener('hashchange', () => fromHash());
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    sys.exit(main())

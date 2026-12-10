@@ -89,6 +89,7 @@ run_check "skills.conf matches skills/" manifest_is_valid
 info "tests"
 run_check "link script tests" python3 -B -m unittest discover -s tests
 run_check "whiteboard tests" python3 -B -m unittest discover -s skills/whiteboard -p 'test_*.py'
+run_check "screenshot-inbox tests" python3 -B -m unittest discover -s screenshot-inbox -p 'test_*.py'
 
 printf '\nSummary: %d failure(s), %d warning(s)\n' "$failures" "$warnings"
 

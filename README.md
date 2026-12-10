@@ -4,6 +4,10 @@ The skills I write or vendor by hand for my coding agents, in one place. Each
 skill is symlinked into the skills directory of the agents it is for:
 currently Claude Code and pi.
 
+It also holds [Screenshot Inbox](screenshot-inbox/README.md), a small web app
+for passing screenshots between me and agents on a remote dev box; its skill is
+`skills/screenshot-inbox`.
+
 Skills that a tool installs and updates itself (Omarchy, hunk, workmux) are
 not kept here.
 
@@ -19,7 +23,7 @@ make link
 
 | Command | What it does |
 | --- | --- |
-| `make link` | Link skills into each agent's skills directory |
+| `make link` | Link skills into each agent's skills directory, and commands into `~/.local/bin` |
 | `make link-dry-run` | Print what `link` would change, without writing |
 | `make doctor` | Report link and dependency status |
 | `make check` | Lint scripts, validate skills, run tests (what CI runs) |
@@ -29,6 +33,7 @@ make link
 | Path | Contents |
 | --- | --- |
 | `skills/<name>/` | One skill per directory, each with a `SKILL.md` |
+| `screenshot-inbox/` | The Screenshot Inbox app (`screenshot_inbox.py`) and its tests |
 | `skills.conf` | Which agents a skill is for, when not all of them |
 | `bin/link.sh` | The linker behind `make link`, `link-dry-run` and `doctor` |
 | `bin/check.sh` | The checks behind `make check` |
@@ -62,6 +67,9 @@ To support another agent, add a line to `AGENT_DIRS` in `bin/link.sh`.
   held that it did not link back. The old directory is left untouched.
 - For a skill with a `package.json` and no `node_modules`, it runs `npm ci`.
   Without `npm` it warns and carries on.
+- It links each command in `COMMANDS` (in `bin/link.sh`) into
+  `${XDG_BIN_HOME:-~/.local/bin}`, under the same rules: it replaces only links
+  that point into this repo.
 
 ## Adding a skill
 

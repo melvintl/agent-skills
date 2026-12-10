@@ -22,6 +22,13 @@ AGENT_DIRS=(
 # pi also reads this directory, and on a name collision keeps one skill only.
 SHARED_SKILLS="$HOME/.agents/skills"
 
+# Commands put on PATH: name|file in this repo. Each is linked into BIN_DIR
+# when its file exists. Adding a command is one line here.
+COMMANDS=(
+  "screenshot-inbox|screenshot-inbox/screenshot_inbox.py"
+)
+BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+
 MODE="apply"
 PREFIX=""
 problems=0
@@ -209,6 +216,48 @@ link_agent() {
   done < <(skill_names)
 }
 
+# command_state <name> <file>: ok, missing, stale (ours, wrong target) or foreign.
+command_state() {
+  local path="$BIN_DIR/$1"
+  if [[ -L "$path" && "$(readlink "$path")" == "$REPO/$2" ]]; then
+    echo ok
+  elif [[ -L "$path" && "$(readlink "$path")" == "$REPO"/* ]]; then
+    echo stale
+  elif [[ -e "$path" || -L "$path" ]]; then
+    echo foreign
+  else
+    echo missing
+  fi
+}
+
+link_commands() {
+  local entry name file linked=0
+  for entry in "${COMMANDS[@]}"; do
+    name="${entry%%|*}"
+    file="${entry#*|}"
+    [[ -f "$REPO/$file" ]] || continue
+    case "$(command_state "$name" "$file")" in
+      ok) ;;
+      foreign) PREFIX="" problem refused bin "$(describe "$BIN_DIR/$name")" ;;
+      stale)
+        report link bin "$name"
+        run rm "$BIN_DIR/$name"
+        run ln -s "$REPO/$file" "$BIN_DIR/$name"
+        linked=1
+        ;;
+      missing)
+        report link bin "$name"
+        run mkdir -p "$BIN_DIR"
+        run ln -s "$REPO/$file" "$BIN_DIR/$name"
+        linked=1
+        ;;
+    esac
+  done
+  if ((linked)) && [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+    echo "note: $BIN_DIR is not on PATH; add it to run the linked commands by name"
+  fi
+}
+
 needs_install() { [[ -f "$SKILLS/$1/package.json" && ! -d "$SKILLS/$1/node_modules" ]]; }
 
 install_deps() {
@@ -240,6 +289,7 @@ apply() {
     fi
     link_agent "$agent" "$dir" "$fresh"
   done
+  link_commands
   install_deps
   if ((problems)); then
     echo "$problems problem(s); nothing above marked refused was touched"
@@ -270,6 +320,18 @@ doctor() {
         problem stale "$agent" "$(describe "$path")"
       fi
     done
+  done
+
+  for entry in "${COMMANDS[@]}"; do
+    name="${entry%%|*}"
+    path="${entry#*|}"
+    [[ -f "$REPO/$path" ]] || continue
+    current="$(command_state "$name" "$path")"
+    case "$current" in
+      ok) report ok bin "$name" ;;
+      foreign) problem blocked bin "$(describe "$BIN_DIR/$name")" ;;
+      *) problem "$current" bin "$name" ;;
+    esac
   done
 
   while IFS= read -r name; do
