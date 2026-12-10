@@ -246,6 +246,38 @@ class LinkTest(unittest.TestCase):
         self.assertRegex(result.stdout, r"unlinked\s+pi")
         self.assertTrue(self.pi.is_symlink())
 
+    def command(self):
+        app = self.repo / "screenshot-inbox"
+        app.mkdir()
+        (app / "screenshot_inbox.py").write_text("#!/usr/bin/env python3\n")
+        return app / "screenshot_inbox.py"
+
+    def test_command_is_linked_onto_path_once(self):
+        target = self.command()
+        out = self.link()
+        link = self.home / ".local" / "bin" / "screenshot-inbox"
+        self.assertEqual(os.readlink(link), str(target))
+        self.assertIn("not on PATH", out)
+        self.assertEqual(self.link(), "")
+        self.assertIn("0 problem(s)", self.link("--doctor"))
+
+    def test_command_honours_xdg_bin_home_and_refuses_foreign_files(self):
+        self.command()
+        custom = self.home / "bin"
+        custom.mkdir()
+        (custom / "screenshot-inbox").write_text("mine")
+        result = self.run_link(env={"XDG_BIN_HOME": str(custom)})
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"refused\s+bin\s+screenshot-inbox")
+        self.assertEqual((custom / "screenshot-inbox").read_text(), "mine")
+        self.assertLinked(self.claude, "shared")
+
+    def test_doctor_reports_a_missing_command(self):
+        self.command()
+        result = self.run_link("--doctor")
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"missing\s+bin\s+screenshot-inbox")
+
     def test_unknown_option_is_a_usage_error(self):
         result = self.run_link("--force")
         self.assertEqual(result.returncode, 2)
