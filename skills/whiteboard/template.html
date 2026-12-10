@@ -140,12 +140,6 @@ code[data-hunk] { color: var(--accent); background: var(--accent-soft) !importan
 .prose pre { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-size: 13px; }
 .badge { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap; letter-spacing: 0; text-transform: none; }
 .badge.risk { color: var(--risk); border-color: var(--risk); }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 20px 0 28px; }
-.stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; box-shadow: var(--shadow); }
-.stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
-.stat > span { font-size: 12px; color: var(--muted); }
-.stat.bad b { color: var(--del); }
-a.stat { color: inherit; text-decoration: none; } a.stat:hover { border-color: var(--border-strong); }
 h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 10px; }
 
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
@@ -154,46 +148,15 @@ h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: v
 .diagram header .hint { font-weight: 400; color: var(--faint); font-size: 12px; }
 .diagram header button { margin-left: auto; }
 .diagram .canvas { padding: 18px; overflow-x: auto; display: flex; justify-content: center; cursor: zoom-in; }
-.diagram .canvas svg { max-width: 100%; max-height: 620px; height: auto; }
-.diagram .caption { padding: 0 16px 14px; color: var(--muted); font-size: 13.5px; }
+.diagram .canvas svg { max-width: 100%; max-height: min(82vh, 900px); height: auto; }
 .diagram-error { color: var(--del); background: var(--del-soft); padding: 12px; border-radius: 8px; font-size: 13px; white-space: pre-wrap; width: 100%; cursor: auto; }
 [data-hunk] { cursor: pointer; }
-svg [data-hunk] rect, svg [data-hunk] polygon, svg [data-hunk] path.basic { stroke: var(--accent) !important; stroke-width: 2px !important; }
-svg [data-hunk]:hover { filter: drop-shadow(0 0 4px var(--accent)); }
-svg text[data-hunk], svg [data-hunk] text { text-decoration: underline dotted; }
 
-.filemap { width: 100%; border-collapse: collapse; font-size: 13px; }
-.filemap td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: middle; }
-.filemap tr:first-child td { border-top: 0; }
-.filemap tr:hover td { background: var(--panel-2); }
-.filemap .path { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
-.filemap .path a { color: var(--text); text-decoration: none; }
-.filemap .path a:hover { color: var(--accent); }
-.filemap .st { color: var(--faint); font-size: 11.5px; }
-.filemap .delta { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; width: 90px; }
-.filemap .bar { width: 120px; }
-.minibar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--panel-2); }
-.minibar i { display: block; height: 100%; }
 .chips { display: flex; gap: 4px; flex-wrap: wrap; }
 .chip { font-size: 11px; padding: 0 7px; border-radius: 999px; color: var(--on-accent); white-space: nowrap; cursor: pointer; line-height: 18px; font-weight: 600; letter-spacing: 0; }
 .add { color: var(--add); } .del { color: var(--del); }
 
-.trace { list-style: none; margin: 10px 0; padding: 14px; }
-.trace li { position: relative; display: grid; grid-template-columns: 28px 1fr; gap: 4px 12px; padding: 8px 10px; border-radius: 8px; }
-.trace li:not(:last-child)::after { content: ""; position: absolute; left: 23px; top: 34px; bottom: -10px; width: 2px; background: var(--border-strong); }
-.trace li.changed { background: var(--mod-soft); }
-.trace li[data-hunk]:hover { outline: 1px solid var(--accent); }
-.trace .fi { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; background: var(--panel-2); border: 1px solid var(--border-strong); position: relative; z-index: 1; }
-.trace li.changed .fi { background: var(--mod); color: var(--panel); border-color: var(--mod); }
-.trace .sym { font-family: var(--mono); font-size: 13px; font-weight: 600; }
-.trace .loc { color: var(--faint); font-size: 12px; font-family: var(--mono); margin-left: 8px; }
-.trace .note { grid-column: 2; color: var(--muted); font-size: 13.5px; }
-.trace .note p { margin: 0; }
-.trace-title { padding: 10px 14px 0; font-size: 13.5px; font-weight: 600; }
 
-.hints { margin: 14px 0; padding: 12px 16px; border-left: 3px solid var(--risk, var(--accent)); background: var(--panel); border-radius: 0 8px 8px 0; }
-.hints b.h { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.hints ul { margin: 6px 0 0; padding-left: 1.1em; }
 
 details.uth { margin: 14px 0 0; border: 1px dashed var(--border-strong); border-radius: 10px; background: transparent; }
 details.uth > summary { cursor: pointer; list-style: none; padding: 9px 14px; font-size: 13.5px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
@@ -242,12 +205,6 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 .ch-foot { display: flex; align-items: center; gap: 14px; margin-top: 22px; padding-top: 18px; border-top: 1px dashed var(--border-strong); flex-wrap: wrap; }
 .ch-foot .next { color: var(--muted); font-size: 13.5px; }
 .ch-foot .next code { font-size: .85em; }
-.decision { padding: 16px 18px; margin: 12px 0; }
-.decision h5 { margin: 0 0 6px; font-size: 15px; }
-.decision .choice { font-weight: 600; }
-.decision .alt { color: var(--muted); font-size: 13.5px; }
-.refs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-.ref { font-family: var(--mono); font-size: 11.5px; padding: 2px 7px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); border: 0; }
 .unexplained h3 { color: var(--del); }
 .unexplained .hunk { border-color: var(--del); }
 .pr-desc pre { white-space: pre-wrap; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; font-size: 13px; max-height: 460px; overflow: auto; }
@@ -288,6 +245,141 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 #modal .stage > div { transform-origin: 0 0; position: absolute; }
 #modal .bar { position: absolute; top: 12px; right: 12px; display: flex; gap: 6px; z-index: 2; }
 #modal .help { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* ---------- diagram-led overview */
+.verdict { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; align-items: baseline; padding: 14px 18px; margin: 0 0 18px; border-left: 4px solid var(--v); }
+.verdict .sentence { font-size: 16.5px; line-height: 1.5; }
+.tally .grp { display: contents; }
+.v-ready { --v: var(--add); } .v-changes { --v: var(--del); } .v-insufficient { --v: var(--mod); }
+.verdict .call { font-weight: 700; font-size: 12.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--v); white-space: nowrap; }
+.verdict .sentence { margin: 0; }
+.verdict .tally { grid-column: 2; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
+.tally a { color: var(--muted); text-decoration: none; font-weight: 600; margin-right: 2px; } .tally a:hover { color: var(--accent); }
+.tally .sep { width: 1px; height: 16px; background: var(--border-strong); margin: 0 6px; }
+.tally .none { color: var(--faint); }
+@media (max-width: 900px) { .verdict { grid-template-columns: 1fr; } .verdict .tally { grid-column: 1; } }
+.ev { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.ev-passed { color: var(--add); } .ev-failed { color: var(--del); } .ev-blocked { color: var(--mod); } .ev-skipped { color: var(--muted); }
+.arch { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 14px; }
+.arch.single { grid-template-columns: minmax(0, 1fr); }
+.arch .diagram { margin: 0; display: flex; flex-direction: column; }
+.arch .canvas { flex: 1; align-items: center; }
+.arch-pins { margin: 12px 0 18px; padding-top: 10px; }
+@media (max-width: 900px) { .arch { grid-template-columns: minmax(0, 1fr); } }
+.legend { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); padding: 0 16px 10px; }
+.legend b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; background: var(--fc); border: 1px solid var(--border-strong); }
+.st-added { background: var(--add-soft); border: 1.5px solid var(--add); } .st-changed { background: var(--mod-soft); border: 1.5px solid var(--mod); }
+.st-removed { background: var(--del-soft); border: 1.5px dashed var(--del); }
+.sw.unexplained { background: transparent; border: 2px dashed var(--del); }
+
+/* node status from :::added / :::changed / :::removed in the mermaid source */
+.diagram g.node.added > :is(rect, polygon, path, circle, ellipse) { fill: var(--add-soft) !important; stroke: var(--add) !important; stroke-width: 2px !important; }
+.diagram g.node.changed > :is(rect, polygon, path, circle, ellipse) { fill: var(--mod-soft) !important; stroke: var(--mod) !important; stroke-width: 2px !important; }
+.diagram g.node.removed > :is(rect, polygon, path, circle, ellipse) { fill: var(--del-soft) !important; stroke: var(--del) !important; stroke-dasharray: 5 3; }
+.diagram g.node.removed .nodeLabel { text-decoration: line-through; opacity: .8; }
+svg .wb-node { cursor: pointer; }
+svg .wb-node > :is(rect, polygon, path.basic, circle) { stroke: var(--accent) !important; stroke-width: 2px !important; }
+svg .wb-node:hover { filter: drop-shadow(0 0 4px var(--accent)); }
+svg [data-node] .nodeLabel, svg [data-node] > text { text-decoration: underline dotted; text-underline-offset: 3px; }
+.diagram .caption { padding: 12px 18px 4px; font-size: 15px; max-width: none; border-top: 1px solid var(--border); }
+.diagram .caption p { margin: 0 0 .4em; }
+
+/* pins: numbered markers on diagram nodes, listed once under their diagram */
+.pc-blocker { --pc: var(--risk-high); } .pc-high { --pc: var(--risk-high); } .pc-medium { --pc: var(--risk-medium); }
+.pc-low { --pc: var(--risk-low); } .pc-question { --pc: var(--c4); } .pc-decision { --pc: var(--accent); }
+.pinmark { cursor: pointer; }
+.pinmark :is(circle, rect) { fill: var(--pc) !important; stroke: var(--panel) !important; stroke-width: 2.5px !important; filter: none; }
+.pinmark text { fill: var(--on-accent) !important; font: 700 12px var(--sans) !important; text-decoration: none !important; }
+.pinmark.flash :is(circle, rect) { animation: pinflash 1.6s ease-out; }
+@keyframes pinflash { 0%, 40% { stroke: var(--pc) !important; stroke-width: 10px; } 100% { stroke-width: 2.5px; } }
+.pin-n { display: inline-grid; place-items: center; min-width: 21px; height: 21px; padding: 0 5px; border-radius: 999px; background: var(--pc); color: var(--on-accent); font-size: 11.5px; font-weight: 700; cursor: pointer; font-variant-numeric: tabular-nums; flex: none; }
+.pin-n.sq { border-radius: 5px; }
+.pins { list-style: none; margin: 0; padding: 4px 10px 12px; display: grid; gap: 2px; }
+.pins li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 5px 8px; border-radius: 7px; font-size: 14px; line-height: 1.45; }
+.pins li[data-hunk]:hover { background: var(--panel-2); cursor: pointer; }
+.pins .k { font-size: 11px; color: var(--pc); text-transform: uppercase; letter-spacing: .05em; font-weight: 700; margin-left: 8px; white-space: nowrap; }
+.pins .t { color: var(--muted); }
+.pinindex, .evidence { width: 100%; border-collapse: collapse; font-size: 14px; }
+.pinindex td, .evidence td { padding: 8px 12px; border-top: 1px solid var(--border); vertical-align: top; }
+.pinindex tr:first-child td, .evidence tr:first-child td { border-top: 0; }
+.pinindex td:first-child, .evidence td:first-child { width: 1%; white-space: nowrap; }
+.pinindex .k { color: var(--pc); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pinindex .w { text-align: right; white-space: nowrap; font-size: 13px; }
+.evidence code { font-size: 12px; color: var(--muted); word-break: break-word; }
+.notyet { margin: 14px 0; padding: 10px 14px; border-left: 3px solid var(--mod); background: var(--panel); border-radius: 0 8px 8px 0; font-size: 14px; }
+.lede.small { font-size: 13px; }
+
+/* node popover: click-to-reveal detail */
+#pop { position: fixed; z-index: 70; display: none; width: min(400px, calc(100vw - 16px)); max-height: 70vh; overflow: auto; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow-lg); padding: 12px 14px; font-size: 14px; }
+#pop.open { display: block; }
+#pop h5 { margin: 0 28px 6px 0; font-size: 14.5px; }
+#pop .x { position: absolute; top: 6px; right: 6px; }
+#pop .prose p { margin: .3em 0; }
+#pop .pins { padding: 6px 0; }
+#pop > button.primary { margin-top: 6px; }
+
+/* change map */
+.map { margin: 18px 0; overflow: hidden; }
+.map > header { display: flex; align-items: center; gap: 10px; padding: 9px 10px 9px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; }
+.map > header .hint { color: var(--faint); font-size: 12px; }
+.seg { margin-left: auto; display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 4px 10px; background: var(--panel); color: var(--muted); }
+.seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.tmap { position: relative; height: 300px; margin: 12px 14px 10px; }
+@media (max-width: 900px) { .tmap { height: 260px; } }
+.tm-area { position: absolute; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--panel); overflow: hidden; }
+.tm-area > b { position: absolute; left: 6px; right: 6px; top: 1px; font: 600 11px/16px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-file { position: absolute; background: var(--fc, var(--panel-2)); border: 1px solid var(--panel); border-radius: 4px; padding: 2px 5px; overflow: hidden; cursor: pointer; font-size: 11px; line-height: 1.3; }
+.tm-file:hover { outline: 2px solid var(--accent); z-index: 1; }
+.tm-file span { display: block; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-file small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.tm-file.unexplained { outline: 2px dashed var(--del); outline-offset: -3px; }
+.by-role .r-logic { --fc: color-mix(in srgb, var(--c0) 34%, var(--panel)); }
+.by-role .r-tests { --fc: color-mix(in srgb, var(--c1) 34%, var(--panel)); }
+.by-role .r-docs { --fc: color-mix(in srgb, var(--c4) 26%, var(--panel)); }
+.r-bulk, .by-role .r-bulk { --fc: var(--panel-2); background-image: repeating-linear-gradient(45deg, transparent 0 5px, color-mix(in srgb, var(--border-strong) 60%, transparent) 5px 6px); }
+.by-role .r-noise { --fc: var(--bg); }
+.by-risk .tm-file { background-image: none; }
+.by-risk .k-high { --fc: color-mix(in srgb, var(--risk-high) 42%, var(--panel)); }
+.by-risk .k-medium { --fc: color-mix(in srgb, var(--risk-medium) 42%, var(--panel)); }
+.by-risk .k-low { --fc: color-mix(in srgb, var(--risk-low) 30%, var(--panel)); }
+.by-risk .k-none { --fc: var(--panel-2); }
+.bulks { border-top: 1px solid var(--border); padding: 8px 10px 10px; }
+.bulks details.code { margin-top: 6px; }
+.bulks details.code > summary { border: 0; padding: 6px 8px; }
+.bulks details.code > summary b { white-space: nowrap; }
+.bulks details.code > summary .bt { color: var(--muted); flex: 1; min-width: 0; }
+.bulks details.code > summary .mono, .bulks details.code > summary .k { white-space: nowrap; margin-left: 0; }
+.bulks details.code > summary .n { margin-left: auto; color: var(--faint); font-size: 12px; white-space: nowrap; }
+
+/* ---------- zoom: 30 s shows the verdict, one picture and its top pins; Deep adds the rest */
+body[data-zoom="glance"] [data-tier="deep"], body[data-zoom="deep"] [data-only="glance"] { display: none !important; }
+body[data-zoom="glance"] .layout { grid-template-columns: minmax(0, 1fr); }
+body[data-zoom="glance"] nav.side, body[data-zoom="glance"] #side-btn { display: none !important; }
+body[data-zoom="glance"] main { padding-top: 16px; padding-bottom: 24px; }
+body[data-zoom="glance"] h1 { margin-bottom: 8px; }
+body[data-zoom="glance"] .verdict { padding: 10px 16px; gap: 4px 16px; }
+body[data-zoom="glance"] .verdict { margin-bottom: 12px; }
+body[data-zoom="glance"] .arch .canvas { padding: 10px 14px; }
+body[data-zoom="glance"] .arch .canvas svg { max-height: 300px; }
+body[data-zoom="glance"] .diagram header { padding-top: 6px; padding-bottom: 6px; }
+body[data-zoom="glance"] .arch-pins { margin: 8px 0; padding-top: 2px; }
+body[data-zoom="glance"] .arch-pins .pins { padding-bottom: 2px; }
+body[data-zoom="glance"] .map { margin: 0; }
+body[data-zoom="glance"] .tmap { height: 58px; margin: 8px 12px 6px; }
+body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
+.zoom { display: inline-flex; padding: 3px; gap: 2px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; }
+.zoom button { border: 0; background: transparent; border-radius: 7px; padding: 3px 12px; flex-direction: column; gap: 0; color: var(--muted); min-width: 64px; }
+.zoom button b { font-size: 12.5px; }
+.zoom button small { font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.zoom button:hover { background: var(--panel); }
+.zoom button[aria-checked="true"] { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--border-strong), var(--shadow); }
+.zoom-next { display: flex; gap: 14px; align-items: center; justify-content: space-between; margin: 8px 0 0; padding: 6px 8px 6px 16px; border: 1px dashed var(--border-strong); border-radius: 12px; color: var(--muted); font-size: 14px; flex-wrap: wrap; }
+.zoom-next b { color: var(--text); }
+.tally .more { color: var(--accent); }
+.verdict .why { grid-column: 2; margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+@media (max-width: 900px) { .verdict .why { grid-column: 1; } }
 </style>
 </head>
 <body>
@@ -304,6 +396,7 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 <div class="overlay" id="palette"><div class="dialog" role="dialog" aria-label="Jump to"><input id="pal-input" placeholder="Jump to a chapter, file, symbol or hunk…" autocomplete="off" spellcheck="false"><ul id="pal-list"></ul>
   <div class="pal-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> move</span><span><kbd>Enter</kbd> jump</span><span><kbd>Esc</kbd> close</span></div></div></div>
 <div class="overlay" id="help"><div class="dialog" role="dialog" aria-label="Keyboard shortcuts"><div class="help-body"><h3>Keyboard shortcuts</h3><table>
+  <tr><td><kbd>z</kbd> or <kbd>1</kbd> <kbd>2</kbd></td><td>Zoom: 30 seconds / deep (remembered)</td></tr>
   <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Next / previous section</td></tr>
   <tr><td><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd></td><td>Jump to chapter, file, symbol or hunk</td></tr>
   <tr><td><kbd>u</kbd></td><td>Back to where you jumped from</td></tr>
@@ -311,9 +404,11 @@ section.chapter.is-done h3.ch { color: var(--muted); }
   <tr><td><kbd>e</kbd></td><td>Show / hide code in the current section</td></tr>
   <tr><td><kbd>[</kbd></td><td>Toggle sidebar</td></tr>
   <tr><td><kbd>d</kbd></td><td>Unified / split diff</td></tr>
+  <tr><td><kbd>c</kbd></td><td>Change map: color by role / risk</td></tr>
   <tr><td><kbd>t</kbd></td><td>Theme: auto / light / dark</td></tr>
   <tr><td><kbd>Esc</kbd></td><td>Close dialogs</td></tr>
 </table></div></div></div>
+<div id="pop" role="dialog" aria-label="Node detail"></div>
 <div id="modal"><div class="bar"><button data-z="1.25">+</button><button data-z="0.8">−</button><button data-z="0">Fit</button><button id="modal-close">Close <kbd>Esc</kbd></button></div><div class="stage"><div></div></div><div class="help">Scroll to zoom · drag to pan · click a highlighted node to jump to its code</div></div>
 <script>
 const D = /*__DATA__*/null;
@@ -330,6 +425,12 @@ const store = (() => { const k = `wb:${M.repo_name}:${M.head_sha || M.head}`;
   return { get: n => v[n], set: (n, x) => { v[n] = x; try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } }; })();
 const prefs = (() => { const k = "wb:prefs"; let v = {}; try { v = JSON.parse(localStorage.getItem(k) || "{}"); } catch {}
   return { get: n => v[n], set: (n, x) => { v[n] = x; try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } }; })();
+// Two zoom levels. 30 s: the verdict, one sentence, the architecture picture
+// and its top pins. Deep adds chapters, every pin, evidence and code; it only
+// reveals what 30 s leaves out and never restates it.
+const ZOOM = { glance: ["30 s", "Verdict, one picture, top pins"], deep: ["Deep", "Chapters, every pin, evidence and code"] };
+let zoom = prefs.get("zoom") === "deep" ? "deep" : "glance";
+const tierOf = el => el?.closest?.('[data-tier="deep"]') ? "deep" : "glance";
 let diffMode = prefs.get("mode") || "line-by-line";
 let theme = prefs.get("theme") || "auto";
 const mq = matchMedia("(prefers-color-scheme: dark)");
@@ -351,7 +452,7 @@ const ICON = {
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICON[n]}</svg>`;
 
-const chapters = S.chapters || [];
+const chapters = S.chapters || [], bulk = S.bulk || [], PINS = D.pins || [];
 const hunkChapter = {};
 chapters.forEach((c, i) => c.hunks.forEach(h => { if (!(h in hunkChapter)) hunkChapter[h] = i; }));
 const color = i => `var(--c${i % 8})`;
@@ -379,6 +480,9 @@ function renderTop() {
   $("#top").innerHTML = `
     <button class="ib" id="side-btn" title="Toggle sidebar ([)" aria-label="Toggle sidebar">${icon("side")}</button>
     <div class="crumb" id="crumb"></div>
+    <div class="zoom" role="radiogroup" aria-label="Zoom level">${Object.entries(ZOOM).map(([z, [name, what]], i) =>
+      `<button role="radio" data-setzoom="${z}" title="${what} (${i + 1}; z toggles)"><b>${name}</b><small class="hide-sm">${
+        z === "glance" ? `${D.tiers?.["30s"] ?? "?"} words` : `+${D.tiers?.deep ?? "?"} words`}</small></button>`).join("")}</div>
     <button class="ib" data-nav="-1" title="Previous section (k)" aria-label="Previous section">${icon("up")}</button>
     <button class="ib" data-nav="1" title="Next section (j)" aria-label="Next section">${icon("down")}</button>
     <span class="sep hide-sm"></span>
@@ -390,8 +494,9 @@ function renderTop() {
     <button class="ib hide-sm" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("help")}</button>
     <div class="readbar" id="readbar"></div>`;
   if (narrow()) $("#search-btn-sm").style.display = "";
-  updateModeBtn(); updateThemeBtn();
+  updateModeBtn(); updateThemeBtn(); updateZoomBtns();
 }
+function updateZoomBtns() { $$(".zoom [data-setzoom]").forEach(b => b.setAttribute("aria-checked", String(b.dataset.setzoom === zoom))); }
 function updateModeBtn() { const b = $("#mode-btn"); if (!b) return; b.innerHTML = icon(diffMode === "side-by-side" ? "split" : "unified"); b.title = `Diff layout: ${diffMode === "side-by-side" ? "split" : "unified"} (d)`; }
 function updateThemeBtn() { const b = $("#theme-btn"); if (!b) return; b.innerHTML = icon(theme); b.title = `Theme: ${theme} (t)`; }
 
@@ -411,13 +516,13 @@ function renderSide() {
   });
   h += `</ol><div class="group">Reference</div><ol>`;
   const ref = (id, label, count, cls = "") => `<li><a href="#${id}" data-sec="${id}" class="${cls}"><span class="num">${cls ? "!" : "·"}</span><span>${label}</span>${count !== undefined ? `<span class="count">${count}</span>` : ""}</a></li>`;
-  h += ref("decisions", "Main decisions", (S.decisions || []).length);
-  h += ref("check", "Main risks", (S.check || []).length);
-  h += ref("assessment", "Merge assessment", (S.review?.findings || []).length);
+  h += ref("risks", "Main risks", PINS.filter(p => p.kind !== "decision").length);
+  h += ref("decisions", "Main decisions", PINS.filter(p => p.kind === "decision").length);
+  h += ref("evidence", "Evidence", (S.verdict?.evidence || []).length);
   if (D.unexplained.length) h += ref("unexplained", "Unexplained changes", D.unexplained.length, "warn");
   if (D.noise.length) h += ref("noise", "Structurally unchanged", D.noise.length);
   if (S.pr_description) h += ref("pr", "PR description");
-  h += `</ol><div class="side-foot">Press <kbd>?</kbd> for shortcuts · <kbd>/</kbd> to jump</div>`;
+  h += `</ol><div class="side-foot"><kbd>z</kbd> zoom · <kbd>?</kbd> shortcuts · <kbd>/</kbd> jump</div>`;
   $("#side").innerHTML = h;
   updateProgress();
 }
@@ -489,7 +594,21 @@ function redrawHunks() { for (const el of $$(".hunk")) if ($(".hunk-body", el).d
 // ------------------------------------------------------- navigation & back
 let sections = [];
 const backStack = [];
-function indexSections() { sections = $$("section.block").map(el => ({ id: el.id, label: el.dataset.label, el })); }
+function indexSections() { sections = $$("section.block").filter(el => zoom === "deep" || tierOf(el) !== "deep").map(el => ({ id: el.id, label: el.dataset.label, el })); }
+function setZoom(z, { persist = true, keep = true } = {}) {
+  if (persist) prefs.set("zoom", z);
+  if (z === zoom) return Promise.resolve();
+  const anchor = sections[currentIndex()];
+  zoom = z; document.body.dataset.zoom = z;
+  updateZoomBtns(); indexSections(); palItems = null; lastSec = null;
+  drawMap();
+  // Keep the reader's place when it survives the zoom; otherwise start from the top.
+  if (!keep || !anchor || tierOf(anchor.el) === "deep") scrollTo({ top: 0, behavior: "instant" });
+  onScroll();
+  return renderDiagrams();  // diagrams hidden at 30 s draw the first time they show
+}
+// Reaching something only Deep shows opens Deep without changing the saved preference.
+async function reveal(el) { if (zoom === "glance" && tierOf(el) === "deep") await setZoom("deep", { persist: false, keep: false }); }
 const pageTop = el => el.getBoundingClientRect().top + scrollY;
 const scrollPad = () => parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
 function currentIndex() {
@@ -505,12 +624,13 @@ function goSection(delta) {
 }
 function pushBack() {
   const s = sections[currentIndex()];
-  backStack.push({ y: scrollY, label: s ? plain(s.label) : "previous position" });
+  backStack.push({ y: scrollY, zoom, label: s ? plain(s.label) : "previous position" });
   if (backStack.length > 30) backStack.shift();
   updatePill();
 }
 function back() {
   const b = backStack.pop(); if (!b) return;
+  if (b.zoom !== zoom) setZoom(b.zoom, { persist: false, keep: false });
   scrollTo({ top: b.y, behavior: motion() }); updatePill();
 }
 function updatePill() {
@@ -518,18 +638,20 @@ function updatePill() {
   p.classList.toggle("show", !!b);
   if (b) $(".lbl", p).textContent = `Back to ${b.label}` + (backStack.length > 1 ? ` (${backStack.length})` : "");
 }
-function jump(id, { push = true } = {}) {
+async function jump(id, { push = true } = {}) {
   const el = $(`.hunk[data-id="${CSS.escape(id)}"]`); if (!el) return;
   if (push) pushBack();
-  closeModal(); closeOverlays(); if (narrow()) toggleSide(false);
+  await reveal(el);
+  closeModal(); closePop(); closeOverlays(); if (narrow()) toggleSide(false);
   const det = el.closest("details"); if (det && !det.open) det.open = true;
   el.classList.remove("folded"); drawHunk(el);
   el.scrollIntoView({ behavior: motion(), block: "start" });
   el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
 }
-function goTo(secId, { push = false } = {}) {
+async function goTo(secId, { push = false } = {}) {
   const el = document.getElementById(secId); if (!el) return;
   if (push) pushBack();
+  await reveal(el);
   closeOverlays(); if (narrow()) toggleSide(false);
   el.scrollIntoView({ behavior: motion(), block: "start" });
 }
@@ -572,57 +694,194 @@ function toast(msg, action, fn) {
 }
 
 // ---------------------------------------------------------------- diagrams
+// Diagrams carry the story. Each node can hold a link to code, a note (shown
+// on hover and on click) and numbered pins for the risks and decisions that
+// concern it. Nodes with a note or pins open a popover; plain linked nodes
+// jump straight to their code.
+const SVGNS = "http://www.w3.org/2000/svg";
 let diagramN = 0, renderGen = 0;
-function diagramCard(d) {
-  const n = diagramN++;
-  return `<div class="card diagram" data-n="${n}"><header>${esc(d.title || "Diagram")}
-    ${Object.keys(d.links || {}).length ? `<span class="hint hide-sm">click highlighted nodes to jump to code</span>` : ""}
-    <button data-enlarge="${n}">Enlarge</button></header>
-    <div class="canvas" id="dg-${n}" data-enlarge-canvas="${n}"></div>${d.caption ? `<div class="caption">${md(d.caption)}</div>` : ""}</div>`;
-}
 const diagrams = [];
-function collectDiagrams() {
-  (S.overview_diagrams || []).forEach(d => diagrams.push(d));
-  chapters.forEach(c => (c.diagrams || []).forEach(d => diagrams.push(d)));
+const STATUS_LEGEND = `<div class="legend status-legend"><span><i class="sw st-added"></i>new</span><span><i class="sw st-changed"></i>changed</span><span><i class="sw st-removed"></i>removed</span></div>`;
+function diagramCard(d, o = {}) {
+  const n = diagramN++; diagrams[n] = d;
+  const interactive = Object.keys(d.links || {}).length + Object.keys(d.notes || {}).length + (d.pins || []).length;
+  return `<div class="card diagram" data-n="${n}"><header>${esc(o.title || d.title || "Diagram")}
+    ${interactive ? `<span class="hint hide-sm">click a highlighted node for detail</span>` : ""}
+    <button data-enlarge="${n}">Enlarge</button></header>
+    <div class="canvas" id="dg-${n}" data-enlarge-canvas="${n}"></div>
+    ${/:::(added|changed|removed)\b/.test(d.mermaid) ? STATUS_LEGEND : ""}
+    ${o.caption ? `<div class="caption prose">${md(o.caption)}</div>` : ""}
+    ${o.pins === false ? "" : pinList(d.pins || [])}</div>`;
 }
-function attachLinks(svg, links, report) {
-  const entries = Object.entries(links || {}).filter(([, v]) => v);
+function nodeIndex(d) {  // lower-cased label -> { label, link, note, pins }
+  const m = new Map(), get = l => { const k = l.trim().toLowerCase(); if (!m.has(k)) m.set(k, { label: l.trim(), pins: [] }); return m.get(k); };
+  for (const [l, v] of Object.entries(d.links || {})) if (v) get(l).link = v;
+  for (const [l, v] of Object.entries(d.notes || {})) get(l).note = v;
+  for (const p of d.pins || []) get(p.node).pins.push(p);
+  return m;
+}
+const plainNote = s => String(s ?? "").replace(/\]\([^)]*\)/g, "").replace(/[`*_[]/g, "");
+function attachNodes(svg, d, n, report) {
   const leaves = $$("text, tspan, span, p, div", svg).filter(e => !e.children.length || e.tagName === "text");
-  for (const [label, target] of entries) {
-    const want = label.trim().toLowerCase();
-    let found = false;
+  for (const [key, info] of nodeIndex(d)) {
+    const groups = [];
     for (const e of leaves) {
-      if (e.textContent.trim().toLowerCase() !== want) continue;
-      const g = e.closest("g.node") || null, t = e.closest("text") || e;
-      (g || t).dataset.hunk = target;
-      if (!g) { const rect = t.previousElementSibling; if (rect && rect.tagName === "rect") rect.dataset.hunk = target; }
-      found = true;
+      if (e.textContent.trim().toLowerCase() !== key) continue;
+      const g = e.closest("g.node") || e.closest("g");
+      if (g && !groups.includes(g)) groups.push(g);
     }
-    if (!found && report) status.errors.push(`diagram link label not found in diagram: ${JSON.stringify(label)}`);
+    if (!groups.length) {
+      if (report) status.errors.push(`diagram ${JSON.stringify(d.title || n)}: node label not found: ${JSON.stringify(info.label)}`);
+      continue;
+    }
+    groups.forEach((g, i) => {
+      g.classList.add("wb-node");
+      if (info.note || info.pins.length) g.dataset.node = `${n}|${key}`; else g.dataset.hunk = info.link;
+      if (info.note) { const t = document.createElementNS(SVGNS, "title"); t.textContent = plainNote(info.note); g.prepend(t); }
+      if (i === 0) addPinMarks(g, info.pins);  // sequence actors repeat; pin the first
+    });
   }
+  fitViewBox(svg);
 }
-async function renderDiagrams() {
-  const gen = ++renderGen, first = gen === 1;
-  const cs = getComputedStyle(document.documentElement), pal = {};
-  for (let i = 0; i < 8; i++) pal["pie" + (i + 1)] = cs.getPropertyValue("--c" + i).trim();
+function addPinMarks(g, pins) {
+  if (!pins.length) return;
+  const bb = g.getBBox();
+  pins.forEach((p, k) => {
+    const cx = bb.x + bb.width - 2 - k * 25, cy = bb.y + 1;
+    const m = document.createElementNS(SVGNS, "g");
+    m.setAttribute("class", `pinmark ${pinClass(p)}`); m.dataset.pinmark = p.n; if (!p.top) m.dataset.tier = "deep";
+    m.innerHTML = (p.kind === "decision" ? `<rect x="${cx - 10.5}" y="${cy - 10.5}" width="21" height="21" rx="5"/>` : `<circle cx="${cx}" cy="${cy}" r="11.5"/>`)
+      + `<text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central">${p.n}</text>`;
+    g.appendChild(m);
+  });
+}
+function fitViewBox(svg) {  // pins sit on node corners; keep them inside the picture
+  const vb = svg.viewBox.baseVal; if (!vb || !vb.width) return;
+  const bb = svg.getBBox(), pad = 4;
+  const x0 = Math.min(vb.x, bb.x - pad), y0 = Math.min(vb.y, bb.y - pad);
+  const x1 = Math.max(vb.x + vb.width, bb.x + bb.width + pad), y1 = Math.max(vb.y + vb.height, bb.y + bb.height + pad);
+  svg.setAttribute("viewBox", `${x0} ${y0} ${x1 - x0} ${y1 - y0}`);
+  if (svg.style.maxWidth) svg.style.maxWidth = `${x1 - x0}px`;
+}
+async function renderDiagrams(redraw = false) {
+  const gen = ++renderGen;
+  if (redraw) for (let i = 0; i < diagrams.length; i++) delete $("#dg-" + i).dataset.drawn;
   mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: isDark() ? "dark" : "neutral",
-    themeVariables: { ...pal, pieStrokeColor: cs.getPropertyValue("--panel").trim(), pieOuterStrokeColor: cs.getPropertyValue("--border").trim(), pieOpacity: "0.9" },
     fontFamily: getComputedStyle(document.body).fontFamily, sequence: { useMaxWidth: true }, flowchart: { useMaxWidth: true, htmlLabels: true } });
   for (let i = 0; i < diagrams.length; i++) {
     const d = diagrams[i], el = $("#dg-" + i), rid = `mmd-${i}-${gen}`;
+    // A hidden diagram has no size to place pins on; it draws when its tier shows.
+    if (el.dataset.drawn || !el.offsetParent) continue;
+    const first = !d.seen;
     try {
       const { svg } = await mermaid.render(rid, d.mermaid);
       if (gen !== renderGen) return;
-      el.innerHTML = svg;
-      attachLinks($("svg", el), d.links, first);
+      el.innerHTML = svg; el.dataset.drawn = "1"; d.seen = true;
+      attachNodes($("svg", el), d, i, first);
       if (first) status.diagrams++;
     } catch (e) {
+      if (gen !== renderGen) return;
+      el.dataset.drawn = "1"; d.seen = true;
       el.innerHTML = `<div class="diagram-error">Diagram failed to render: ${esc(e.message || e)}\n\n${esc(d.mermaid)}</div>`;
       if (first) status.errors.push(`diagram ${JSON.stringify(d.title || i)}: ${(e.message || String(e)).split("\n")[0]}`);
       $$("#d" + rid).forEach(x => x.remove());
     }
   }
 }
+
+// ------------------------------------------------------------------- pins
+// A pin is the only place a risk or decision is written down. Lists elsewhere
+// (the verdict tally, Main risks, Main decisions) show its number and label.
+const PIN_ORDER = p => ({ blocker: 0, high: 1, medium: 2, question: 3, low: 4, decision: 5 })[p.kind === "risk" ? p.level : p.kind];
+const pinClass = p => "pc-" + (p.kind === "risk" ? p.level : p.kind);
+const pinKind = p => p.kind === "risk" ? `${p.level} risk` : p.kind === "decision" ? `decision · ${p.basis}` : p.kind;
+const tierAttr = p => p.top ? "" : ' data-tier="deep"';
+const pinBadge = (p, tiered) => `<span class="pin-n ${pinClass(p)}${p.kind === "decision" ? " sq" : ""}" data-pin="${p.n}"${tiered ? tierAttr(p) : ""} title="${esc(plain(p.label))}">${p.n}</span>`;
+function pinList(pins) {
+  if (!pins.length) return "";
+  return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : ""}>${pinBadge(p)}
+    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span></div></li>`).join("")}</ul>`;
+}
+async function goPin(n) {
+  pushBack(); closePop(); closeOverlays();
+  if (!PINS.find(p => p.n === +n)?.top) await reveal($("#deep"));
+  const m = $(`.pinmark[data-pinmark="${n}"]`); if (!m) return;
+  m.closest(".diagram").scrollIntoView({ behavior: motion(), block: "center" });
+  m.classList.remove("flash"); void m.getBoundingClientRect(); m.classList.add("flash");
+}
+function openPop(n, key, x, y) {
+  const info = nodeIndex(diagrams[n]).get(key); if (!info) return;
+  const p = $("#pop");
+  p.innerHTML = `<button class="ib x" aria-label="Close">✕</button><h5>${esc(info.label)}</h5>${info.note ? `<div class="prose">${md(info.note)}</div>` : ""}
+    ${pinList(info.pins)}${info.link ? `<button class="primary" data-hunk="${esc(info.link)}">Open the code →</button>` : ""}`;
+  linkInline(p); p.classList.add("open");
+  const r = p.getBoundingClientRect();
+  p.style.left = Math.max(8, Math.min(innerWidth - r.width - 8, x + 14)) + "px";
+  p.style.top = Math.max(8, Math.min(innerHeight - r.height - 8, y + 14)) + "px";
+}
+function closePop() { $("#pop").classList.remove("open"); }
+
+// -------------------------------------------------------------- change map
+// Treemap of the diff computed by wb.py: one box per file, grouped by area,
+// sized by changed lines and colored by role or by risk.
+let mapMode = prefs.get("map") === "risk" ? "risk" : "role";
+const ROLES = { logic: "Logic", tests: "Tests", docs: "Docs", bulk: "Copied / generated", noise: "Formatting only" };
+const RISKS = { high: "High risk", medium: "Medium risk", low: "Low risk", none: "No chapter risk" };
+function squarify(items, x, y, w, h) {
+  items = items.filter(i => i.value > 0).sort((a, b) => b.value - a.value);
+  const total = items.reduce((s, i) => s + i.value, 0), out = [];
+  if (!total || w <= 0 || h <= 0) return out;
+  const rect = { x, y, w, h }, scale = w * h / total;
+  const worst = (row, side) => { const s = row.reduce((a, r) => a + r.area, 0), mx = Math.max(...row.map(r => r.area)), mn = Math.min(...row.map(r => r.area));
+    return Math.max(side * side * mx / (s * s), s * s / (side * side * mn)); };
+  const place = row => {
+    const s = row.reduce((a, r) => a + r.area, 0);
+    if (rect.w >= rect.h) { const cw = s / rect.h; let yy = rect.y; for (const r of row) { const hh = r.area / cw; out.push({ item: r.item, x: rect.x, y: yy, w: cw, h: hh }); yy += hh; } rect.x += cw; rect.w -= cw; }
+    else { const rh = s / rect.w; let xx = rect.x; for (const r of row) { const ww = r.area / rh; out.push({ item: r.item, x: xx, y: rect.y, w: ww, h: rh }); xx += ww; } rect.y += rh; rect.h -= rh; }
+  };
+  let row = [];
+  for (const item of items.map(i => ({ item: i, area: i.value * scale }))) {
+    const side = Math.min(rect.w, rect.h);
+    if (row.length && worst([...row, item], side) > worst(row, side)) { place(row); row = []; }
+    row.push(item);
+  }
+  if (row.length) place(row);
+  return out;
+}
+function mapBlock() {
+  if (!(D.map || []).length) return "";
+  return `<div class="card map"><header data-tier="deep"><b>Change map</b><span class="hint hide-sm">box size = changed lines · click a box for its code</span>
+    <span class="seg" role="group" aria-label="Color the map by"><button data-map="role">Role</button><button data-map="risk">Risk</button></span></header>
+    <div class="tmap" id="tmap"></div><div class="legend" id="tlegend"></div>
+    ${bulk.length ? `<div class="bulks" data-tier="deep">${bulk.map(b => codeBlock(b.hunks, "", false, null, `<b>${tx(b.label)}</b><span class="bt">${mdInline(b.text)}</span>`)).join("")}</div>` : ""}</div>`;
+}
+function drawMap() {
+  const el = $("#tmap"); if (!el || !el.offsetParent) return;
+  for (const b of $$("[data-map]")) b.classList.toggle("on", b.dataset.map === mapMode);
+  el.className = "tmap by-" + mapMode;
+  const files = D.map.flatMap(a => a.files), total = files.reduce((s, f) => s + f.lines, 0) || 1;
+  const size = f => Math.max(f.lines, total * 0.004);  // tiny files stay clickable
+  let html = "";
+  for (const r of squarify(D.map.map(a => ({ a, value: a.files.reduce((s, f) => s + size(f), 0) })), 0, 0, el.clientWidth, el.clientHeight)) {
+    const a = r.item.a, head = r.h > 48 && r.w > 64 ? 17 : 0;
+    html += `<div class="tm-area" style="left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px">${head ? `<b>${esc(a.name)}</b>` : ""}`;
+    for (const c of squarify(a.files.map(f => ({ f, value: size(f) })), 1, head + 1, r.w - 4, r.h - head - 4)) {
+      const f = c.item.f, where = f.chapters.length ? "chapter " + f.chapters.map(i => i + 1).join(", ") : f.bulk.length ? plain(bulk[f.bulk[0]].label) : "";
+      const tip = [f.path, `+${f.added} −${f.removed}`, ROLES[f.role], f.risk && f.risk + " risk", where, f.unexplained && f.unexplained + " unexplained"].filter(Boolean).join(" · ");
+      html += `<div class="tm-file r-${f.role} k-${f.risk || "none"}${f.unexplained ? " unexplained" : ""}" style="left:${c.x}px;top:${c.y}px;width:${c.w}px;height:${c.h}px"
+        ${f.hunk ? `data-hunk="${esc(f.hunk)}"` : ""} title="${esc(tip)}">${c.w > 48 && c.h > 17 ? `<span>${esc(f.path.split("/").pop())}</span>${c.h > 32 ? `<small>${f.lines}</small>` : ""}` : ""}</div>`;
+    }
+    html += `</div>`;
+  }
+  el.innerHTML = html;
+  const key = mapMode === "role" ? "role" : "risk", names = mapMode === "role" ? ROLES : RISKS, sums = {};
+  for (const f of files) { const k = f[key] || "none"; sums[k] = (sums[k] || 0) + f.lines; }
+  $("#tlegend").className = "legend by-" + mapMode;
+  $("#tlegend").innerHTML = Object.entries(names).filter(([k]) => sums[k] !== undefined)
+    .map(([k, label]) => `<span><i class="sw ${mapMode === "role" ? "r-" : "k-"}${k}"></i>${label} <b>${sums[k].toLocaleString()}</b></span>`).join("")
+    + (D.unexplained.length ? `<span><i class="sw unexplained"></i>Unexplained</span>` : "");
+}
+function setMapMode(m) { mapMode = m; prefs.set("map", m); drawMap(); }
 
 // modal pan/zoom
 let mz = { s: 1, x: 0, y: 0 };
@@ -709,127 +968,106 @@ function applyTheme() {
 }
 async function cycleTheme() {
   theme = { auto: "light", light: "dark", dark: "auto" }[theme]; prefs.set("theme", theme);
-  applyTheme(); redrawHunks(); await renderDiagrams();
+  applyTheme(); redrawHunks(); await renderDiagrams(true);
   toast(`Theme: ${theme}`);
 }
-mq.addEventListener("change", () => { if (theme === "auto") { applyTheme(); redrawHunks(); renderDiagrams(); } });
+mq.addEventListener("change", () => { if (theme === "auto") { applyTheme(); redrawHunks(); renderDiagrams(true); } });
 
-// ------------------------------------------------------------------- trace
-function traceBlock(t) {
-  if (!t || !(t.frames || []).length) return "";
-  return `<div class="card">${t.title ? `<div class="trace-title">${esc(t.title)}</div>` : ""}<ol class="trace">${t.frames.map((f, i) => `
-    <li class="${f.changed ? "changed" : ""}" ${f.hunk ? `data-hunk="${esc(f.hunk)}" title="Jump to code"` : ""}>
-      <span class="fi">${i + 1}</span><div><span class="sym">${esc(f.symbol)}</span>${f.file ? `<span class="loc">${esc(f.file)}</span>` : ""}
-      ${f.changed ? ` <span class="badge" style="color:var(--mod);border-color:var(--mod)">changed</span>` : ""}</div>
-      ${f.note ? `<div class="note">${md(f.note)}</div>` : ""}</li>`).join("")}</ol></div>`;
-}
-function refs(list) { return list && list.length ? `<div class="refs">${list.map(r => `<button class="ref" data-hunk="${esc(r)}">${esc(r)}</button>`).join("")}</div>` : ""; }
-function codeBlock(ids, label, open, notes) {
+// --------------------------------------------------------------- code cards
+function codeBlock(ids, label, open, notes, summary) {
   if (!ids.length) return "";
   const a = ids.reduce((s, i) => s + H[i].added, 0), r = ids.reduce((s, i) => s + H[i].removed, 0);
-  return `<details class="code"${open ? " open" : ""}><summary><b>${label || "Code"}</b><span>${ids.length} hunk${ids.length > 1 ? "s" : ""}</span>
+  return `<details class="code"${open ? " open" : ""}><summary>${summary || `<b>${label || "Code"}</b>`}<span class="n">${ids.length} hunk${ids.length > 1 ? "s" : ""}</span>
     <span class="mono"><span class="add">+${a}</span> <span class="del">−${r}</span></span><span class="k hide-sm"><kbd>e</kbd></span></summary>
     <div class="hunks">${ids.map(i => hunkCard(i, notes && notes[i])).join("")}</div></details>`;
 }
 
-// ---------------------------------------------------------- review briefing
-function verdictBlock(showLinks = true) {
-  const r = S.review;
-  if (!r) return `<div class="hints"><b class="h">Not assessed</b><p>This older walkthrough has no merge assessment. Change coverage is not approval.</p></div>`;
-  return `<div class="hints"><b class="h">Merge recommendation: ${esc(r.verdict)}</b><div class="prose">${md(r.rationale)}</div>
-    ${showLinks ? `<p><a href="#assessment">Review evidence and limitations ↓</a> · <a href="#decisions">Main decisions</a> · <a href="#check">Main risks</a></p>` : ""}</div>`;
+// ---------------------------------------------------------------- overview
+const VERDICT_CLASS = { "ready to merge": "ready", "changes needed": "changes", "insufficient evidence": "insufficient" };
+function verdictStrip() {
+  const v = S.verdict, ev = v.evidence || [];
+  const risks = PINS.filter(p => p.kind !== "decision").sort((a, b) => PIN_ORDER(a) - PIN_ORDER(b)), decisions = PINS.filter(p => p.kind === "decision");
+  const counts = ["passed", "failed", "blocked", "skipped"].map(s => [s, ev.filter(e => e.status === s).length]).filter(([, c]) => c);
+  const hidden = PINS.filter(p => !p.top).length;
+  // At 30 s the strip shows only the top pins; Deep fills in the rest.
+  return `<div class="card verdict v-${VERDICT_CLASS[v.call]}"><span class="call">${esc(v.call)}</span><p class="sentence">${mdInline(S.tagline)}</p>
+    <div class="tally">
+      <a href="#risks" data-goto="risks">Risks</a>${risks.map(p => pinBadge(p, true)).join("") || `<span class="none">none</span>`}
+      <span class="grp"${decisions.some(p => p.top) ? "" : ' data-tier="deep"'}><span class="sep"></span><a href="#decisions" data-goto="decisions">Decisions</a>${
+        decisions.map(p => pinBadge(p, true)).join("") || `<span class="none">none</span>`}</span>
+      ${hidden ? `<a class="more" href="#deep" data-only="glance" data-setzoom="deep">+${hidden} more in Deep</a>` : ""}
+      <span class="sep"></span><a href="#evidence" data-goto="evidence">Evidence</a>${counts.map(([s, c]) => `<span class="ev ev-${s}">${c} ${s}</span>`).join("") || `<span class="none">no checks run</span>`}
+      ${D.unexplained.length ? `<span class="sep"></span><a href="#unexplained" data-goto="unexplained" class="del">${D.unexplained.length} unexplained</a>` : ""}
+    </div><p class="why" data-tier="deep">${mdInline(v.because)}</p></div>`;
 }
-function briefingBlock() {
-  const b = S.briefing;
-  if (!b) return "";
-  return `<div class="card" style="padding:16px"><h4>Before → after</h4><div class="prose"><b>Before</b>${md(b.before)}<b>After</b>${md(b.after)}
-    <b>What stays the same</b>${md(b.unchanged)}${b.consequences.length ? `<h4>Biggest consequences</h4><ul>${b.consequences.map(x => `<li>${mdInline(x)}</li>`).join("")}</ul>` : ""}</div></div>`;
+function archBlock() {
+  const a = S.architecture || {}, pins = [...(a.before?.pins || []), ...(a.after?.pins || [])];
+  const cards = a.before ? diagramCard(a.before, { title: "Before", pins: false }) + diagramCard(a.after, { title: "After", pins: false })
+                         : diagramCard(a.after, { pins: false });
+  return `<div class="arch${a.before ? "" : " single"}">${cards}</div>${pins.length ? `<div class="card arch-pins"${pins.some(p => p.top) ? "" : ' data-tier="deep"'}>${pinList(pins)}</div>` : ""}`;
 }
-function assessmentBlock() {
-  const r = S.review;
-  let h = `<section class="block" id="assessment" data-label="Merge assessment"><div class="eyebrow">Assess whether to merge</div><h3 class="ch">Merge assessment</h3>${verdictBlock(false)}`;
-  if (r) {
-    for (const [kind, label] of [["blocker", "Blockers"], ["suggestion", "Non-blocking suggestions"], ["question", "Unresolved questions"]]) {
-      const items = r.findings.filter(f => f.kind === kind);
-      h += `<h4>${label}</h4>` + (items.length ? items.map(f => `<div class="hints"><div class="prose">${md(f.text)}</div>${refs(f.hunks)}</div>`).join("") : `<p class="lede">None identified.</p>`);
-    }
-    h += `<h4>Validation actually attempted</h4>`;
-    h += r.validation.length ? r.validation.map(v => `<div class="card" style="padding:12px"><span class="badge">${esc(v.status)}</span> <code>${esc(v.command)}</code><div class="prose">${md(v.result)}</div></div>`).join("") : `<p class="lede">No automated checks recorded. Tests inspected are not tests run.</p>`;
-    h += `<h4>Challenge pass</h4><div class="prose">${md(r.challenge)}</div><h4>Evidence limitations</h4><div class="prose">${md(r.limits)}</div>`;
-  }
-  return h + `<p class="lede">Hunk coverage accounts for changes; it does not prove correctness. Page rendering checks do not validate the PR.</p></section>`;
+function zoomNext() {
+  const more = PINS.filter(p => !p.top).length, n = chapters.length;
+  const what = [n && `${n} chapter${n === 1 ? "" : "s"}`, more && `${more} more pin${more === 1 ? "" : "s"}`, "evidence and code"].filter(Boolean);
+  return `<div class="zoom-next" data-only="glance"><span><b>Deep</b> adds ${what.join(", ")} · +${D.tiers?.deep ?? 0} words</span>
+    <button class="primary" data-setzoom="deep">Go deep <kbd>z</kbd></button></div>`;
+}
+
+// ------------------------------------------------------------- end matter
+function pinIndex(id, title, lede, list, empty) {
+  const where = p => { const i = chapters.findIndex(c => c.id === p.where); return i >= 0 ? [`ch-${chapters[i].id}`, `Chapter ${i + 1}`] : ["overview", "Overview"]; };
+  return `<section class="block" id="${id}" data-label="${title}"><div class="eyebrow">Index of pins</div><h3 class="ch">${title}</h3><p class="lede">${lede}</p>
+    ${list.length ? `<div class="card"><table class="pinindex">${list.map(p => { const [sec, label] = where(p);
+      return `<tr class="${pinClass(p)}"><td>${pinBadge(p)}</td><td title="${esc(plain(p.text))}"><b>${tx(p.label)}</b></td><td class="k">${esc(pinKind(p))}</td>
+        <td class="w"><a href="#${sec}" data-goto="${sec}">${label}</a></td></tr>`; }).join("")}</table></div>` : `<p class="lede">${empty}</p>`}</section>`;
+}
+function evidenceBlock() {
+  const v = S.verdict, nb = bulk.reduce((s, b) => s + b.hunks.length, 0), nc = new Set(chapters.flatMap(c => c.hunks)).size;
+  return `<section class="block" id="evidence" data-label="Evidence"><div class="eyebrow">Why the verdict</div><h3 class="ch">Evidence</h3>
+    ${v.evidence.length ? `<div class="card"><table class="evidence">${v.evidence.map(e => `<tr><td><span class="ev ev-${esc(e.status)}">${esc(e.status)}</span></td>
+      <td><code>${esc(e.command)}</code><div>${mdInline(e.result)}</div></td></tr>`).join("")}</table></div>` : `<p class="lede">No automated checks recorded. Tests read are not tests run.</p>`}
+    <div class="notyet"><b>Not verified</b> ${mdInline(v.unverified)}</div>
+    <p class="lede small">${Object.keys(H).length} hunks: ${nc} in chapters, ${nb} in bulk groups, ${D.noise.length} structurally unchanged, ${D.unexplained.length} unexplained.
+      Coverage is accounting, not correctness; page checks do not validate the PR.</p></section>`;
 }
 
 // -------------------------------------------------------------------- main
 function renderMain() {
-  const nh = Object.keys(H).length;
-  let h = `<section class="block" id="overview" data-label="Overview"><div class="eyebrow">${esc(M.repo_name)} · ${esc(M.base)} → ${esc(M.head)}${M.head_sha ? " · " + M.head_sha.slice(0, 9) : ""}</div>
+  let h = `<section class="block" id="overview" data-label="Overview"><div class="eyebrow">${esc(M.repo_name)} · ${esc(M.base)} → ${esc(M.head)}${M.head_sha ? " · " + M.head_sha.slice(0, 9) : ""}
+      · ${D.files.length} files · <span class="add">+${totalA}</span> <span class="del">−${totalR}</span>
+      ${RISK(S.risk) ? `<span class="badge risk risk-${S.risk}">${S.risk} risk</span>` : ""}</div>
     <h1>${tx(S.title || "Change walkthrough")}</h1>
-    ${RISK(S.risk) ? `<div class="eyebrow risk-${S.risk}"><span class="badge risk">overall risk: ${S.risk}</span></div>` : ""}
-    <div class="prose">${md(S.summary)}</div>
-    ${briefingBlock()}${verdictBlock()}
-    <details class="uth"><summary><b>Change accounting</b><span>files, line counts and chapter coverage—not correctness</span></summary>
-    <div class="stats">
-      <div class="stat"><b>${D.files.length}</b><span>files</span></div>
-      <div class="stat"><b class="add">+${totalA}</b><span>lines added</span></div>
-      <div class="stat"><b class="del">−${totalR}</b><span>lines removed</span></div>
-      <a class="stat" href="#ch-${esc(chapters[0]?.id || "")}"><b>${chapters.length}</b><span>chapters · ${nh} hunks</span></a>
-      ${D.noise.length ? `<a class="stat" href="#noise">` : `<div class="stat">`}<b>${D.noise.length}</b><span>structurally unchanged hunks</span>${D.noise.length ? "</a>" : "</div>"}
-      ${D.unexplained.length ? `<a class="stat bad" href="#unexplained">` : `<div class="stat">`}<b>${D.unexplained.length}</b><span>unexplained hunks</span>${D.unexplained.length ? "</a>" : "</div>"}
-    </div></details>`;
-  for (const d of S.overview_diagrams || []) h += diagramCard(d);
-  h += `<details class="uth"><summary><b>Change map</b><span>supporting file inventory</span></summary><div class="card" style="padding:4px 10px;overflow-x:auto"><table class="filemap">`;
-  const maxL = Math.max(1, ...D.files.map(f => f.added + f.removed));
-  for (const f of D.files) {
-    const chs = [...new Set(f.hunks.map(x => hunkChapter[x]).filter(x => x !== undefined))];
-    const noiseN = f.hunks.filter(x => H[x].noise).length, unex = f.hunks.filter(x => D.unexplained.includes(x)).length;
-    h += `<tr><td class="path"><a href="#" data-hunk="${esc(f.hunks[0] || "")}">${esc(f.path)}</a>
-      ${f.status !== "modified" ? `<span class="st"> ${esc(f.status)}</span>` : ""}${f.old_path !== f.path ? `<span class="st"> from ${esc(f.old_path)}</span>` : ""}</td>
-      <td><div class="chips">${chs.map(i => `<span class="chip" style="background:${color(i)}" data-goto="ch-${esc(chapters[i].id)}" title="${esc(plain(chapters[i].title))}">${i + 1}</span>`).join("")}
-      ${unex ? `<span class="badge" style="color:var(--del);border-color:var(--del)">${unex} unexplained</span>` : ""}
-      ${noiseN ? `<span class="badge">${noiseN} structurally unchanged</span>` : ""}</div></td>
-      <td class="bar hide-sm"><div class="minibar" style="width:${Math.max(6, 100 * (f.added + f.removed) / maxL)}%"><i style="background:var(--add);flex:${f.added}"></i><i style="background:var(--del);flex:${f.removed}"></i></div></td>
-      <td class="delta mono"><span class="add">+${f.added}</span> <span class="del">−${f.removed}</span></td></tr>`;
-  }
-  h += `</table></div></details>
-    ${chapters.length ? `<div class="ch-foot"><button class="primary" data-goto="ch-${esc(chapters[0].id)}">Start the walkthrough →</button><span class="next">${chapters.length} chapters · press <kbd>j</kbd> to move forward</span></div>` : ""}
-    </section>`;
+    ${verdictStrip()}${archBlock()}${mapBlock()}${zoomNext()}
+    ${chapters.length ? `<div class="ch-foot" data-tier="deep"><button class="primary" data-goto="ch-${esc(chapters[0].id)}">Start the walkthrough →</button><span class="next">${chapters.length} chapters, one picture each · press <kbd>j</kbd></span></div>` : ""}
+    </section><div id="deep" data-tier="deep">`;
 
   chapters.forEach((c, i) => {
     const r = RISK(c.risk);
     const crumb = `<span class="chip" style="background:${color(i)}">${i + 1}</span><span class="t">${tx(c.title)}</span>`;
-    const nextLabel = i < chapters.length - 1 ? `Next: ${tx(chapters[i + 1].title)}` : "Next: Main decisions";
+    const nextLabel = i < chapters.length - 1 ? `Next: ${tx(chapters[i + 1].title)}` : "Next: Main risks";
     h += `<section class="block chapter ${r ? "risk-" + r : ""}" id="ch-${esc(c.id)}" data-ch="${esc(c.id)}" data-label="Chapter ${i + 1} · ${esc(plain(c.title))}" data-crumb="${esc(crumb)}">
       <div class="chapter-top"><div class="eyebrow"><span class="chip" style="background:${color(i)}">${i + 1}</span>Chapter ${i + 1} of ${chapters.length}
       ${r ? `<span class="badge risk">${r} risk</span>` : ""}</div>
       <label class="reviewed"><input type="checkbox" data-done="${esc(c.id)}"> reviewed</label></div>
-      <h3 class="ch">${tx(c.title)}</h3>${c.summary ? `<p class="lede">${esc(c.summary)}</p>` : ""}
-      <div class="prose">${md(c.narrative)}</div>`;
-    for (const d of c.diagrams || []) h += diagramCard(d);
-    h += traceBlock(c.trace);
-    if ((c.review_hints || []).length || c.risk_note)
-      h += `<div class="hints"><b class="h">What to check</b>${c.risk_note ? `<div class="prose">${md(c.risk_note)}</div>` : ""}<ul>${(c.review_hints || []).map(x => `<li>${mdInline(x)}</li>`).join("")}</ul></div>`;
-    if (c.under_the_hood) h += `<details class="uth"><summary><b>Under the hood</b><span>technical detail, for when you want it</span></summary><div class="prose">${md(c.under_the_hood)}</div></details>`;
-    h += codeBlock(c.hunks, "Code", false, c.hunk_notes);
-    h += `<div class="ch-foot"><button class="primary" data-advance="${esc(c.id)}">Mark reviewed & continue →</button><span class="next">${nextLabel}</span></div></section>`;
+      <h3 class="ch">${tx(c.title)}</h3>
+      ${diagramCard(c.diagram, { caption: c.caption })}
+      ${codeBlock(c.hunks, "Code", false, c.hunk_notes)}
+      <div class="ch-foot"><button class="primary" data-advance="${esc(c.id)}">Mark reviewed & continue →</button><span class="next">${nextLabel}</span></div></section>`;
   });
 
-  h += `<section class="block" id="decisions" data-label="Main decisions"><div class="eyebrow">Design judgment</div><h3 class="ch">Main decisions</h3><p class="lede">Consequential choices and trade-offs. Inferred rationale is not confirmed author intent.</p>`;
-  for (const d of S.decisions || []) h += `<div class="card decision"><h5>${tx(d.title)}</h5><span class="badge">${esc(d.basis || "rationale not classified")}</span><div class="prose"><p class="choice">${mdInline(d.choice || "")}</p>${md(d.why)}</div>
-    ${(d.alternatives || []).length ? `<div class="alt"><b>Alternatives (documented or explicitly hypothetical):</b><ul>${d.alternatives.map(x => `<li>${mdInline(x)}</li>`).join("")}</ul></div>` : ""}${refs(d.hunks)}</div>`;
-  if (!(S.decisions || []).length) h += `<p class="lede">No material decisions identified in this walkthrough.</p>`;
-  h += `</section><section class="block" id="check" data-label="Main risks"><div class="eyebrow">Human attention</div><h3 class="ch">Main risks</h3><p class="lede">Important consequences, assumptions and checks—not all are merge blockers.</p>`;
-  for (const c of S.check || []) { const r = RISK(c.risk); h += `<div class="hints ${r ? "risk-" + r : ""}">${r ? `<span class="badge risk">${r}</span>` : ""}<div class="prose">${md(c.text)}</div>${refs(c.hunks)}</div>`; }
-  if (!(S.check || []).length) h += `<p class="lede">No material risks identified in this walkthrough; this is not a guarantee of correctness.</p>`;
-  h += `</section>`;
-  h += assessmentBlock();
+  const risks = PINS.filter(p => p.kind !== "decision").sort((a, b) => PIN_ORDER(a) - PIN_ORDER(b) || a.n - b.n);
+  h += pinIndex("risks", "Main risks", "Blockers, risks and open questions, most severe first. Each lives as a pin on its diagram.", risks,
+    "No risks pinned. That is not a guarantee of correctness.");
+  h += pinIndex("decisions", "Main decisions", "Consequential choices. Inferred rationale is not confirmed author intent.", PINS.filter(p => p.kind === "decision"),
+    "No material decisions pinned.");
+  h += evidenceBlock();
   if (D.unexplained.length) h += `<section class="block unexplained" id="unexplained" data-label="Unexplained changes"><div class="eyebrow">Coverage gap</div><h3 class="ch">Unexplained changes</h3>
-    <p class="lede">These hunks are in the diff but no chapter explains them. Read them directly.</p>${codeBlock(D.unexplained, "Unexplained", true)}</section>`;
+    <p class="lede">In the diff, but no chapter or bulk group explains them. Read them directly.</p>${codeBlock(D.unexplained, "Unexplained", true)}</section>`;
   if (D.noise.length) h += `<section class="block" id="noise" data-label="Structurally unchanged"><div class="eyebrow">Change accounting</div><h3 class="ch">Structurally unchanged</h3>
-    <p class="lede">Difftastic detected no structural change in these hunks. They are likely formatting or comment changes, not proven irrelevant: comments and tool directives may affect behavior.</p>${codeBlock(D.noise, "Structurally unchanged hunks", false)}</section>`;
+    <p class="lede">No structural change detected: likely formatting or comments, which can still matter.</p>${codeBlock(D.noise, "Structurally unchanged hunks", false)}</section>`;
   if (S.pr_description) h += `<section class="block pr-desc" id="pr" data-label="PR description"><div class="eyebrow">Output</div><h3 class="ch">PR description</h3>
-    <p><button id="copy-pr">Copy markdown</button></p><pre>${esc(S.pr_description)}</pre></section>`;
-  $("#main").innerHTML = h;
+    <details class="uth"><summary><b>Show markdown</b><span>also written to pr-description.md</span></summary><p><button id="copy-pr">Copy markdown</button></p><pre>${esc(S.pr_description)}</pre></details></section>`;
+  $("#main").innerHTML = h + "</div>";
   linkInline($("#main"));
   for (const d of $$("details.code")) { if (d.open) drawIn(d); d.addEventListener("toggle", () => d.open && drawIn(d)); }
 }
@@ -849,6 +1087,13 @@ function toggleCodeInCurrent() {
 document.addEventListener("click", e => {
   const t = e.target;
   if (t.closest("#modal .bar")) return;
+  if (t.closest("#pop .x")) return closePop();
+  const nd = !t.closest("#pop") && t.closest("[data-node]");
+  if (nd) { e.preventDefault(); const k = nd.dataset.node, i = k.indexOf("|"); return openPop(+k.slice(0, i), k.slice(i + 1), e.clientX, e.clientY); }
+  if (!t.closest("#pop")) closePop();
+  const sz = t.closest("[data-setzoom]"); if (sz) { e.preventDefault(); return setZoom(sz.dataset.setzoom); }
+  const pin = t.closest("[data-pin]"); if (pin) { e.preventDefault(); return goPin(pin.dataset.pin); }
+  const mp = t.closest("[data-map]"); if (mp) return setMapMode(mp.dataset.map);
   const cp = t.closest("[data-copy]"); if (cp) { e.stopPropagation(); return copy(cp.dataset.copy, cp); }
   const hk = t.closest("[data-hunk]"); if (hk && hk.dataset.hunk) { e.preventDefault(); jump(hk.dataset.hunk); return; }
   const g = t.closest("[data-goto]"); if (g) { e.preventDefault(); goTo(g.dataset.goto); return; }
@@ -874,12 +1119,15 @@ $("#scrim").addEventListener("click", () => toggleSide(false));
 function toggleMode() { diffMode = diffMode === "side-by-side" ? "line-by-line" : "side-by-side"; prefs.set("mode", diffMode); updateModeBtn(); redrawHunks(); toast(`Diff layout: ${diffMode === "side-by-side" ? "split" : "unified"}`); }
 document.addEventListener("change", e => { const id = e.target.dataset.done; if (id) setDone(id, e.target.checked); });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") { closeModal(); closeOverlays(); if (narrow()) toggleSide(false); return; }
+  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); if (narrow()) toggleSide(false); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
   if (e.target.matches("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($(".overlay.open") || $("#modal.open")) return;
   const k = e.key;
-  if (k === "j") goSection(1);
+  if (k === "z") setZoom(zoom === "glance" ? "deep" : "glance");
+  else if (k === "1") setZoom("glance");
+  else if (k === "2") setZoom("deep");
+  else if (k === "j") goSection(1);
   else if (k === "k") goSection(-1);
   else if (k === "/") { e.preventDefault(); openPalette(); }
   else if (k === "u" || k === "Backspace") { if (backStack.length) { e.preventDefault(); back(); } }
@@ -887,11 +1135,13 @@ document.addEventListener("keydown", e => {
   else if (k === "e") toggleCodeInCurrent();
   else if (k === "d") toggleMode();
   else if (k === "t") cycleTheme();
+  else if (k === "c") setMapMode(mapMode === "role" ? "risk" : "role");
   else if (k === "?") $("#help").classList.add("open");
   else if (k === "x") { const s = sections[currentIndex()]; const c = s?.el.dataset.ch; if (c) { setDone(c, !store.get("done:" + c)); toast(store.get("done:" + c) ? "Marked reviewed" : "Marked not reviewed"); } }
 });
-addEventListener("scroll", onScroll, { passive: true });
-addEventListener("resize", () => { $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
+addEventListener("scroll", () => { onScroll(); closePop(); }, { passive: true });
+let mapT = null;
+addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(drawMap, 120); $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
 
 (async () => {
   const missing = [["marked", "marked"], ["DOMPurify", "DOMPurify"], ["mermaid", "mermaid"], ["Diff2HtmlUI", "diff2html"]].filter(([g]) => typeof window[g] === "undefined").map(([, n]) => n);
@@ -901,9 +1151,13 @@ addEventListener("resize", () => { $("#search-btn-sm").style.display = narrow() 
     throw new Error(missing.join(", ") + " not loaded");
   }
   if (prefs.get("side") === "collapsed") document.body.classList.add("side-collapsed");
+  // #expand (the page check) and #zoom=N (screenshots) pick a level without saving it.
+  const hz = location.hash.match(/zoom=([12])/);
+  if (location.hash.includes("expand")) zoom = "deep"; else if (hz) zoom = hz[1] === "2" ? "deep" : "glance";
+  document.body.dataset.zoom = zoom;
   applyTheme();
-  collectDiagrams();
   renderTop(); renderSide(); renderMain(); updateProgress(); indexSections(); onScroll();
+  drawMap();
   await renderDiagrams();
   if (location.hash.includes("expand")) { for (const d of $$("details.code")) { d.open = true; drawIn(d); } }
   else if (location.hash.length > 1 && document.getElementById(location.hash.slice(1))) document.getElementById(location.hash.slice(1)).scrollIntoView();

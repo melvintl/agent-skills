@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""whiteboard: turn a git diff into a visual, guided walkthrough page.
+"""whiteboard: turn a git diff into a diagram-led review page with two zoom levels.
 
   wb.py collect [--base REF] [--head REF | --worktree] [--repo DIR] [--out DIR]
       Parse the diff into addressable hunks, map each hunk to the symbols it
@@ -8,11 +8,13 @@
       compact listing for the agent to plan the walkthrough from.
 
   wb.py render [--out DIR] [--no-open] [--check] [--shot]
-      Validate <out>/spec.json against hunks.json (every hunk must be explained
-      or flagged as noise; every reference must exist), then write index.html
-      and pr-description.md and open the page. --check loads the page in
-      headless Chromium and reports diagram/link errors; --shot also saves
-      screenshot.png for visual review.
+      Validate <out>/spec.json against hunks.json (every hunk must be explained,
+      in a chapter or a bulk group, or flagged as noise; every reference must
+      exist; every text field must fit its word budget; the 30-second tier
+      keeps to its limit; no fact is written twice), compute the change map,
+      then write index.html and pr-description.md and open the page. --check
+      loads the page in headless Chromium and reports diagram/link errors;
+      --shot also saves screenshot.png (30 s) and screenshot-deep.png.
 
 Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
@@ -425,94 +427,395 @@ def expand_ref(ref, by_id, by_file):
 
 
 CODE_TERM = re.compile(r"(?<![`\w])(?:[a-z]+_[a-z_]+|[a-z]+[A-Z]\w*|\w+\(\))(?![`\w])")
-JARGON_LIMIT = 5  # code terms per 100 words in the plain-language layer
+JARGON_LIMIT = 5  # code terms per 100 words in visible text
+
+# The page is diagram-led: pictures carry the story, text annotates them.
+# Every visible text field has a word budget, and render refuses a spec that
+# breaks one. Node notes are click-to-reveal, so they get the roomiest budget.
+# Fields shown at 30 seconds (the tagline and the top pins) get tighter ones.
+BUDGET = {
+    "tagline": 25, "top pin label": 8, "top pin text": 20,
+    "verdict.because": 40, "verdict.unverified": 40,
+    "chapter title": 12, "caption": 45, "pin label": 8, "pin text": 30,
+    "node note": 50, "bulk label": 6, "bulk text": 25, "evidence result": 25,
+}
+CAPTION_SENTENCES = 2
+# Two zoom levels. 30 s shows the verdict, the tagline, the architecture
+# picture and its top pins; Deep adds everything else and never restates it.
+TIERS = ("30s", "deep")
+GLANCE_WORDS = 75  # hard limit: a 30-second view that needs reading has failed
+DEEP_WORDS_TARGET = 500  # words Deep adds, excluding node notes and code
+MAX_TOP_PINS = 2
+SHINGLE = 6  # this many words in a row, found in two fields, is a restated fact
+VERDICTS = ("ready to merge", "changes needed", "insufficient evidence")
+PIN_KINDS = ("blocker", "risk", "question", "decision")
+LEVELS = ("low", "medium", "high")
+BASES = ("documented", "inferred", "unknown")
+STATUSES = ("passed", "failed", "blocked", "skipped")
+RANK = {None: 0, "low": 1, "medium": 2, "high": 3}
+MAP_ROLES = ("logic", "tests", "docs", "bulk")  # "bulk" = copied, generated or mechanical
+# Keys of the retired prose-first format. Their content now lives in pins,
+# node notes and captions; refusing them keeps old habits from creeping back.
+RETIRED = {
+    "summary": "tagline", "briefing": "architecture (before/after diagrams)",
+    "review": "verdict", "overview_diagrams": "architecture",
+    "decisions": "decision pins on diagram nodes", "check": "risk pins on diagram nodes",
+    "tldr": "tagline, verdict.call and architecture (the 30-second tier)",
+    "risks": "risk pins on diagram nodes; mark the top ones \"top\": true",
+}
+RETIRED_CHAPTER = {
+    "narrative": "caption (2 sentences) and node notes", "summary": "caption",
+    "review_hints": "pins", "under_the_hood": "node notes", "trace": "a sequenceDiagram",
+    "diagrams": "diagram (exactly one)", "risk_note": "pins",
+    "card": "title", "detail": "caption and node notes",
+}
+
+
+def words(text):
+    text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text or "")  # link targets aren't prose
+    return len(re.findall(r"\S+", text))
+
+
+def sentences(text):
+    text = re.sub(r"`[^`]*`|\]\([^)]*\)", "", text or "")
+    return len(re.findall(r"[.!?](?=\s|$)", text.strip())) or (1 if text.strip() else 0)
 
 
 def code_density(text):
     """Code terms (backtick spans and bare identifiers) per 100 words."""
-    text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text or "")  # link targets aren't prose
+    text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text or "")
     spans = re.findall(r"`[^`]+`", text)
     rest = re.sub(r"`[^`]+`", " ", text)
-    words = len(re.findall(r"[A-Za-z']+", rest)) + len(spans)
-    return (len(spans) + len(CODE_TERM.findall(rest))) * 100 / max(words, 1), words
+    count = len(re.findall(r"[A-Za-z']+", rest)) + len(spans)
+    return (len(spans) + len(CODE_TERM.findall(rest))) * 100 / max(count, 1), count
+
+
+def is_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def spec_diagrams(spec):
+    """(where, diagram) pairs in page order: architecture first, then chapters."""
+    arch = spec.get("architecture") if isinstance(spec.get("architecture"), dict) else {}
+    out = [(f"architecture.{k}", arch[k]) for k in ("before", "after") if isinstance(arch.get(k), dict)]
+    for ch in spec.get("chapters") or []:
+        if isinstance(ch, dict) and isinstance(ch.get("diagram"), dict):
+            out.append((f"chapter {ch.get('id')!r}", ch["diagram"]))
+    return out
+
+
+def visible_fields(spec):
+    """(tier, where, budget key, text) for every prose field shown on the page,
+    the 30-second tier first."""
+    verdict = spec.get("verdict") if isinstance(spec.get("verdict"), dict) else {}
+    yield "30s", "tagline", "tagline", spec.get("tagline")
+    pins = [(where, i, p) for where, d in spec_diagrams(spec)
+            for i, p in enumerate(d.get("pins") or []) if isinstance(p, dict)]
+    for where, i, p in pins:
+        if p.get("top") is True:
+            yield "30s", f"{where} pin {i + 1} label", "top pin label", p.get("label")
+            yield "30s", f"{where} pin {i + 1} text", "top pin text", p.get("text")
+    yield "deep", "verdict.because", "verdict.because", verdict.get("because")
+    yield "deep", "verdict.unverified", "verdict.unverified", verdict.get("unverified")
+    for i, e in enumerate(verdict.get("evidence") or []):
+        if isinstance(e, dict):
+            yield "deep", f"evidence {i + 1} result", "evidence result", e.get("result")
+    for i, b in enumerate(spec.get("bulk") or []):
+        if isinstance(b, dict):
+            yield "deep", f"bulk {i + 1} label", "bulk label", b.get("label")
+            yield "deep", f"bulk {i + 1} text", "bulk text", b.get("text")
+    for ch in spec.get("chapters") or []:
+        if isinstance(ch, dict):
+            yield "deep", f"chapter {ch.get('id')!r} title", "chapter title", ch.get("title")
+            yield "deep", f"chapter {ch.get('id')!r} caption", "caption", ch.get("caption")
+    for where, d in spec_diagrams(spec):
+        for label, note in (d.get("notes") or {}).items() if isinstance(d.get("notes"), dict) else ():
+            yield "deep", f"{where} note {label!r}", "node note", note
+    for where, i, p in pins:
+        if p.get("top") is not True:
+            yield "deep", f"{where} pin {i + 1} label", "pin label", p.get("label")
+            yield "deep", f"{where} pin {i + 1} text", "pin text", p.get("text")
 
 
 def plain_language_report(spec):
-    """Fields of the visible (non under-the-hood) layer that read like code."""
-    fields = [("summary", spec.get("summary", ""))]
-    for ch in spec.get("chapters", []):
-        fields.append((f"chapter {ch['id']!r}", ch.get("narrative", "")))
-        fields.append((f"chapter {ch['id']!r} hints", " ".join(ch.get("review_hints", []))))
-    fields += [(f"check item {i + 1}", c.get("text", "")) for i, c in enumerate(spec.get("check", []))]
-    brief = spec.get("briefing") or {}
-    fields += [(f"briefing {k}", brief.get(k, "")) for k in ("before", "after", "unchanged")]
-    fields.append(("briefing consequences", " ".join(brief.get("consequences", []))))
-    review = spec.get("review") or {}
-    fields += [(f"review {k}", review.get(k, "")) for k in ("rationale", "challenge", "limits")]
-    fields += [(f"review finding {i + 1}", f.get("text", "")) for i, f in enumerate(review.get("findings", []))]
-    fields += [(f"validation result {i + 1}", v.get("result", "")) for i, v in enumerate(review.get("validation", []))]
-    fields += [(f"decision {i + 1}", " ".join(str(value or "") for value in
-                [d.get("choice"), d.get("why"), *(d.get("alternatives") or [])]))
-               for i, d in enumerate(spec.get("decisions", []))]
-    for where, text in fields:
-        d, words = code_density(text)
-        if words >= 25 and d > JARGON_LIMIT:
-            yield where, round(d, 1), words
+    """Visible fields that read like code."""
+    for _, where, _, text in visible_fields(spec):
+        if not isinstance(text, str):
+            continue
+        d, count = code_density(text)
+        if count >= 12 and d > JARGON_LIMIT:
+            yield where, round(d, 1), count
 
 
-def review_errors(spec, unexplained):
-    """Validate new review data; legacy specs remain renderable without a verdict."""
-    errors = []
-    for decision in spec.get("decisions", []):
-        if "basis" in decision and decision["basis"] not in ("documented", "inferred", "unknown"):
-            errors.append("decision basis must be documented, inferred, or unknown when present")
-    if "briefing" in spec:
-        brief = spec["briefing"]
-        if not isinstance(brief, dict):
-            errors.append("briefing must be an object")
-        else:
-            for key in ("before", "after", "unchanged"):
-                if not isinstance(brief.get(key), str) or not brief[key].strip():
-                    errors.append(f"briefing.{key} must be non-empty text")
-            if not isinstance(brief.get("consequences"), list) or not all(
-                    isinstance(x, str) and x.strip() for x in brief.get("consequences", [])):
-                errors.append("briefing.consequences must be a list of text")
-    if "review" not in spec:
-        return errors
-    review = spec["review"]
-    if not isinstance(review, dict):
-        return errors + ["review must be an object"]
-    verdict = review.get("verdict")
-    if verdict not in ("ready to merge", "changes needed", "insufficient evidence"):
-        errors.append("review.verdict must be ready to merge, changes needed, or insufficient evidence")
-    for key in ("rationale", "challenge", "limits"):
-        if not isinstance(review.get(key), str) or not review[key].strip():
-            errors.append(f"review.{key} must be non-empty text")
-    findings = review.get("findings")
-    if not isinstance(findings, list):
-        errors.append("review.findings must be a list")
-        findings = []
-    for item in findings:
-        if (not isinstance(item, dict) or item.get("kind") not in ("blocker", "suggestion", "question")
-                or not isinstance(item.get("text"), str) or not item["text"].strip()):
-            errors.append("each review finding needs kind (blocker/suggestion/question) and non-empty text")
-        if isinstance(item, dict) and (not isinstance(item.get("hunks", []), list)
-                or not all(isinstance(ref, str) for ref in item.get("hunks", []))):
-            errors.append("review finding hunks must be a list of strings")
-    blockers = any(isinstance(f, dict) and f.get("kind") == "blocker" for f in findings)
-    if verdict == "ready to merge" and (blockers or unexplained):
-        errors.append("ready to merge is incompatible with blockers or unexplained non-noise hunks")
-    if verdict == "changes needed" and not blockers:
-        errors.append("changes needed requires a concrete blocker; use insufficient evidence for uncertainty")
-    validation = review.get("validation")
-    if not isinstance(validation, list):
-        errors.append("review.validation must be a list (empty if no checks attempted)")
-        validation = []
-    for item in validation:
-        if (not isinstance(item, dict) or item.get("status") not in ("passed", "failed", "blocked", "skipped")
-                or any(not isinstance(item.get(k), str) or not item[k].strip() for k in ("command", "result"))):
-            errors.append("each validation entry needs command, status (passed/failed/blocked/skipped), and result")
+def word_count(spec):
+    """Words each zoom level shows, plus those behind click-to-reveal node notes.
+    Deep counts only what it adds to the 30-second view."""
+    counts = {"30s": 0, "deep": 0, "notes": 0}
+    for tier, _, key, text in visible_fields(spec):
+        if isinstance(text, str):
+            counts["notes" if key == "node note" else tier] += words(text)
+    return counts
+
+
+def shingles(text):
+    text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text)
+    tokens = re.findall(r"[a-z0-9']+", text.lower())
+    return {" ".join(tokens[i:i + SHINGLE]) for i in range(len(tokens) - SHINGLE + 1)}
+
+
+def repetition_errors(spec):
+    """Each fact is written once. Deep adds to the 30-second view; a pin, note
+    or caption that restates another field is refused."""
+    seen, errors = {}, []
+    for tier, where, _, text in visible_fields(spec):
+        if not isinstance(text, str):
+            continue
+        own = shingles(text)
+        clash = next((s for s in sorted(own) if s in seen and seen[s][1] != where), None)
+        if clash:
+            first_tier, first = seen[clash]
+            hint = ("Deep adds to the 30-second view and never restates it"
+                    if first_tier != tier else "say it once, where it belongs")
+            errors.append(f"repeat: {where} restates {first} (\"{clash} …\"); {hint}")
+        for s in own:
+            seen.setdefault(s, (tier, where))
     return errors
+
+
+def top_pin_errors(spec):
+    """The 30-second view shows 1-2 top pins on the architecture picture, and
+    nothing hidden behind Deep may outrank them."""
+    pins = [(where, p) for where, d in spec_diagrams(spec) for p in d.get("pins") or [] if isinstance(p, dict)]
+    errors = [f"{where}: \"top\" must be true or absent" for where, p in pins if p.get("top") not in (None, True)]
+    top = [(where, p) for where, p in pins if p.get("top") is True]
+    if len(top) > MAX_TOP_PINS:
+        errors.append(f"{len(top)} top pins; the 30-second view shows at most {MAX_TOP_PINS}")
+    for where, p in top:
+        if not where.startswith("architecture."):
+            errors.append(f"{where}: top pin {p.get('label')!r} must sit on the architecture picture, "
+                          "the only diagram shown at 30 seconds; add a node for it there")
+    if pins and not top:
+        errors.append("mark the 1-2 pins that matter most \"top\": true; they are the 30-second view's only pins")
+    elif top:
+        worst = min(pin_rank(p) for _, p in top)
+        for where, p in pins:
+            if p.get("top") is not True and pin_rank(p) < worst:
+                errors.append(f"{where}: pin {p.get('label')!r} outranks every top pin; "
+                              "the 30-second view must show the most severe pins")
+    return errors
+
+
+def pin_rank(p):
+    """Severity order, most severe first; matches the page's PIN_ORDER."""
+    key = p.get("level") if p.get("kind") == "risk" else p.get("kind")
+    return {"blocker": 0, "high": 1, "medium": 2, "question": 3, "low": 4, "decision": 5}.get(key, 6)
+
+
+def diagram_errors(where, d):
+    errors = []
+    if not isinstance(d, dict) or not is_text(d.get("mermaid")):
+        return [f"{where}: diagram needs a mermaid source"]
+    for key in ("links", "notes"):
+        value = d.get(key, {})
+        if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+            errors.append(f"{where}: {key} must map node labels to text")
+    pins = d.get("pins", [])
+    if not isinstance(pins, list):
+        return errors + [f"{where}: pins must be a list"]
+    for i, p in enumerate(pins):
+        at = f"{where} pin {i + 1}"
+        if not isinstance(p, dict):
+            errors.append(f"{at}: must be an object")
+            continue
+        if not is_text(p.get("node")):
+            errors.append(f"{at}: needs the node label it sits on")
+        if p.get("kind") not in PIN_KINDS:
+            errors.append(f"{at}: kind must be one of {', '.join(PIN_KINDS)}")
+        if p.get("kind") == "risk" and p.get("level") not in LEVELS:
+            errors.append(f"{at}: a risk pin needs level low, medium or high")
+        if p.get("kind") == "decision" and p.get("basis") not in BASES:
+            errors.append(f"{at}: a decision pin needs basis documented, inferred or unknown")
+        for key in ("label", "text"):
+            if not is_text(p.get(key)):
+                errors.append(f"{at}: {key} must be non-empty text")
+        if not isinstance(p.get("hunks", []), list) or not all(isinstance(r, str) for r in p.get("hunks", [])):
+            errors.append(f"{at}: hunks must be a list of strings")
+    return errors
+
+
+def spec_errors(spec):
+    """Structure and word-budget errors, checked before any reference is resolved."""
+    if not isinstance(spec, dict):
+        return ["spec must be a JSON object"]
+    errors = [f"{k!r} is retired in the diagram-led format; use {v}" for k, v in RETIRED.items() if k in spec]
+    for key in ("title", "tagline"):
+        if not is_text(spec.get(key)):
+            errors.append(f"{key} must be non-empty text")
+    if spec.get("risk") not in LEVELS:
+        errors.append("risk must be low, medium or high")
+    arch = spec.get("architecture")
+    if not isinstance(arch, dict) or "after" not in arch:
+        errors.append("architecture.after is required: open with a picture of the change, not a paragraph")
+    else:
+        for k in ("before", "after"):
+            if k in arch:
+                errors += diagram_errors(f"architecture.{k}", arch[k])
+    verdict = spec.get("verdict")
+    if not isinstance(verdict, dict):
+        errors.append("verdict must be an object")
+    else:
+        if verdict.get("call") not in VERDICTS:
+            errors.append(f"verdict.call must be one of: {', '.join(VERDICTS)}")
+        for key in ("because", "unverified"):
+            if not is_text(verdict.get(key)):
+                errors.append(f"verdict.{key} must be non-empty text")
+        evidence = verdict.get("evidence")
+        if not isinstance(evidence, list):
+            errors.append("verdict.evidence must be a list (empty if no checks attempted)")
+            evidence = []
+        for e in evidence:
+            if (not isinstance(e, dict) or e.get("status") not in STATUSES
+                    or not is_text(e.get("command")) or not is_text(e.get("result"))):
+                errors.append(f"each evidence entry needs command, status ({'/'.join(STATUSES)}) and result")
+    bulk = spec.get("bulk", [])
+    if not isinstance(bulk, list):
+        errors.append("bulk must be a list")
+        bulk = []
+    for i, b in enumerate(bulk):
+        if (not isinstance(b, dict) or not is_text(b.get("label")) or not is_text(b.get("text"))
+                or not isinstance(b.get("hunks"), list) or not b["hunks"]
+                or not all(isinstance(r, str) for r in b["hunks"])):
+            errors.append(f"bulk {i + 1}: needs label, text and a non-empty hunks list")
+        elif b.get("role", "bulk") not in MAP_ROLES:
+            errors.append(f"bulk {i + 1}: role must be one of {', '.join(MAP_ROLES)}")
+    chapters = spec.get("chapters")
+    if not isinstance(chapters, list):
+        errors.append("chapters must be a list")
+        chapters = []
+    for ci, ch in enumerate(chapters):
+        at = f"chapter {ci + 1}"
+        if not isinstance(ch, dict):
+            errors.append(f"{at}: must be an object")
+            continue
+        errors += [f"{at}: {k!r} is retired; use {v}" for k, v in RETIRED_CHAPTER.items() if k in ch]
+        if ch.get("risk") not in LEVELS:
+            errors.append(f"{at}: risk must be low, medium or high")
+        for key in ("title", "caption"):
+            if not is_text(ch.get(key)):
+                errors.append(f"{at}: {key} must be non-empty text")
+        if "diagram" not in ch:
+            errors.append(f"{at}: every chapter needs exactly one diagram")
+        else:
+            errors += diagram_errors(at, ch["diagram"])
+        if not isinstance(ch.get("hunks", []), list) or not all(isinstance(r, str) for r in ch.get("hunks", [])):
+            errors.append(f"{at}: hunks must be a list of strings")
+        if is_text(ch.get("caption")) and sentences(ch["caption"]) > CAPTION_SENTENCES:
+            errors.append(f"{at}: caption has {sentences(ch['caption'])} sentences; "
+                          f"keep {CAPTION_SENTENCES} and move the rest into node notes")
+    for tier, where, key, text in visible_fields(spec):
+        if isinstance(text, str) and words(text) > BUDGET[key]:
+            errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]} at {tier}); "
+                          f"cut it, or move detail into a node note")
+    if errors:
+        return errors
+    glance = word_count(spec)["30s"]
+    if glance > GLANCE_WORDS:
+        errors.append(f"budget: the 30-second view has {glance} words (max {GLANCE_WORDS}); "
+                      "shorten the tagline or the top pins")
+    return errors + top_pin_errors(spec) + repetition_errors(spec)
+
+
+def collect_pins(spec):
+    """Number every pin: the top pins first, as the 30-second view shows them,
+    then the rest in page order. Pins are the single home of each risk and
+    decision; the end-of-page lists only index them."""
+    pins = []
+    for where, d in spec_diagrams(spec):
+        links = {k.strip().lower(): v for k, v in (d.get("links") or {}).items()}
+        for p in d.get("pins") or []:
+            p["top"] = p.get("top") is True
+            p["where"] = where.removeprefix("chapter ").strip("'")
+            if not p.get("hunks") and links.get(p["node"].strip().lower()):
+                p["hunks"] = [links[p["node"].strip().lower()]]
+            pins.append(p)
+    pins.sort(key=lambda p: not p["top"])  # stable: page order within each tier
+    for i, p in enumerate(pins):
+        p["n"] = i + 1
+    return pins
+
+
+def verdict_errors(spec, pins, unexplained):
+    call = spec["verdict"]["call"]
+    blockers = [p for p in pins if p["kind"] == "blocker"]
+    if call == "ready to merge" and (blockers or unexplained):
+        return ["ready to merge is incompatible with blocker pins or unexplained non-noise hunks"]
+    if call == "changes needed" and not blockers:
+        return ["changes needed requires a blocker pin; use insufficient evidence for uncertainty"]
+    return []
+
+
+# Roles for the change map. Order matters: a lockfile under docs/ is bulk,
+# a markdown file under tests/ is docs.
+ROLE_PATTERNS = [
+    ("bulk", re.compile(r"(^|/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock"
+                        r"|poetry\.lock|uv\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|go\.sum|flake\.lock)$"
+                        r"|\.min\.(js|css)$|\.snap$|_pb2\.py$|\.pb\.go$"
+                        r"|(^|/)(vendor|third_party|generated|__generated__)/")),
+    ("docs", re.compile(r"\.(md|mdx|rst|adoc|txt)$|(^|/)(LICENSE|NOTICE|CHANGELOG)[^/]*$", re.I)),
+    ("tests", re.compile(r"(^|/)(tests?|__tests__|spec|specs)/|(^|/)test_[^/]*$|_test\.\w+$|\.(test|spec)\.\w+$")),
+    ("docs", re.compile(r"(^|/)docs?/")),
+]
+
+
+def file_role(path):
+    return next((role for role, pat in ROLE_PATTERNS if pat.search(path)), "logic")
+
+
+def area_of(path):
+    parts = path.split("/")[:-1]
+    return "/".join(parts[:2]) or "(root)"
+
+
+def change_map(data, spec, pins, unexplained):
+    """Files grouped into areas, sized by changed lines, tagged with role and
+    risk. The page lays this out as a treemap."""
+    hunks = {h["id"]: h for h in data["hunks"]}
+    chapter_of, bulk_of, risk = {}, {}, {}
+    for i, ch in enumerate(spec.get("chapters") or []):
+        for h in ch["hunks"]:
+            chapter_of.setdefault(h, i)
+            if RANK[ch.get("risk")] > RANK[risk.get(h)]:
+                risk[h] = ch.get("risk")
+    for i, b in enumerate(spec.get("bulk") or []):
+        for h in b["hunks"]:
+            bulk_of.setdefault(h, i)
+    for p in pins:
+        level = {"blocker": "high", "question": "medium", "risk": p.get("level")}.get(p["kind"])
+        for h in p.get("hunks") or []:
+            if RANK[level] > RANK[risk.get(h)]:
+                risk[h] = level
+    areas = {}
+    for f in data["files"]:
+        ids = [h for h in f["hunks"] if h in hunks]
+        groups = {bulk_of.get(h) for h in ids}
+        if ids and None not in groups and len(groups) == 1:
+            role = spec["bulk"][groups.pop()].get("role", "bulk")
+        elif ids and all(hunks[h]["noise"] for h in ids):
+            role = "noise"
+        else:
+            role = file_role(f["path"])
+        areas.setdefault(area_of(f["path"]), []).append({
+            "path": f["path"], "status": f["status"], "role": role,
+            "lines": f["added"] + f["removed"], "added": f["added"], "removed": f["removed"],
+            "risk": max((risk.get(h) for h in ids), key=lambda r: RANK[r], default=None),
+            "chapters": sorted({chapter_of[h] for h in ids if h in chapter_of}),
+            "bulk": sorted({bulk_of[h] for h in ids if h in bulk_of}),
+            "unexplained": sum(h in unexplained for h in ids),
+            "hunk": ids[0] if ids else None,
+        })
+    out = [{"name": name, "lines": sum(f["lines"] for f in files),
+            "files": sorted(files, key=lambda f: -f["lines"])} for name, files in areas.items()]
+    return sorted(out, key=lambda a: -a["lines"])
 
 
 def cmd_render(a):
@@ -528,12 +831,19 @@ def cmd_render(a):
     except json.JSONDecodeError as e:
         sys.exit(f"wb: spec.json is not valid JSON: {e}")
 
+    def fail(errors):
+        print("wb: spec errors (fix these and re-run render):", *errors, sep="\n  ", file=sys.stderr)
+        sys.exit(1)
+
+    errors = spec_errors(spec)
+    if errors:
+        fail(errors)
+
     by_id = {h["id"]: h for h in data["hunks"]}
     by_file = {}
     for h in data["hunks"]:
         by_file.setdefault(h["file"], []).append(h["id"])
-
-    errors, covered = [], set()
+    covered = set()
 
     def resolve(ref, where):
         ids = expand_ref(ref, by_id, by_file)
@@ -542,54 +852,44 @@ def cmd_render(a):
             return []
         return ids
 
-    for ci, ch in enumerate(spec.get("chapters", [])):
+    for ci, ch in enumerate(spec["chapters"]):
         ch.setdefault("id", f"ch{ci + 1}")
-        where = f"chapter {ch['id']!r}"
-        ch["hunks"] = [i for r in ch.get("hunks", []) for i in resolve(r, where)]
+        ch["hunks"] = [i for r in ch.get("hunks", []) for i in resolve(r, f"chapter {ch['id']!r}")]
         covered.update(ch["hunks"])
-        for d in ch.get("diagrams", []):
-            d["links"] = {k: (resolve(v, f"{where} diagram link {k!r}") or [None])[0]
-                          for k, v in d.get("links", {}).items()}
-        for fr in (ch.get("trace") or {}).get("frames", []):
-            if fr.get("hunk"):
-                fr["hunk"] = (resolve(fr["hunk"], f"{where} trace frame") or [None])[0]
-    # Fail on malformed review data before attempting to resolve its references.
-    errors.extend(review_errors(spec, []))
-    if errors:
-        print("wb: spec errors (fix these and re-run render):", *errors, sep="\n  ", file=sys.stderr)
-        sys.exit(1)
-    for sec, items in (("decisions", spec.get("decisions", [])), ("check", spec.get("check", [])),
-                       ("review findings", (spec.get("review") or {}).get("findings", []))):
-        for item in items:
-            item["hunks"] = [i for r in item.get("hunks", []) for i in resolve(r, sec)]
-    for d in spec.get("overview_diagrams", []):
-        d["links"] = {k: (resolve(v, f"overview diagram link {k!r}") or [None])[0]
-                      for k, v in d.get("links", {}).items()}
+    for i, b in enumerate(spec.get("bulk", [])):
+        b["hunks"] = [h for r in b["hunks"] for h in resolve(r, f"bulk {i + 1}")]
+        covered.update(b["hunks"])
+    for where, d in spec_diagrams(spec):
+        d["links"] = {k: (resolve(v, f"{where} link {k!r}") or [None])[0] for k, v in d.get("links", {}).items()}
+        for p in d.get("pins", []):
+            p["hunks"] = [h for r in p.get("hunks", []) for h in resolve(r, f"{where} pin {p['label']!r}")]
 
-    # [plain words](#hunk:REF) links inside any markdown field must resolve too
-    def md_fields(value, where="spec"):
+    # [plain words](#hunk:REF) links inside any text field must resolve too
+    def text_fields(value, where="spec"):
         if isinstance(value, str):
             yield where, value
         elif isinstance(value, dict):
             for key, child in value.items():
-                yield from md_fields(child, f"{where}.{key}")
+                yield from text_fields(child, f"{where}.{key}")
         elif isinstance(value, list):
             for i, child in enumerate(value):
-                yield from md_fields(child, f"{where}[{i}]")
-    for where, text in md_fields(spec):
-        for ref in re.findall(r"\(#hunk:([^)\s]+)\)", text or ""):
+                yield from text_fields(child, f"{where}[{i}]")
+    for where, text in text_fields(spec):
+        for ref in re.findall(r"\(#hunk:([^)\s]+)\)", text):
             resolve(ref, f"{where} link")
 
     noise = [h["id"] for h in data["hunks"] if h["noise"] and h["id"] not in covered]
     unexplained = [h["id"] for h in data["hunks"] if not h["noise"] and h["id"] not in covered]
-
-    errors.extend(review_errors(spec, unexplained))
+    pins = collect_pins(spec)
+    errors.extend(verdict_errors(spec, pins, unexplained))
     if errors:
-        print("wb: spec errors (fix these and re-run render):", *errors, sep="\n  ", file=sys.stderr)
-        sys.exit(1)
+        fail(errors)
 
+    counts = word_count(spec)
     page = {"meta": data["meta"], "files": data["files"], "hunks": by_id, "spec": spec,
-            "noise": noise, "unexplained": unexplained}
+            "noise": noise, "unexplained": unexplained, "pins": pins,
+            "tiers": {"30s": counts["30s"], "deep": counts["deep"]},
+            "map": change_map(data, spec, pins, set(unexplained))}
     template = (HERE / "template.html").read_text()
     # Escape every '<': HTML script parsing also treats '<!-- <script>' specially.
     blob = json.dumps(page).replace("<", "\\u003c")
@@ -604,13 +904,19 @@ def cmd_render(a):
     print(f"page: {out / 'index.html'}")
     if pr:
         print(f"pr description: {out / 'pr-description.md'}")
-    for where, n, words in plain_language_report(spec):
+    print(f"words: 30s {counts['30s']} (max {GLANCE_WORDS}) · deep +{counts['deep']} "
+          f"(target {DEEP_WORDS_TARGET} or fewer) · {counts['notes']} behind node notes; "
+          f"{sum(1 for _ in spec_diagrams(spec))} diagrams, {len(pins)} pins ({sum(p['top'] for p in pins)} top)")
+    if counts["deep"] > DEEP_WORDS_TARGET:
+        print("words: deep over target; turn sentences into nodes, pins or notes")
+    for where, n, count in plain_language_report(spec):
         print(f"plain language: {where} has {n} code terms per 100 words (aim for 5 or fewer; "
-              f"move detail to under_the_hood)")
-    print(f"coverage: {len(covered)}/{len(data['hunks'])} hunks in chapters, "
+              f"say it in everyday words and let the node link reach the code)")
+    in_bulk = sum(len(b["hunks"]) for b in spec.get("bulk", []))
+    print(f"coverage: {len(covered)}/{len(data['hunks'])} hunks explained ({in_bulk} as bulk), "
           f"{len(noise)} structurally unchanged, {len(unexplained)} unexplained (accounting, not correctness)")
     if unexplained:
-        print("unexplained hunks (assign them to a chapter, or the page shows them in red):")
+        print("unexplained hunks (assign them to a chapter or bulk group, or the page shows them in red):")
         for u in unexplained:
             print(f"  {u}")
     failed = False
@@ -632,24 +938,29 @@ def find_browser():
     return None
 
 
+# One shot per zoom level, code collapsed. The 30-second view must fit one screen.
+SHOTS = (("screenshot.png", 1, 900), ("screenshot-deep.png", 2, 7000))
+
+
 def check_page(out, shot):
     """Render the page headlessly; report errors the page recorded. Returns True on failure."""
     b = find_browser()
     if not b:
         print("check: NOT VERIFIED — no Chromium-based browser found")
         return True
-    url = (out / "index.html").as_uri() + "#expand"
+    page = (out / "index.html").as_uri()
     with tempfile.TemporaryDirectory() as prof:
         base = [b, "--headless=new", "--disable-gpu", f"--user-data-dir={prof}",
                 "--virtual-time-budget=25000", "--hide-scrollbars"]
         for _ in range(2):  # one retry: CDN fetches occasionally fail in headless runs
-            r = subprocess.run(base + ["--dump-dom", url], capture_output=True, text=True, timeout=180)
+            r = subprocess.run(base + ["--dump-dom", page + "#expand"], capture_output=True, text=True, timeout=180)
             if "not loaded" not in r.stdout:
                 break
         if shot:
-            subprocess.run(base + ["--window-size=1400,5000", f"--screenshot={out / 'screenshot.png'}", url],
-                           capture_output=True, text=True, timeout=180)
-            print(f"screenshot: {out / 'screenshot.png'}")
+            for name, zoom, height in SHOTS:
+                subprocess.run(base + [f"--window-size=1400,{height}", f"--screenshot={out / name}",
+                                       f"{page}#zoom={zoom}"], capture_output=True, text=True, timeout=180)
+                print(f"screenshot: {out / name}")
     m = re.search(r'<script type="application/json" id="wb-status">(.*?)</script>', r.stdout, re.S)
     if not m:
         print("check: page did not finish rendering (CDN unreachable or script error)")
@@ -674,7 +985,7 @@ def main():
     r.add_argument("--out")
     r.add_argument("--no-open", action="store_true")
     r.add_argument("--check", action="store_true", help="verify diagrams render in headless Chromium")
-    r.add_argument("--shot", action="store_true", help="--check plus save screenshot.png")
+    r.add_argument("--shot", action="store_true", help="--check plus screenshot.png (30 s) and screenshot-deep.png")
     a = p.parse_args()
     {"collect": cmd_collect, "render": cmd_render}[a.cmd](a)
 
