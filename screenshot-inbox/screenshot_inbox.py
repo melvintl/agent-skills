@@ -6,6 +6,8 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox push IMAGE... ...   publish agent screenshots with metadata
   screenshot-inbox list [--inbox]      list screenshots
   screenshot-inbox path C              print the file of inbox screenshot C
+  screenshot-inbox feedback F3         print annotations sent from the browser
+  screenshot-inbox feedback list       list them; also `feedback latest`
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
@@ -16,18 +18,24 @@ Layout of the data directory:
 
   inbox/<label>.<ext> + <label>.json      what you pasted: A, B, C...
   inbox/.next                             the next label's index
-  archive/<stamp>/                        cleared inboxes
+  archive/<stamp>/                        cleared inboxes (and cleared feedback)
   agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
+  feedback/F<n>/batch.json + screenshot.png   annotations sent by annotate.js
+  feedback/F<n>/status.json               the agent's status and reply per pin
+  feedback/.next                          the next batch's number
   .thumbs/<id>                            thumbnails, made by the browser
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import errno
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -57,6 +65,15 @@ LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 WRITE_HEADER = "X-Screenshot-Inbox"
 ID_RE = re.compile(r"[0-9a-f]{12}")
 LABEL_RE = re.compile(r"[A-Z]+")
+FEEDBACK_RE = re.compile(r"F([1-9][0-9]{0,5})")
+MAX_FEEDBACK = 64 * 1024 * 1024
+MAX_FIELD = 8000
+MAX_REPLY = 2000
+PIN_STATUSES = ("open", "done", "question")
+# The browser overlay, served at /annotate.js for apps on other localhost ports.
+ANNOTATE_JS = Path(__file__).resolve().parent / "annotate" / "annotate.js"
+# Paths a page on another localhost port may call (see Handler._cors_origin).
+CORS_PATHS = ("/api/feedback", "/api/feedback/status")
 
 
 class UserError(Exception):
@@ -225,6 +242,53 @@ def write_json(path: Path, obj: dict) -> None:
     write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def clamp(value, depth: int = 0):
+    """JSON from a browser, bounded: strings of at most MAX_FIELD characters,
+    lists of at most 2000 items, no deep nesting and only finite numbers."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value[:MAX_FIELD]
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
+    if depth >= 8:
+        return None
+    if isinstance(value, list):
+        return [clamp(v, depth + 1) for v in value[:2000]]
+    if isinstance(value, dict):
+        return {str(k)[:64]: clamp(v, depth + 1) for k, v in list(value.items())[:200]}
+    return None
+
+
+def loopback_origin(origin: str) -> bool:
+    """True for http(s)://localhost:PORT, 127.x.x.x or [::1]: a page on this
+    machine, or forwarded to it over SSH."""
+    try:
+        u = urlsplit(origin)
+        host = u.hostname or ""
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (host in LOOPBACK or host.startswith("127."))
+
+
+def source_text(source) -> str:
+    """{"file": "src/App.tsx", "line": 4, "column": 7} -> "src/App.tsx:4:7"."""
+    if not isinstance(source, dict) or not source.get("file"):
+        return ""
+    out = str(source["file"])
+    for key in ("line", "column"):
+        value = source.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            break
+        out += f":{value}"
+    return out
+
+
+def pin_number(pin: dict, index: int) -> int:
+    n = pin.get("n")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else index + 1
+
+
 # --------------------------------------------------------------------- git
 
 
@@ -275,9 +339,12 @@ class Store:
         self.inbox = root / "inbox"
         self.agent = root / "agent"
         self.archive = root / "archive"
+        self.feedback = root / "feedback"
         self.thumbs = root / ".thumbs"
         self.lock = threading.RLock()
         self._cache: dict[Path, tuple[int, dict]] = {}
+        # feedback/F<n>/ -> ((batch.json mtime, status.json mtime), summary)
+        self._fcache: dict[Path, tuple[tuple[int, int], dict]] = {}
 
     # reading
 
@@ -309,7 +376,7 @@ class Store:
                 thumbs = set(os.listdir(self.thumbs))
             except OSError:
                 thumbs = set()
-            out: dict[str, list] = {"inbox": [], "agent": []}
+            out: dict[str, list] = {"inbox": [], "agent": [], "feedback": []}
             sig, seen = [], set()
             for section, path in self._meta_files():
                 try:
@@ -332,6 +399,10 @@ class Store:
             for path in list(self._cache):
                 if path not in seen:
                     del self._cache[path]
+            for folder, mtimes, item in self._feedback_summaries():
+                out["feedback"].append({**item, "thumb": f"/t/{item['id']}" if item["id"] in thumbs else None})
+                sig.append(f"{folder}:{mtimes}")
+            out["feedback"].sort(key=lambda i: (i["t"], i["n"]), reverse=True)
             # Ties: later labels first in the inbox, and a group's images in
             # the order they were pushed.
             out["inbox"].sort(key=lambda i: (i["t"], label_index(i.get("label", "A"))), reverse=True)
@@ -357,6 +428,9 @@ class Store:
                 if meta.get("id") == item_id:
                     section = "inbox" if path.parent == self.inbox else "agent"
                     return section, path, meta
+            for folder, (_, item) in self._fcache.items():
+                if item["id"] == item_id:
+                    return "feedback", folder / "batch.json", item
         return None
 
     # the inbox
@@ -479,6 +553,230 @@ class Store:
             items.append(self._item("agent", folder / f"{name}.json", meta, set()))
         return items
 
+    # feedback from the browser overlay
+
+    def _next_feedback(self) -> int:
+        try:
+            return int((self.feedback / ".next").read_text())
+        except (OSError, ValueError):
+            used = [int(m[1]) for m in map(FEEDBACK_RE.fullmatch, self._feedback_names()) if m]
+            return max(used, default=0) + 1
+
+    def _feedback_names(self) -> list[str]:
+        try:
+            return [p.name for p in self.feedback.iterdir() if FEEDBACK_RE.fullmatch(p.name)]
+        except OSError:
+            return []
+
+    def add_feedback(self, batch: dict, origin: str = "") -> dict:
+        """Store one batch from annotate.js as the next F<n>. Its screenshot,
+        if any, comes as a data: URL in batch["screenshot"]."""
+        if not isinstance(batch, dict):
+            raise UserError("expected a JSON object")
+        shot = batch.pop("screenshot", None) or ""
+        data, ext = b"", ""
+        if shot:
+            m = re.fullmatch(r"data:image/[a-z]+;base64,([A-Za-z0-9+/=\s]+)", str(shot))
+            try:
+                data = base64.b64decode(m[1]) if m else b""
+            except (binascii.Error, ValueError):
+                data = b""
+            ext = sniff(data) or ""
+            if not ext:
+                raise UserError("the screenshot is not a PNG, JPEG, GIF or WebP data: URL")
+        meta = clamp(batch)
+        if not isinstance(meta.get("pins"), list):
+            meta["pins"] = []
+        if not isinstance(meta.get("shapes"), list):
+            meta["shapes"] = []
+        if not (meta["pins"] or meta["shapes"] or meta.get("note")):
+            raise UserError("nothing to send: no pins, drawings or note")
+        if not loopback_origin(origin):
+            url = urlsplit(str(meta.get("url") or ""))
+            origin = f"{url.scheme}://{url.netloc}" if url.scheme and url.netloc else ""
+        try:
+            port = urlsplit(origin).port or {"http": 80, "https": 443}.get(urlsplit(origin).scheme)
+        except ValueError:
+            port = None
+        w, h = image_size(data, ext) if data else (0, 0)
+        with self.lock:
+            self.feedback.mkdir(parents=True, exist_ok=True)
+            n = self._next_feedback()
+            label = f"F{n}"
+            folder = self.feedback / label
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir()
+            meta.update({
+                "id": new_id(),
+                "label": label,
+                "created_at": now_iso(),
+                "origin": origin,
+                "port": port,
+                "file": f"screenshot.{ext}" if data else "",
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+            })
+            if data:
+                write_atomic(folder / meta["file"], data)
+            write_json(folder / "batch.json", meta)
+            (self.feedback / ".next").write_text(str(n + 1))
+            return self._feedback_summary(folder, meta, {})
+
+    def read_feedback(self, folder: Path) -> tuple[dict, dict]:
+        """(batch, status) of feedback/F<n>/; raises OSError or ValueError."""
+        meta = json.loads((folder / "batch.json").read_text())
+        if not (isinstance(meta, dict) and ID_RE.fullmatch(str(meta.get("id", "")))):
+            raise ValueError(f"{folder / 'batch.json'} is not a feedback batch")
+        if not isinstance(meta.get("pins"), list):
+            meta["pins"] = []
+        try:
+            status = json.loads((folder / "status.json").read_text())
+        except (OSError, ValueError):
+            status = {}
+        if not isinstance(status, dict) or not isinstance(status.get("pins"), dict):
+            status = {"pins": {}}
+        return meta, status
+
+    def _feedback_summaries(self):
+        """(folder, mtimes, summary) per batch, cached by mtime."""
+        seen = set()
+        for name in self._feedback_names():
+            folder = self.feedback / name
+            try:
+                mtimes = (folder.joinpath("batch.json").stat().st_mtime_ns, 0)
+            except OSError:
+                continue
+            try:
+                mtimes = (mtimes[0], folder.joinpath("status.json").stat().st_mtime_ns)
+            except OSError:
+                pass
+            seen.add(folder)
+            cached = self._fcache.get(folder)
+            if not cached or cached[0] != mtimes:
+                try:
+                    meta, status = self.read_feedback(folder)
+                    cached = (mtimes, self._feedback_summary(folder, meta, status))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                self._fcache[folder] = cached
+            yield folder, mtimes, cached[1]
+        for folder in list(self._fcache):
+            if folder not in seen:
+                del self._fcache[folder]
+
+    def _feedback_summary(self, folder: Path, meta: dict, status: dict) -> dict:
+        """What the web page and the overlay need: no HTML or styles."""
+        states = status.get("pins", {}) if isinstance(status.get("pins"), dict) else {}
+        pins = []
+        for i, pin in enumerate(meta.get("pins") or []):
+            if not isinstance(pin, dict):
+                continue
+            n = pin_number(pin, i)
+            st = states.get(str(n)) if isinstance(states.get(str(n)), dict) else {}
+            pins.append({
+                "n": n,
+                "note": str(pin.get("note") or ""),
+                "source": source_text(pin.get("source")),
+                "selector": str(pin.get("selector") or ""),
+                "point": pin.get("point") if isinstance(pin.get("point"), dict) else None,
+                "rect": pin.get("rect") if isinstance(pin.get("rect"), dict) else None,
+                "status": st.get("status") if st.get("status") in PIN_STATUSES else "open",
+                "reply": str(st.get("reply") or ""),
+            })
+        ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+        capture = meta.get("capture") if isinstance(meta.get("capture"), dict) else {}
+        file = str(meta.get("file") or "")
+        rel = folder.relative_to(self.root)
+        return {
+            "id": meta["id"],
+            "label": meta["label"],
+            "n": int(meta["label"][1:]) if FEEDBACK_RE.fullmatch(str(meta["label"])) else 0,
+            "section": "feedback",
+            "created_at": meta["created_at"],
+            "t": epoch_ms(meta["created_at"]),
+            "path": str(folder),
+            "file": file,
+            "src": "/f/" + quote((rel / file).as_posix()) + "?v=" + meta["id"] if file else None,
+            "thumb": None,
+            "width": meta.get("width") or 0,
+            "height": meta.get("height") or 0,
+            "url": str(meta.get("url") or ""),
+            "title": str(meta.get("title") or ""),
+            "origin": str(meta.get("origin") or ""),
+            "port": meta.get("port"),
+            "project": str(ctx.get("project") or ""),
+            "worktree": str(ctx.get("worktree") or ""),
+            "branch": str(ctx.get("branch") or ""),
+            "note": str(meta.get("note") or ""),
+            "capture": str(capture.get("method") or "none"),
+            "viewport": meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {},
+            "scroll": meta.get("scroll") if isinstance(meta.get("scroll"), dict) else {},
+            "pins": pins,
+            "shapes": len(meta.get("shapes") or []),
+        }
+
+    def feedback_folder(self, ref: str) -> Path:
+        """feedback/F<n>/ for "F3", "3", "feedback F3", "latest", or a path
+        to a batch's folder or batch.json."""
+        p = Path(ref).expanduser()
+        if "/" in ref and p.name == "batch.json":
+            p = p.parent
+        if "/" in ref:
+            if (p / "batch.json").is_file():
+                return p
+            raise UserError(f"no feedback batch at {ref}")
+        key = re.sub(r"(?i)^\s*feedback\s*", "", ref).strip().upper()
+        names = sorted(self._feedback_names(), key=lambda n: int(n[1:]))
+        if key in ("LATEST", "LAST", "NEWEST") and names:
+            with self.lock:
+                items = sorted((i for _, _, i in self._feedback_summaries()), key=lambda i: (i["t"], i["n"]))
+            if items:
+                return Path(items[-1]["path"])
+        key = key if key.startswith("F") else "F" + key
+        if key in names and (self.feedback / key / "batch.json").is_file():
+            return self.feedback / key
+        have = ", ".join(names) or "none yet"
+        raise UserError(f"no feedback {ref.strip()} (current: {have})")
+
+    def set_pin(self, folder: Path, n: int, status: str | None, reply: str | None) -> dict:
+        """Record the agent's status and reply for pin n; returns its entry."""
+        meta, current = self.read_feedback(folder)
+        numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
+        if n not in numbers:
+            have = ", ".join(map(str, numbers)) or "none"
+            raise UserError(f"{meta['label']} has no pin {n} (pins: {have})")
+        with self.lock:
+            entry = dict(current["pins"].get(str(n)) or {})
+            if status:
+                entry["status"] = status
+            if reply is not None:
+                entry["reply"] = reply.strip()[:MAX_REPLY]
+            entry["updated_at"] = now_iso()
+            current["pins"][str(n)] = entry
+            write_json(folder / "status.json", current)
+            return entry
+
+    def clear_feedback(self) -> int:
+        """Move every batch to archive/<stamp>/feedback/ and start again at F1."""
+        with self.lock:
+            names = self._feedback_names()
+            for name in names:
+                try:
+                    item_id = json.loads((self.feedback / name / "batch.json").read_text())["id"]
+                    (self.thumbs / str(item_id)).unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            if names:
+                dest = self.archive / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / "feedback"
+                dest.mkdir(parents=True)
+                for name in names:
+                    shutil.move(str(self.feedback / name), str(dest / name))
+            (self.feedback / ".next").unlink(missing_ok=True)
+            self._fcache.clear()
+            return len(names)
+
     # either
 
     def delete(self, item_id: str) -> bool:
@@ -486,7 +784,12 @@ class Store:
             found = self.find(item_id)
             if not found:
                 return False
-            _, path, meta = found
+            section, path, meta = found
+            if section == "feedback":
+                shutil.rmtree(path.parent, ignore_errors=True)
+                self._fcache.pop(path.parent, None)
+                (self.thumbs / item_id).unlink(missing_ok=True)
+                return True
             (path.parent / meta["file"]).unlink(missing_ok=True)
             path.unlink(missing_ok=True)
             (self.thumbs / item_id).unlink(missing_ok=True)
@@ -544,6 +847,9 @@ def make_handler(store: Store, bind_host: str, port: int):
         server_version = "screenshot-inbox"
         sys_version = ""
 
+        # The Origin to allow on this response, set per request by _route.
+        _cors: str | None = None
+
         def log_message(self, *args):
             pass
 
@@ -568,6 +874,9 @@ def make_handler(store: Store, bind_host: str, port: int):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if self._cors:
+                self.send_header("Access-Control-Allow-Origin", self._cors)
+                self.send_header("Vary", "Origin")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             if status >= 400:
@@ -607,10 +916,37 @@ def make_handler(store: Store, bind_host: str, port: int):
         def do_DELETE(self):
             self._route("DELETE")
 
+        def do_OPTIONS(self):
+            self._route("OPTIONS")
+
+        def _cors_origin(self, path: str) -> str | None:
+            """The annotate.js overlay runs in the app, on another localhost
+            port, and calls CORS_PATHS from there. Those paths, and only they,
+            allow pages on loopback origins; other sites get no CORS grant, so
+            they still cannot add the write header."""
+            origin = self.headers.get("Origin", "")
+            return origin if path in CORS_PATHS and loopback_origin(origin) else None
+
+        def _preflight(self, path: str):
+            if not self._cors:
+                return self._error(403, "cross-origin requests are not allowed here")
+            headers = {
+                "Access-Control-Allow-Methods": "GET, POST",
+                "Access-Control-Allow-Headers": f"Content-Type, {WRITE_HEADER}",
+                "Access-Control-Max-Age": "600",
+            }
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                headers["Access-Control-Allow-Private-Network"] = "true"
+            self._send(204, b"", "text/plain", headers)
+
         def _route(self, method: str):
+            self._cors = None
             if not self._host_ok():
                 return self._error(403, "unexpected Host header")
             path = urlsplit(self.path).path
+            self._cors = self._cors_origin(path)
+            if method == "OPTIONS":
+                return self._preflight(path)
             if method != "GET" and self.headers.get(WRITE_HEADER) != "1":
                 return self._error(403, f"missing {WRITE_HEADER} header")
             try:
@@ -648,11 +984,36 @@ def make_handler(store: Store, bind_host: str, port: int):
                 return self._json(200, data, {"ETag": etag, "Cache-Control": "no-cache"})
             if path == "/api/ping":
                 return self._json(200, {"app": "screenshot-inbox"})
+            if path == "/annotate.js":
+                return self._annotate_js()
+            if path == "/api/feedback/status":
+                return self._feedback_status()
             if path.startswith("/f/"):
                 return self._file(unquote(path[3:]))
             if path.startswith("/t/"):
                 return self._thumb(path[3:])
             raise _HTTPError(404, "not found")
+
+        def _annotate_js(self):
+            try:
+                st = ANNOTATE_JS.stat()
+            except OSError:
+                raise _HTTPError(404, f"{ANNOTATE_JS} is missing")
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            self._send(200, ANNOTATE_JS.read_bytes(), "text/javascript; charset=utf-8", {"ETag": etag, "Cache-Control": "no-cache"})
+
+        def _feedback_status(self):
+            """The batches this page's origin sent, newest first, with the
+            agent's status and reply per pin, for the overlay to show."""
+            origin = self.headers.get("Origin") or ""
+            items = [i for i in store.snapshot()[0]["feedback"] if i["origin"] == origin][:20]
+            keep = ("label", "id", "created_at", "url", "pins")
+            self._json(200, {"batches": [{k: i[k] for k in keep} for i in items]})
 
         def _file(self, rel: str):
             root = store.root.resolve()
@@ -683,6 +1044,15 @@ def make_handler(store: Store, bind_host: str, port: int):
                     shutil.copyfileobj(f, self.wfile, 256 * 1024)
 
         def _post(self, path: str):
+            if path == "/api/feedback":
+                try:
+                    batch = json.loads(self._body(MAX_FEEDBACK), parse_constant=lambda c: None)
+                except ValueError:
+                    raise _HTTPError(400, "expected a JSON body")
+                item = store.add_feedback(batch, self.headers.get("Origin") or "")
+                return self._json(201, {**item, "prompt": feedback_prompt(item)})
+            if path == "/api/feedback/clear":
+                return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
                 note = unquote(self.headers.get("X-Note", ""))
                 return self._json(201, store.add_inbox(self._body(MAX_IMAGE), note))
@@ -870,6 +1240,274 @@ def cmd_list(args) -> None:
         print(f"{ago(now - i['t'] / 1000):<9} {i['kind'].upper():<4}  {where}  {i['title']}\n          {i['path']}")
 
 
+# ---------------------------------------------------------------- feedback
+
+
+def feedback_prompt(item: dict) -> str:
+    """What the overlay and the page copy for the user to paste to the agent."""
+    return f"Use the screenshot-inbox skill and address feedback {item['label']} ({item['path']})"
+
+
+def browser_name(ua: str) -> str:
+    """'Chrome 131 on macOS' from a user agent string, or ''."""
+    name = ""
+    for pattern, label in (
+        (r"Edg/(\d+)", "Edge"),
+        (r"Firefox/(\d+)", "Firefox"),
+        (r"(?:Chrome|CriOS)/(\d+)", "Chrome"),
+        (r"Version/(\d+)[\d.]* .*Safari/", "Safari"),
+    ):
+        m = re.search(pattern, ua)
+        if m:
+            name = f"{label} {m[1]}"
+            break
+    for pattern, label in (
+        (r"iPhone|iPad", "iOS"),
+        (r"Android", "Android"),
+        (r"Mac OS X", "macOS"),
+        (r"Windows", "Windows"),
+        (r"Linux", "Linux"),
+    ):
+        if re.search(pattern, ua):
+            return f"{name} on {label}" if name else label
+    return name
+
+
+def _num(value) -> str:
+    """1.0 -> "1", 12.345 -> "12.3"."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "?"
+    return f"{value:.1f}".rstrip("0").rstrip(".") if isinstance(value, float) else str(value)
+
+
+def _rect_text(rect) -> str:
+    if not isinstance(rect, dict):
+        return ""
+    return f"{_num(rect.get('width'))}×{_num(rect.get('height'))} at ({_num(rect.get('x'))}, {_num(rect.get('y'))})"
+
+
+def _quote(text: str) -> list[str]:
+    return [f"> {line}" if line else ">" for line in text.strip().splitlines()] or ["> (no note)"]
+
+
+def _source_line(source, what: str) -> str:
+    """One location as a Markdown list item, saying what is at it and how the
+    overlay found it."""
+    text = source_text(source)
+    if not text:
+        return ""
+    via = {
+        "data-src": "data-src",
+        "react-debugSource": "React debug info",
+        "react-debugStack": "React debug stack, source-mapped",
+    }.get(str(source.get("via") or ""), str(source.get("via") or "unknown"))
+    note = f"{what}, from {via}" if what else f"from {via}"
+    if source.get("approx"):
+        note += "; the line may be off"
+    return f"`{text}` ({note})"
+
+
+def _source_what(source) -> str:
+    kind, of = source.get("target"), str(source.get("of") or "")
+    of = f"`{of}`" if of else ""
+    if kind == "element":
+        return f"the {of or 'element'} itself"
+    if kind == "ancestor":
+        return f"its nearest stamped ancestor {of}".rstrip()
+    if kind == "component":
+        return f"where {of or 'its component'} is used"
+    return ""
+
+
+def _styles_text(styles) -> str:
+    if not isinstance(styles, dict):
+        return ""
+    return "; ".join(f"{k} {v}" for k, v in styles.items() if isinstance(v, (str, int, float)) and str(v) != "")
+
+
+def _shape_text(shape: dict) -> str:
+    kind = shape.get("type")
+    if kind == "box":
+        return f"a box {_rect_text(shape)}"
+    if kind == "arrow":
+        return f"an arrow from ({_num(shape.get('x1'))}, {_num(shape.get('y1'))}) to ({_num(shape.get('x2'))}, {_num(shape.get('y2'))})"
+    if kind == "pen":
+        return f"a freehand mark over {_rect_text(shape.get('bounds'))}"
+    return f"a {kind or 'shape'}"
+
+
+def _relation_text(shape: dict) -> str:
+    return {"encloses": "around it", "points-at": "pointing at it", "near": "next to it"}.get(
+        str(shape.get("relation") or ""), "next to it"
+    )
+
+
+def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None = None) -> str:
+    """The batch as Markdown for an agent: where it came from, then one
+    section per pin with what it needs to find the code."""
+    label = meta.get("label", folder.name)
+    states = status.get("pins", {})
+    out = [f"# Feedback {label}", ""]
+    url, title = str(meta.get("url") or ""), str(meta.get("title") or "")
+    out.append(f"- Page: {url or '(unknown)'}" + (f" (“{title}”)" if title else ""))
+    ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+    if ctx.get("project"):
+        where = ctx["project"] + (f" › {ctx['worktree']}" if ctx.get("worktree") else "")
+        branch = f", branch {ctx['branch']}" if ctx.get("branch") else ""
+        out.append(f"- Project: {where}{branch}; Vite root `{ctx.get('root', '')}`; file paths below are relative to it")
+    elif ctx.get("root"):
+        out.append(f"- Vite root: `{ctx['root']}`; file paths below are relative to it")
+    else:
+        out.append("- Source paths: from the page without the Vite plugin; paths are as the dev server serves them (e.g. src/…)")
+    top, now_top = str(ctx.get("toplevel") or ""), str((here or {}).get("toplevel") or "")
+    if top and now_top and Path(top) != Path(now_top):
+        out.append(f"- Heads up: this came from the app served from `{top}`, but you are in `{now_top}`")
+    vp = meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {}
+    scroll = meta.get("scroll") if isinstance(meta.get("scroll"), dict) else {}
+    if vp:
+        line = f"- Viewport: {_num(vp.get('width'))}×{_num(vp.get('height'))} CSS px"
+        if meta.get("dpr"):
+            line += f" at {_num(meta['dpr'])}x"
+        if scroll:
+            line += f", scrolled to ({_num(scroll.get('x'))}, {_num(scroll.get('y'))})"
+        out.append(line)
+    try:
+        sent = datetime.fromisoformat(str(meta["created_at"]).replace("Z", "+00:00"))
+        when = sent.astimezone().strftime("%Y-%m-%d %H:%M") + f" ({ago(time.time() - sent.timestamp())})"
+    except (KeyError, ValueError):
+        when = "?"
+    browser = browser_name(str(meta.get("user_agent") or ""))
+    out.append(f"- Sent: {when}" + (f" from {browser}" if browser else ""))
+    capture = meta.get("capture") if isinstance(meta.get("capture"), dict) else {}
+    method = {
+        "display-media": "a real capture of the browser tab (getDisplayMedia)",
+        "modern-screenshot": "rendered from the DOM with modern-screenshot, so fonts and effects may differ slightly",
+        "html2canvas": "rendered from the DOM with html2canvas, so it may differ from the real page",
+    }.get(str(capture.get("method") or ""))
+    if meta.get("file") and method:
+        size = f"{meta.get('width')}×{meta.get('height')} px, " if meta.get("width") else ""
+        out.append(f"- Screenshot: {folder / meta['file']} ({size}{method}; the viewport with the numbered pins and drawings on it)")
+    elif meta.get("file"):
+        out.append(f"- Screenshot: {folder / meta['file']}")
+    else:
+        why = f": {capture['error']}" if capture.get("error") else ""
+        out.append(f"- Screenshot: none{why}")
+    if meta.get("note"):
+        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
+
+    shapes = [s for s in meta.get("shapes") or [] if isinstance(s, dict)]
+    pins = [p for p in meta.get("pins") or [] if isinstance(p, dict)]
+    open_pins = 0
+    for i, pin in enumerate(pins):
+        n = pin_number(pin, i)
+        st = states.get(str(n)) if isinstance(states.get(str(n)), dict) else {}
+        state = st.get("status") if st.get("status") in PIN_STATUSES else "open"
+        open_pins += state != "done"
+        out += ["", f"## Pin {n} · {state}", "", *_quote(str(pin.get("note") or "")), ""]
+        if st.get("reply"):
+            out.append(f"- Your reply: {st['reply']}")
+        source = pin.get("source") if isinstance(pin.get("source"), dict) else {}
+        line = _source_line(source, _source_what(source))
+        out.append(f"- Source: {line}" if line else "- Source: not found (no data-src and no React debug info); use the selector and HTML")
+        for extra in pin.get("also") or []:
+            if isinstance(extra, dict) and source_text(extra):
+                out.append(f"- Also: {_source_line(extra, _source_what(extra))}")
+        comps = [str(c) for c in pin.get("components") or [] if c]
+        if comps:
+            out.append("- Components: " + " ‹ ".join(comps))
+        tag = str(pin.get("tag") or "")
+        text = " ".join(str(pin.get("text") or "").split())
+        element = f"`<{tag}>`" if tag else "element"
+        if text:
+            element += f" “{text[:80]}{'…' if len(text) > 80 else ''}”"
+        if pin.get("selector"):
+            element += f", selector `{pin['selector']}`"
+        out.append(f"- Element: {element}")
+        if pin.get("rect"):
+            out.append(f"- Box: {_rect_text(pin['rect'])} in page CSS px")
+        styles = _styles_text(pin.get("styles"))
+        if styles:
+            out.append(f"- Styles: {styles}")
+        drawn = [f"{_shape_text(s)}, {_relation_text(s)}" for s in shapes if s.get("pin") == n]
+        if drawn:
+            out.append("- Drawn: " + "; ".join(drawn))
+        if pin.get("html"):
+            out += ["- HTML:", "", "  ```html", *("  " + l for l in str(pin["html"]).splitlines()), "  ```"]
+
+    pinned = {pin_number(p, i) for i, p in enumerate(pins)}
+    loose = [s for s in shapes if s.get("pin") not in pinned]
+    if loose:
+        out += ["", "## Drawings without a pin", ""]
+        for s in loose:
+            line = f"- {_shape_text(s)}"
+            target = s.get("target") if isinstance(s.get("target"), dict) else {}
+            if target:
+                bits = [f"`<{target['tag']}>`" if target.get("tag") else "", f"selector `{target['selector']}`" if target.get("selector") else ""]
+                src = source_text(target.get("source"))
+                if src:
+                    bits.append(f"source `{src}`")
+                line += ", over " + ", ".join(b for b in bits if b)
+            out.append(line)
+
+    out += ["", "---", ""]
+    if not pins:
+        out.append("No pins in this batch; the drawings and note above are the feedback.")
+    elif open_pins:
+        out.append(
+            f"For each pin that is not done: open its Source, make the change, then record it with "
+            f"`screenshot-inbox feedback {label} --pin N --status done --reply \"what you changed\"` "
+            f"(or `--status question --reply \"your question\"`). The user sees the replies next to the pins in the page."
+        )
+    else:
+        out.append("Every pin is done.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_feedback(args) -> None:
+    store = Store(data_dir())
+    if args.target.lower() == "list":
+        with store.lock:
+            items = sorted((i for _, _, i in store._feedback_summaries()), key=lambda i: (i["t"], i["n"]), reverse=True)
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print("No feedback yet. Press Alt+A in an app with annotate.js, pin something and press Send.")
+            return
+        now = time.time()
+        for i in items:
+            pins = len(i["pins"])
+            left = sum(p["status"] != "done" for p in i["pins"])
+            count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {left} open" if pins and left else ", done" if pins else "")
+            page = re.sub(r"^https?://", "", i["url"])
+            where = i["project"] + (f" › {i['worktree']}" if i["worktree"] else "")
+            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<16} {page}" + (f"  ({where})" if where else ""))
+        return
+    folder = store.feedback_folder(args.target)
+    if args.pin is not None or args.status or args.reply is not None:
+        if args.pin is None:
+            raise UserError("--status and --reply need --pin N")
+        if not args.status and args.reply is None:
+            raise UserError("--pin needs --status and/or --reply")
+        entry = store.set_pin(folder, args.pin, args.status, args.reply)
+        print(f"{folder.name} pin {args.pin}: {entry.get('status', 'open')}" + (f" — {entry['reply']}" if entry.get("reply") else ""))
+        return
+    try:
+        meta, status = store.read_feedback(folder)
+    except (OSError, ValueError) as e:
+        raise UserError(f"cannot read {folder / 'batch.json'}: {e}") from e
+    if args.json:
+        print(json.dumps({**meta, "status": status, "path": str(folder)}, indent=2, ensure_ascii=False))
+        return
+    # To warn when the batch came from another checkout than the one we are in.
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+        here = {"toplevel": r.stdout.strip()} if r.returncode == 0 else {}
+    except (OSError, subprocess.SubprocessError):
+        here = {}
+    print(feedback_markdown(folder, meta, status, here), end="")
+
+
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
@@ -915,6 +1553,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("path", help="print the file of inbox screenshots, e.g. C or latest")
     p.add_argument("labels", nargs="+", metavar="LABEL")
     p.set_defaults(func=cmd_path)
+
+    p = sub.add_parser("feedback", help="print feedback sent from the browser overlay, e.g. F3, latest or list")
+    p.add_argument("target", nargs="?", default="latest", metavar="F3|latest|list|PATH")
+    p.add_argument("--pin", type=int, metavar="N", help="the pin to update")
+    p.add_argument("--status", choices=PIN_STATUSES, help="mark the pin open, done or question")
+    p.add_argument("--reply", help="what you did, or your question; the user sees it next to the pin")
+    p.add_argument("--json", action="store_true", help="print the stored batch as JSON")
+    p.set_defaults(func=cmd_feedback)
 
     p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")

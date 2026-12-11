@@ -1,6 +1,7 @@
 """Tests for screenshot_inbox.py: naming, image headers, git detection, the
-store, the command line and the HTTP API."""
+store, feedback batches, the command line and the HTTP API."""
 
+import base64
 import http.client
 import json
 import os
@@ -194,6 +195,156 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(data["inbox"]), 1)
 
 
+def batch(**kw):
+    """A feedback batch as annotate.js sends it."""
+    base = {
+        "url": "http://localhost:5173/settings/billing",
+        "title": "Billing",
+        "viewport": {"width": 1440, "height": 900},
+        "scroll": {"x": 0, "y": 320},
+        "dpr": 2,
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "context": {"root": "/home/me/app", "project": "app", "worktree": "feat-plans", "branch": "feat/plans", "toplevel": "/home/me/app"},
+        "capture": {"method": "display-media"},
+        "note": "",
+        "pins": [
+            {
+                "n": 1, "note": "Less padding here", "tag": "h3", "text": "Pro",
+                "selector": 'div[data-testid="plan-Pro"] > h3',
+                "html": "<h3>Pro</h3>",
+                "rect": {"x": 332, "y": 120.5, "width": 220, "height": 24},
+                "point": {"x": 400, "y": 130},
+                "styles": {"padding": "16px 24px", "font": "700 18px/24px Inter"},
+                "source": {"file": "src/components/PlanCard.tsx", "line": 42, "column": 7, "via": "data-src", "target": "element", "of": "<h3>"},
+                "components": ["PlanCard", "PlanList", "App"],
+            },
+            {
+                "n": 2, "note": "Primary button", "tag": "span", "selector": ".lib-btn > span",
+                "source": {"file": "src/Fancy.tsx", "line": 8, "via": "react-debugSource", "target": "component", "of": "<LibButton>"},
+                "also": [{"file": "src/Fancy.tsx", "line": 8, "column": 10, "via": "data-src", "target": "ancestor", "of": "<section>"}],
+            },
+        ],
+        "shapes": [
+            {"type": "box", "x": 320, "y": 110, "width": 250, "height": 50, "pin": 1, "relation": "encloses"},
+            {"type": "arrow", "x1": 700, "y1": 400, "x2": 560, "y2": 330, "pin": None,
+             "target": {"tag": "p", "selector": "#footnote", "source": {"file": "src/App.tsx", "line": 13, "column": 9}}},
+        ],
+    }
+    return {**base, **kw}
+
+
+def data_url(data):
+    return "data:image/png;base64," + base64.b64encode(data).decode()
+
+
+class FeedbackStoreTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = si.Store(Path(tmp.name))
+
+    def test_labels_continue_after_delete_and_restart_after_clear(self):
+        f1 = self.store.add_feedback(batch(screenshot=data_url(png(8, 6))), "http://localhost:5173")
+        f2 = self.store.add_feedback(batch(), "http://127.0.0.1:3000")
+        self.assertEqual([f1["label"], f2["label"]], ["F1", "F2"])
+        self.assertEqual((f1["origin"], f1["port"], f1["width"]), ("http://localhost:5173", 5173, 8))
+        self.assertEqual((self.store.feedback / "F1" / "screenshot.png").read_bytes(), png(8, 6))
+        self.assertEqual(f2["file"], "")
+        self.assertIsNone(f2["src"])
+        self.assertTrue(self.store.delete(f2["id"]))
+        self.assertFalse((self.store.feedback / "F2").exists())
+        self.assertEqual(self.store.add_feedback(batch())["label"], "F3")
+
+        self.assertEqual(self.store.clear_feedback(), 2)
+        self.assertEqual(self.store.snapshot()[0]["feedback"], [])
+        self.assertEqual(len(list(self.store.archive.glob("*/feedback/F1/batch.json"))), 1)
+        self.assertEqual(self.store.add_feedback(batch())["label"], "F1")
+
+    def test_origin_falls_back_to_the_page_url(self):
+        item = self.store.add_feedback(batch(), "https://evil.example")
+        self.assertEqual((item["origin"], item["port"]), ("http://localhost:5173", 5173))
+
+    def test_rejects_empty_batches_and_bad_screenshots(self):
+        with self.assertRaises(si.UserError):
+            self.store.add_feedback(batch(pins=[], shapes=[]))
+        with self.assertRaises(si.UserError):
+            self.store.add_feedback(batch(screenshot="data:image/png;base64," + base64.b64encode(b"<svg/>").decode()))
+        with self.assertRaises(si.UserError):
+            self.store.add_feedback(["not", "a", "batch"])
+        self.assertFalse(self.store.feedback.exists() and any(self.store.feedback.iterdir()))
+
+    def test_browser_json_is_bounded(self):
+        big = batch(note="x" * 50000, pins=[{"n": 1, "note": "n", "deep": [[[[[[[[[["too deep"]]]]]]]]]]}])
+        self.store.add_feedback(big)
+        meta, _ = self.store.read_feedback(self.store.feedback / "F1")
+        self.assertEqual(len(meta["note"]), si.MAX_FIELD)
+        self.assertNotIn("too deep", json.dumps(meta["pins"][0]))
+        self.assertEqual(si.clamp({"a": float("inf"), "b": [1] * 3000}), {"a": None, "b": [1] * 2000})
+
+    def test_snapshot_summary_and_pin_status(self):
+        self.store.add_feedback(batch())
+        folder = self.store.feedback / "F1"
+        entry = self.store.set_pin(folder, 2, "question", "  Filled blue?  ")
+        self.assertEqual((entry["status"], entry["reply"]), ("question", "Filled blue?"))
+        self.store.set_pin(folder, 2, None, "Filled blue, like Save?")
+        item = self.store.snapshot()[0]["feedback"][0]
+        self.assertEqual([p["status"] for p in item["pins"]], ["open", "question"])
+        self.assertEqual(item["pins"][1]["reply"], "Filled blue, like Save?")
+        self.assertEqual(item["pins"][0]["source"], "src/components/PlanCard.tsx:42:7")
+        self.assertEqual((item["project"], item["worktree"], item["shapes"]), ("app", "feat-plans", 2))
+        self.assertNotIn("html", json.dumps(item))
+        with self.assertRaises(si.UserError) as e:
+            self.store.set_pin(folder, 7, "done", None)
+        self.assertIn("pins: 1, 2", str(e.exception))
+
+    def test_resolving_a_batch(self):
+        self.store.add_feedback(batch())
+        self.store.add_feedback(batch())
+        f = self.store.feedback
+        self.assertEqual(self.store.feedback_folder("F1"), f / "F1")
+        self.assertEqual(self.store.feedback_folder("feedback f2"), f / "F2")
+        self.assertEqual(self.store.feedback_folder("2"), f / "F2")
+        self.assertEqual(self.store.feedback_folder("latest"), f / "F2")
+        self.assertEqual(self.store.feedback_folder(str(f / "F1" / "batch.json")), f / "F1")
+        with self.assertRaises(si.UserError) as e:
+            self.store.feedback_folder("F9")
+        self.assertIn("current: F1, F2", str(e.exception))
+
+    def test_markdown_has_what_an_agent_needs(self):
+        self.store.add_feedback(batch(screenshot=data_url(png()), note="Tighten the whole card"))
+        folder = self.store.feedback / "F1"
+        self.store.set_pin(folder, 1, "done", "Padding is 12px now")
+        meta, status = self.store.read_feedback(folder)
+        md = si.feedback_markdown(folder, meta, status, {"toplevel": "/somewhere/else"})
+        for line in (
+            "# Feedback F1",
+            "- Page: http://localhost:5173/settings/billing (“Billing”)",
+            "- Project: app › feat-plans, branch feat/plans; Vite root `/home/me/app`",
+            "- Heads up: this came from the app served from `/home/me/app`, but you are in `/somewhere/else`",
+            "- Viewport: 1440×900 CSS px at 2x, scrolled to (0, 320)",
+            f"- Screenshot: {folder / 'screenshot.png'} (4×3 px, a real capture of the browser tab",
+            "> Tighten the whole card",
+            "## Pin 1 · done",
+            "> Less padding here",
+            "- Your reply: Padding is 12px now",
+            "- Source: `src/components/PlanCard.tsx:42:7` (the `<h3>` itself, from data-src)",
+            "- Components: PlanCard ‹ PlanList ‹ App",
+            '- Element: `<h3>` “Pro”, selector `div[data-testid="plan-Pro"] > h3`',
+            "- Box: 220×24 at (332, 120.5) in page CSS px",
+            "- Styles: padding 16px 24px; font 700 18px/24px Inter",
+            "- Drawn: a box 250×50 at (320, 110), around it",
+            "  <h3>Pro</h3>",
+            "## Pin 2 · open",
+            "- Source: `src/Fancy.tsx:8` (where `<LibButton>` is used, from React debug info)",
+            "- Also: `src/Fancy.tsx:8:10` (its nearest stamped ancestor `<section>`, from data-src)",
+            "## Drawings without a pin",
+            "- an arrow from (700, 400) to (560, 330), over `<p>`, selector `#footnote`, source `src/App.tsx:13:9`",
+            "screenshot-inbox feedback F1 --pin N --status done",
+        ):
+            self.assertIn(line, md)
+        self.assertEqual(si.browser_name(batch()["user_agent"]), "Chrome 131 on macOS")
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -261,6 +412,29 @@ class CliTest(unittest.TestCase):
         r = self.run_cli("list", "--inbox")
         self.assertIn("“the broken header”", r.stdout)
         self.assertTrue(r.stdout.startswith("B "))
+
+    def test_feedback_list_print_and_update(self):
+        self.assertIn("No feedback yet.", self.run_cli("feedback", "list").stdout)
+        r = self.run_cli("feedback")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no feedback latest (current: none yet)", r.stderr)
+        store = si.Store(si.ensure_root(self.data))
+        store.add_feedback(batch(), "http://localhost:5173")
+        r = self.run_cli("feedback", "list")
+        self.assertRegex(r.stdout, r"^F1 +just now +2 pins, 2 open +localhost:5173/settings/billing  \(app › feat-plans\)")
+        r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "done", "--reply", "Done: 12px")
+        self.assertEqual((r.returncode, r.stdout), (0, "F1 pin 1: done — Done: 12px\n"), r.stderr)
+        r = self.run_cli("feedback", "latest")
+        self.assertIn("## Pin 1 · done", r.stdout)
+        self.assertIn("- Your reply: Done: 12px", r.stdout)
+        self.assertIn("1 open", self.run_cli("feedback", "list").stdout)
+        r = self.run_cli("feedback", "F1", "--json")
+        self.assertEqual(json.loads(r.stdout)["status"]["pins"]["1"]["status"], "done")
+        r = self.run_cli("feedback", "F1", "--status", "done")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("need --pin", r.stderr)
+        r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "wontfix")
+        self.assertEqual(r.returncode, 2)
 
     def test_list_and_prune_on_an_empty_directory(self):
         self.assertIn("The inbox is empty.", self.run_cli("list", "--inbox").stdout)
@@ -335,6 +509,67 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(json.loads(body)["cleared"], 1)
         _, body = self.request("POST", "/api/inbox", png(), {"Content-Type": "image/png"})
         self.assertEqual(json.loads(body)["label"], "A")
+
+    def test_feedback_from_an_app_on_another_localhost_port(self):
+        origin = {"Origin": "http://localhost:5173"}
+        r, _ = self.request("OPTIONS", "/api/feedback", headers={
+            **origin, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-screenshot-inbox",
+            "Access-Control-Request-Private-Network": "true",
+        }, write=False)
+        self.assertEqual(r.status, 204)
+        self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "http://localhost:5173")
+        self.assertIn("X-Screenshot-Inbox", r.getheader("Access-Control-Allow-Headers"))
+        self.assertEqual(r.getheader("Access-Control-Allow-Private-Network"), "true")
+
+        body = json.dumps(batch(screenshot=data_url(png(6, 4))))
+        r, data = self.request("POST", "/api/feedback", body, {**origin, "Content-Type": "application/json"})
+        self.assertEqual(r.status, 201, data)
+        self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "http://localhost:5173")
+        item = json.loads(data)
+        self.assertEqual((item["label"], item["port"], item["width"]), ("F1", 5173, 6))
+        self.assertEqual(item["prompt"], f"Use the screenshot-inbox skill and address feedback F1 ({self.store.feedback / 'F1'})")
+        r, data = self.request("GET", item["src"], write=False)
+        self.assertEqual(data, png(6, 4))
+
+        self.store.set_pin(self.store.feedback / "F1", 1, "done", "fixed")
+        r, data = self.request("GET", "/api/feedback/status", headers=origin, write=False)
+        self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "http://localhost:5173")
+        pins = json.loads(data)["batches"][0]["pins"]
+        self.assertEqual((pins[0]["status"], pins[0]["reply"]), ("done", "fixed"))
+        r, data = self.request("GET", "/api/feedback/status", headers={"Origin": "http://localhost:3000"}, write=False)
+        self.assertEqual(json.loads(data)["batches"], [])
+
+        r, data = self.request("GET", "/api/items", write=False)
+        self.assertEqual(json.loads(data)["feedback"][0]["label"], "F1")
+        r, _ = self.request("POST", f"/api/thumb/{item['id']}", png(2, 2))
+        self.assertEqual(r.status, 200)
+        r, data = self.request("POST", "/api/feedback/clear")
+        self.assertEqual(json.loads(data)["cleared"], 1)
+
+    def test_feedback_is_closed_to_other_sites(self):
+        evil = {"Origin": "https://evil.example"}
+        r, _ = self.request("OPTIONS", "/api/feedback", headers={**evil, "Access-Control-Request-Method": "POST"}, write=False)
+        self.assertEqual(r.status, 403)
+        self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+        # Other write paths never grant CORS, even to localhost.
+        r, _ = self.request("OPTIONS", "/api/inbox", headers={"Origin": "http://localhost:5173"}, write=False)
+        self.assertEqual(r.status, 403)
+        r, _ = self.request("POST", "/api/feedback", json.dumps(batch()), {"Origin": "http://localhost:5173"}, write=False)
+        self.assertEqual(r.status, 403)
+        r, data = self.request("POST", "/api/feedback", b"{not json", {"Content-Type": "application/json"})
+        self.assertEqual(r.status, 400)
+        r, data = self.request("POST", "/api/feedback", json.dumps(batch(pins=[], shapes=[])))
+        self.assertEqual(r.status, 400)
+        self.assertIn(b"nothing to send", data)
+
+    def test_serves_the_overlay_script(self):
+        r, data = self.request("GET", "/annotate.js", write=False)
+        self.assertEqual(r.status, 200)
+        self.assertTrue(r.getheader("Content-Type").startswith("text/javascript"))
+        self.assertIn(b"__claudeAnnotate", data)
+        r, data = self.request("GET", "/annotate.js", headers={"If-None-Match": r.getheader("ETag")}, write=False)
+        self.assertEqual((r.status, data), (304, b""))
 
     def test_rejects_cross_site_writes_bad_hosts_traversal_and_non_images(self):
         r, _ = self.request("POST", "/api/inbox", png(), {"Content-Type": "image/png"}, write=False)
