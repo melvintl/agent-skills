@@ -380,23 +380,32 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .zoom-next b { color: var(--text); }
 .tally .more { color: var(--accent); }
 /* ---------- key spots: the diagram is the way into the code. Each node with
-   code is a spot; selecting it shows its few changed lines in the dock. */
-.board { display: grid; gap: 14px; margin: 18px 0; align-items: start; }
-.board.split { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
-.board.split > .diagram { margin: 0; }
-.board.stacked > .diagram { margin: 0; }
+   code is a spot; selecting it shows its few changed lines in the dock. The
+   dock sits beside the diagram, sticky, so picture and code read together;
+   fitBoard sizes the columns from the picture and stacks the dock under a
+   picture too wide to keep a readable scale beside it. */
+.board { display: grid; gap: 12px; margin: 18px 0; align-items: start; }
+.board > .diagram { margin: 0; }
+.board.split { grid-template-columns: minmax(0, var(--dg-col, 1.15fr)) minmax(0, 1fr); }
+.board.split .canvas { padding: 12px; }
 .board.split > .dock { position: sticky; top: calc(var(--top-h) + 12px); max-height: calc(100vh - var(--top-h) - 24px); overflow: auto; }
-@media (max-width: 1100px) { .board.split { grid-template-columns: minmax(0, 1fr); } .board.split > .dock { position: static; max-height: none; } }
+.board.split .dock-in { grid-template-columns: minmax(0, 1fr); }
+.board.split .dock-in > .spots { border-right: 0; border-bottom: 1px solid var(--border); }
+.board.split .dock > header .sub { order: 3; flex-basis: 100%; }
+@media (max-width: 900px) { .board.split { grid-template-columns: minmax(0, 1fr); } .board.split > .dock { position: static; max-height: none; } }
 .dock { overflow: hidden; }
-.dock > header { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; }
+.dock > header { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; flex-wrap: wrap; }
 .dock > header .pos { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.dock > header .sub { color: var(--faint); font-size: 12.5px; }
 .dock > header .step { margin-left: auto; display: inline-flex; gap: 4px; align-items: center; }
 .dock > header .step button { padding: 2px 9px; }
-.dock-in { display: grid; grid-template-columns: minmax(0, 1fr); }
-.board.stacked .dock-in { grid-template-columns: minmax(200px, 270px) minmax(0, 1fr); }
-.board.stacked .spots { border-right: 1px solid var(--border); border-bottom: 0; }
-.spots { list-style: none; margin: 0; padding: 6px; display: grid; gap: 1px; border-bottom: 1px solid var(--border); align-content: start; }
+.dock-in { display: grid; grid-template-columns: minmax(210px, 280px) minmax(0, 1fr); }
+.dock-in > .spots { border-right: 1px solid var(--border); }
+@media (max-width: 760px) { .dock-in { grid-template-columns: minmax(0, 1fr); } .dock-in > .spots { border-right: 0; border-bottom: 1px solid var(--border); } }
+.spots { list-style: none; margin: 0; padding: 6px; display: grid; gap: 1px; align-content: start; }
 .spots li { display: flex; gap: 7px; align-items: center; padding: 4px 8px; border-radius: 7px; font-size: 13px; line-height: 1.35; cursor: pointer; }
+.spots li.plain1 { margin-top: 5px; position: relative; }  /* first spot with no pin: a hairline after the pinned ones */
+.spots li.plain1::before { content: ""; position: absolute; left: 8px; right: 8px; top: -3px; border-top: 1px dashed var(--border-strong); }
 .spots li:hover { background: var(--panel-2); }
 .spots li.on { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 .spots .sn { color: var(--faint); font-size: 11.5px; min-width: 1.1em; font-variant-numeric: tabular-nums; }
@@ -405,29 +414,41 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .spots .pin-n { min-width: 18px; height: 18px; font-size: 10.5px; }
 .spot-pane { padding: 10px; min-width: 0; }
 .spot-pane[hidden] { display: none; }
+.spot-pane.pinned { box-shadow: inset 3px 0 0 var(--pc); background: color-mix(in srgb, var(--pc) 5%, transparent); }
 .spot-pane .snote { font-size: 13px; color: var(--muted); margin: 0 2px 8px; max-width: none; }
 .spot-pane .snote p { margin: 0; }
 .xc { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 8px; }
+.xc.badged { border-left: 3px solid var(--pc); }  /* lines a pin names, as in its excerpt */
 .xc:last-child { margin-bottom: 0; }
-.xc-head { display: flex; gap: 8px; align-items: center; padding: 5px 8px 5px 10px; border-bottom: 1px solid var(--border); font-size: 12px; background: var(--panel-2); flex-wrap: wrap; }
-.xc-head .p { font-family: var(--mono); font-weight: 600; word-break: break-all; }
+.xc-head { display: flex; gap: 8px; align-items: center; padding: 5px 8px 5px 10px; border-bottom: 1px solid var(--border); font-size: 12px; background: var(--panel-2); }
+.xc-head .p { font-family: var(--mono); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xc-head .delta { white-space: nowrap; }
+.xc-head button { flex: none; }
 .xc-head .p span { color: var(--accent); font-weight: 500; }
 .xc-head .delta { margin-left: auto; font-family: var(--mono); }
 .xc-head button { padding: 1px 7px; font-size: 11px; }
 .xc .hunk-body { font-size: 12px; }
-/* one gutter: excerpts are numbered as in the new file, like the line refs */
-.xc .d2h-code-linenumber { width: 4.3em; font-size: 11px; }
+/* one gutter: excerpts are numbered as in the new file, like the line refs.
+   Long lines wrap; continuation rows hang under the line's own indentation
+   (--hang, set per line once drawn) and the number stays on the first row. */
+.xc .d2h-diff-table { table-layout: fixed; }
+.xc .d2h-code-linenumber { position: static; display: table-cell; vertical-align: top; width: 3.4em; font-size: 11px; }
+.xc .d2h-code-linenumber::after { content: none; }  /* its zero-width space would add a second line */
 .xc .d2h-code-linenumber .line-num1 { display: none; }
-.xc .d2h-code-linenumber .line-num2 { width: auto; float: none; padding: 0 .3em 0 0; text-overflow: clip; }
-.xc .d2h-code-line { padding: 0 .6em 0 4.8em; }
-.xc .d2h-code-line-prefix { width: .9em; }
-.xc .d2h-info { display: none; }
+.xc .d2h-code-linenumber .line-num2 { width: auto; float: none; padding: 0 .4em 0 0; text-overflow: clip; }
+.xc .d2h-code-line { display: flex; width: auto; padding: 0 .6em 0 .3em; white-space: normal; }
+.xc .d2h-code-line-prefix { flex: none; width: 1.1em; }
+.xc .d2h-code-line-ctn { flex: 1; min-width: 0; display: block; width: auto; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+  padding-left: var(--hang, 2ch); text-indent: calc(-1 * var(--hang, 2ch)); }
+.xc tr:has(> .d2h-info) { display: none; }
 body[data-zoom="deep"] svg .wb-node.wb-sel > :is(rect, polygon, path.basic, circle) { stroke-width: 3.5px !important; fill: var(--accent-soft) !important; }
 body[data-zoom="deep"] svg .wb-node.wb-sel { filter: drop-shadow(0 0 5px color-mix(in srgb, var(--accent) 70%, transparent)); }
 .codemark rect { fill: var(--panel) !important; stroke: var(--accent) !important; stroke-width: 1.2px !important; }
 .codemark text { fill: var(--accent) !important; font: 700 9.5px var(--mono) !important; text-decoration: none !important; }
 body[data-zoom="deep"] .wb-sel .codemark rect { fill: var(--accent) !important; } body[data-zoom="deep"] .wb-sel .codemark text { fill: var(--on-accent) !important; }
-.spot-pane .spin { display: flex; gap: 7px; align-items: center; margin: 0 2px 6px; font-size: 13.5px; }
+.spot-pane .spin { display: flex; gap: 7px; align-items: center; margin: 0 2px 6px; font-size: 13.5px; flex-wrap: wrap; }
+.spot-pane .spin .k { font-size: 11px; color: var(--pc); text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }
+.pins li[data-spotsel]:hover { background: var(--panel-2); cursor: pointer; }
 details.code.all { margin-top: 10px; }
 details.code.all > summary { border: 0; background: transparent; padding: 4px 2px; font-size: 12.5px; color: var(--muted); gap: 8px; }
 details.code.all > summary:hover { color: var(--accent); }
@@ -632,16 +653,25 @@ function diffText(h) {
 }
 function drawHunk(el, force) {
   const body = $(".hunk-body", el); if (!force && body.dataset.drawn) return;
-  drawDiff(body, el.classList.contains("xc") ? X[el.dataset.x] : H[el.dataset.id]);
+  const xc = el.classList.contains("xc");
+  drawDiff(body, xc ? X[el.dataset.x] : H[el.dataset.id], xc ? "line-by-line" : diffMode);
+  if (xc) hangIndent(body);
 }
-function drawDiff(body, h) {
+// A wrapped line's continuation rows start under its own indentation, two columns in.
+function hangIndent(body) {
+  for (const c of $$(".d2h-code-line-ctn", body)) {
+    const lead = /^[ \t]*/.exec(c.textContent)[0];
+    c.style.setProperty("--hang", [...lead].reduce((n, ch) => n + (ch === "\t" ? 4 : 1), 0) + 2 + "ch");
+  }
+}
+function drawDiff(body, h, mode = diffMode) {
   body.innerHTML = ""; body.dataset.drawn = "1";
   if (h.type === "metadata") {
     body.innerHTML = `<pre style="padding:12px;white-space:pre-wrap">${esc(h.change)}</pre>`;
     return;
   }
   try {
-    const ui = new Diff2HtmlUI(body, diffText(h), { drawFileList: false, outputFormat: diffMode, matching: "lines",
+    const ui = new Diff2HtmlUI(body, diffText(h), { drawFileList: false, outputFormat: mode, matching: "lines",
       highlight: true, colorScheme: isDark() ? "dark" : "light", fileContentToggle: false, stickyFileHeaders: false });
     ui.draw(); ui.highlightCode();
   } catch (e) { body.innerHTML = `<pre>${esc(h.patch)}</pre>`; status.errors.push("diff " + h.id + ": " + e.message); }
@@ -845,7 +875,7 @@ async function renderDiagrams(redraw = false) {
       if (gen !== renderGen) return;
       el.innerHTML = svg; el.dataset.drawn = "1"; d.seen = true;
       attachNodes($("svg", el), d, i, first);
-      markSelected(d.dock);
+      markSelected(d.dock); fitBoard(el.closest(".board"));
       if (first) status.diagrams++;
     } catch (e) {
       if (gen !== renderGen) return;
@@ -867,12 +897,15 @@ const tierAttr = p => p.top ? "" : ' data-tier="deep"';
 const pinBadge = (p, tiered) => `<span class="pin-n ${pinClass(p)}${p.kind === "decision" ? " sq" : ""}" data-pin="${p.n}"${tiered ? tierAttr(p) : ""} title="${esc(plain(p.label))}">${p.n}</span>`;
 function pinList(pins) {
   if (!pins.length) return "";
-  return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : ""}>${pinBadge(p)}
+  const to = p => pinSpot[p.n] ? ` data-spotsel="${esc(pinSpot[p.n])}" title="Show its code"`
+    : p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : "";
+  return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${to(p)}>${pinBadge(p)}
     <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span></div></li>`).join("")}</ul>`;
 }
 async function goPin(n) {
   pushBack(); closePop(); closeOverlays();
   if (!PINS.find(p => p.n === +n)?.top) await reveal($("#deep"));
+  if (pinSpot[n]) { const [d, k] = pinSpot[n].split("|"); selectSpot(d, +k); }
   const m = $(`.pinmark[data-pinmark="${n}"]`); if (!m) return;
   m.closest(".diagram").scrollIntoView({ behavior: motion(), block: "center" });
   m.classList.remove("flash"); void m.getBoundingClientRect(); m.classList.add("flash");
@@ -893,41 +926,47 @@ function closePop() { $("#pop").classList.remove("open"); }
 // A dock lists one or more diagrams' key spots, most severe pin first, and
 // shows the selected spot's changed lines: sliced from the diff by wb.py,
 // never written in the spec. Selecting a node selects its spot.
-const docks = {};
-function dockBlock(id, ds) {
-  const spots = ds.flatMap(d => (d.spots || []).map(sp => ({ ...sp, d }))).sort((a, b) => a.rank - b.rank || 0);
+const docks = {}, pinSpot = {};  // pin number -> "dock|spot" that shows its code
+function dockBlock(id, ds, where = "here") {
+  const spots = ds.flatMap(d => (d.spots || []).map(sp => ({ ...sp, d }))).sort((a, b) => a.rank - b.rank);
   if (!spots.length) return "";
-  spots.forEach((sp, k) => { sp.k = k; sp.dock = id; const own = sp.d.spots.find(x => x.node === sp.node); own.k = k; own.dock = id; });
+  spots.forEach((sp, k) => { sp.k = k; sp.dock = id; const own = sp.d.spots.find(x => x.node === sp.node); own.k = k; own.dock = id;
+    for (const n of sp.pins) pinSpot[n] ??= `${id}|${k}`; });
   ds.forEach(d => d.dock = id);
   docks[id] = { spots, sel: 0 };
   const delta = ids => { const a = ids.reduce((s, x) => s + X[x].added, 0), r = ids.reduce((s, x) => s + X[x].removed, 0);
     return `<span class="add">+${a}</span> <span class="del">−${r}</span>`; };
   const pinsOf = sp => sp.pins.map(n => PINS.find(p => p.n === n)).filter(Boolean);
-  return `<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}"><header><b>Key spots</b><span class="pos">1 of ${spots.length}</span>
+  const pinned = spots.filter(sp => sp.pins.length).length;
+  const sub = pinned ? `pinned first, most severe on top` : `no risks or decisions pinned ${where}`;
+  return `<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}"><header><b>Key spots</b><span class="pos">1 of ${spots.length}</span><span class="sub">${sub}</span>
       <span class="step"><button data-step="${esc(id)}|-1" title="Previous spot (←)" aria-label="Previous spot">‹</button><button data-step="${esc(id)}|1" title="Next spot (→)" aria-label="Next spot">›</button></span></header>
-    <div class="dock-in"><ol class="spots">${spots.map((sp, k) => `<li class="${k ? "" : "on"}" data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${
+    <div class="dock-in"><ol class="spots">${spots.map((sp, k) => `<li class="${[k ? "" : "on", pinned && k === pinned ? "plain1" : ""].join(" ").trim()}" data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${
       pinsOf(sp).map(p => pinBadge(p)).join("")}<span class="sl">${esc(sp.node)}</span><span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>
     <div>${spots.map((sp, k) => { const note = (Object.entries(sp.d.notes || {}).find(([l]) => l.trim().toLowerCase() === sp.node.trim().toLowerCase()) || [])[1];
-      // Why these lines: the pins on the node, by number and label; their text stays under the diagram.
-      const why = pinsOf(sp).map(p => `<div class="spin ${pinClass(p)}">${pinBadge(p)}<b>${tx(p.label)}</b></div>`).join("");
-      return `<div class="spot-pane" data-pane="${k}"${k ? " hidden" : ""}>${why}${note ? `<div class="snote prose">${md(note)}</div>` : ""}${sp.excerpts.map(excerptCard).join("")}</div>`; }).join("")}</div></div></aside>`;
+      // Why these lines: the pins on the node, by number, label and kind; their text stays under the diagram.
+      const pins = pinsOf(sp), why = pins.map(p => `<div class="spin ${pinClass(p)}">${pinBadge(p)}<b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span></div>`).join("");
+      const badge = x => PINS.find(p => p.n === (sp.badges || {})[x]);
+      return `<div class="spot-pane${pins.length ? " pinned " + pinClass(pins[0]) : ""}" data-pane="${k}"${k ? " hidden" : ""}>${why}${note ? `<div class="snote prose">${md(note)}</div>` : ""}${
+        sp.excerpts.map(x => excerptCard(x, badge(x))).join("")}</div>`; }).join("")}</div></div></aside>`;
 }
-function excerptCard(x) {
+function excerptCard(x, pin) {  // pin: the pin whose own lines these are
   const e = X[x], cmd = editorCommand(e.new_start || 1, `${M.repo}/${e.file}`);
   const tip = `${e.file}:${e.lines}` + (e.dedent ? ` · ${e.dedent} columns of shared indentation hidden` : "");
-  return `<div class="xc" data-x="${esc(x)}"><div class="xc-head"><span class="p" title="${esc(tip)}">${esc(e.file.split("/").pop())}<span>:${esc(e.lines)}</span></span>
+  return `<div class="xc${pin ? " badged " + pinClass(pin) : ""}" data-x="${esc(x)}"><div class="xc-head">${pin ? pinBadge(pin) : ""}<span class="p" title="${esc(tip)}">${esc(e.file.split("/").pop())}<span>:${esc(e.lines)}</span></span>
     <span class="delta"><span class="add">+${e.added}</span> <span class="del">−${e.removed}</span></span>
     <button data-hunk="${esc(e.of)}" title="Open the whole hunk this comes from">hunk ↗</button><button data-copy="${esc(cmd)}" title="${esc(cmd)}">nvim</button></div>
     <div class="hunk-body"></div></div>`;
 }
-function selectSpot(id, k, { scroll = false } = {}) {
+async function selectSpot(id, k, { scroll = false } = {}) {
   const dk = docks[id], el = $(`#dock-${CSS.escape(id)}`); if (!dk || !el) return;
+  if (scroll) await reveal(el);  // a top pin clicked at 30 s opens Deep on its code
   dk.sel = (k + dk.spots.length) % dk.spots.length;
   $$(".spots li", el).forEach((li, i) => li.classList.toggle("on", i === dk.sel));
   $$(".spot-pane", el).forEach((p, i) => { p.hidden = i !== dk.sel; if (i === dk.sel) drawIn(p); });
   $(".pos", el).textContent = `${dk.sel + 1} of ${dk.spots.length}`;
   markSelected(id);
-  if (scroll) { const r = el.getBoundingClientRect(); if (r.top < 0 || r.top > innerHeight - 120) el.scrollIntoView({ behavior: motion(), block: "nearest" }); }
+  if (scroll) { const r = el.getBoundingClientRect(); if (r.top < 0 || r.top > innerHeight - 200) el.scrollIntoView({ behavior: motion(), block: "nearest" }); }
 }
 function markSelected(id) {
   const dk = docks[id]; if (!dk) return;
@@ -1091,13 +1130,27 @@ async function cycleTheme() {
 mq.addEventListener("change", () => { if (theme === "auto") { applyTheme(); redrawHunks(); renderDiagrams(true); } });
 
 // --------------------------------------------------------------- code cards
-// Wide pictures (left-to-right flows, sequences) take the full width with the
-// dock under them; tall ones sit beside it so the code stays next to the node.
+// The dock sits beside the diagram so the picture and its code read together.
+// Wide pictures (left-to-right flows, sequences) start with it underneath;
+// once drawn, fitBoard measures the picture and settles the layout.
 const WIDE = /^\s*(?:sequenceDiagram|(?:flowchart|graph)\s+(?:LR|RL))/;
 function chapterBoard(c) {
-  const dock = dockBlock("ch-" + c.id, [c.diagram]), card = diagramCard(c.diagram, { caption: c.caption });
+  const dock = dockBlock("ch-" + c.id, [c.diagram], "in this chapter"), card = diagramCard(c.diagram, { caption: c.caption });
   return dock ? `<div class="board ${WIDE.test(c.diagram.mermaid) ? "stacked" : "split"}">${card}${dock}</div>` : card;
 }
+// Side by side only while the picture keeps at least MIN_SCALE of its full
+// size and the dock DOCK_MIN pixels; the picture column gets its full width
+// when there is room (and at least 40% of the board, so its caption and pins
+// stay readable), the dock the rest. Otherwise the dock goes underneath.
+const DOCK_MIN = 380, MIN_SCALE = 0.7, CANVAS_PAD = 26;
+function fitBoard(b) {
+  const svg = b && $(".diagram svg", b), vb = svg?.viewBox.baseVal; if (!vb?.width || !b.clientWidth) return;
+  const full = Math.min(vb.width, vb.width * Math.min(innerHeight * .82, 900) / vb.height);  // its size at full width
+  const room = b.clientWidth - 12 - DOCK_MIN, split = !narrow() && room >= full * MIN_SCALE + CANVAS_PAD;
+  b.classList.toggle("split", split); b.classList.toggle("stacked", !split);
+  b.style.setProperty("--dg-col", split ? Math.round(Math.min(room, Math.max(full + CANVAS_PAD, b.clientWidth * .4))) + "px" : "");
+}
+const fitBoards = () => $$(".board").forEach(fitBoard);
 // The full dump stays one quiet click away so nothing becomes unreachable.
 function allHunks(ids, notes) {
   if (!ids.length) return "";
@@ -1136,7 +1189,7 @@ function archBlock() {
   const a = S.architecture || {}, pins = [...(a.before?.pins || []), ...(a.after?.pins || [])];
   const cards = a.before ? diagramCard(a.before, { title: "Before", pins: false }) + diagramCard(a.after, { title: "After", pins: false })
                          : diagramCard(a.after, { pins: false });
-  const dock = dockBlock("arch", [a.before, a.after].filter(Boolean));
+  const dock = dockBlock("arch", [a.before, a.after].filter(Boolean), "on this picture");
   return `<div class="arch${a.before ? "" : " single"}">${cards}</div>${pins.length ? `<div class="card arch-pins"${pins.some(p => p.top) ? "" : ' data-tier="deep"'}>${pinList(pins)}</div>` : ""}
     ${dock ? `<div class="board stacked" data-tier="deep">${dock}</div>` : ""}`;
 }
@@ -1222,7 +1275,7 @@ document.addEventListener("click", e => {
   const t = e.target;
   if (t.closest("#modal .bar")) return;
   if (t.closest("#pop .x")) return closePop();
-  const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k); }
+  const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock") }); }
   const st = t.closest("[data-step]"); if (st) { const [d, k] = st.dataset.step.split("|"); return selectSpot(d, docks[d].sel + +k); }
   const sg = !t.closest("#pop") && t.closest("[data-spot]");
   if (sg && $(`#dock-${CSS.escape(sg.dataset.spot.split("|")[0])}`)?.offsetParent) {
@@ -1282,7 +1335,7 @@ document.addEventListener("keydown", e => {
 });
 addEventListener("scroll", () => { onScroll(); closePop(); }, { passive: true });
 let mapT = null;
-addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(drawMap, 120); $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
+addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => { drawMap(); fitBoards(); }, 120); $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
 
 (async () => {
   const missing = [["marked", "marked"], ["DOMPurify", "DOMPurify"], ["mermaid", "mermaid"], ["Diff2HtmlUI", "diff2html"]].filter(([g]) => typeof window[g] === "undefined").map(([, n]) => n);

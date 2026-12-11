@@ -13,7 +13,7 @@ Your primary objective is to make large, often agent-written PRs quick for a hum
 **The page has two zoom levels.** It opens at **30 s**; `z` (or `1`/`2`, or the toggle at the top) switches, and the choice is remembered per viewer.
 
 - **30 s** answers "what changed, is it safe, what do I do?" on one screen: the **verdict strip** (the call, the one-sentence **tagline**, the top pin numbers and the evidence tally), the **before/after architecture** with only its **top 1-2 pins** on it and listed under it, and a strip-sized **change map** colored by role.
-- **Deep** adds, and never restates: the verdict's `because`, every other pin, the full change map with its **bulk groups** (copied, generated, mechanical changes, one line each), the **chapters** (one diagram each, a caption of at most two sentences, its pins, and its **key spots**: the few changed lines behind each meaningful node, docked beside the diagram), the **Main risks** and **Main decisions** indexes, **Evidence** (checks, what was not verified, coverage) and the PR description.
+- **Deep** adds, and never restates: the verdict's `because`, every other pin, the full change map with its **bulk groups** (copied, generated, mechanical changes, one line each), the **chapters** (one diagram each, a caption of at most two sentences, its pins, and its **key spots**: the few changed lines behind each meaningful node, pinned ones first, docked beside the diagram), the **Main risks** and **Main decisions** indexes, **Evidence** (checks, what was not verified, coverage) and the PR description.
 
 The change map is a treemap `wb.py` computes from the diff: one box per file sized by changed lines, colored by role (logic, tests, docs, copied/generated, formatting-only) or by risk. Clicking a box, a pin number or anything else only Deep shows opens Deep.
 
@@ -27,7 +27,7 @@ The work splits cleanly:
 
 Code shown on the page always comes from git, never from your spec. Your job is the pictures and the pointers.
 
-**The diagram is the way into the code.** A node can name the handful of changed lines it stands for (`"code": {"Check the host": "server.py:L552-557"}`). `render` slices those lines out of the real diff, and the page docks them beside the chapter's diagram as **key spots**, ordered most severe pin first, with the first one open. Selecting a node, or stepping with `←`/`→`, shows its lines and highlights the node. A chapter's full diff is never shown by default: one quiet "All N hunks" link under the diagram keeps every hunk reachable.
+**The diagram is the way into the code.** A node can name the handful of changed lines it stands for (`"code": {"Check the host": "server.py:L552-557"}`), and a pin can name the lines behind its point (`"lines": [...]`). `render` slices those lines out of the real diff, and the page docks them beside the chapter's diagram as **key spots**, one per node. A spot whose node carries a pin leads with the pin's badge and color and shows the pin's own lines first; pinned spots come first, most severe first, and the first one is open. Selecting a node or a pin, or stepping with `←`/`→`, shows its lines and highlights the node. The dock stays beside tall pictures and moves under ones too wide to keep a readable size next to it. A chapter's full diff is never shown by default: one quiet "All N hunks" link under the diagram keeps every hunk reachable.
 
 Script: `wb.py` in this skill's directory (stdlib Python; uses `difft` and `chromium` when present).
 
@@ -119,12 +119,14 @@ DIAGRAM = {
     "top": true,                                      // 1-2 per page, architecture only: shown at 30 s
     "label": "≤8 words: the point",
     "text": "≤30 words (≤20 if top): consequence for the reader, and what to do",
-    "hunks": ["path#N"]                               // optional; defaults to the node's link
+    "hunks": ["path#N"],                              // optional; defaults to its lines' hunks, else the node's link
+    "lines": ["path:L18-24"]                          // optional: the lines behind the point, shown first in the
+                                                      // node's spot with the pin badge; [] = about a whole area
   }]
 }
 ```
 
-Line refs, `path:L18-24` or `path:L18`, number lines as in the new file (what the reader's editor shows) and must include at least one added or removed line; `render` exits 1 on one that names none. A range may span hunks; each piece becomes its own excerpt, with removals between kept lines included and shared indentation hidden. Code on the architecture picture shows only in Deep, in a dock under it.
+Line refs in `code` and pin `lines`, `path:L18-24` or `path:L18`, number lines as in the new file (what the reader's editor shows) and must include at least one added or removed line; `render` exits 1 on one that names none. A range may span hunks; each piece becomes its own excerpt, with removals between kept lines included and shared indentation hidden. Code on the architecture picture shows only in Deep, in a dock under it.
 
 Hunk refs: `path#N` (one hunk), `path#N-M` (inclusive range; every hunk must exist), `path` (all hunks in a file, including metadata hunks). They work in `hunks` lists, diagram `links`, pin `hunks`, bulk `hunks`, and markdown links of the form `[plain words](#hunk:path#N)`. `render` validates all of them.
 
@@ -152,7 +154,7 @@ Diagram rules:
 - **Architecture pair renders at half width, about 300px tall at 30 s.** Prefer `flowchart TD`, ≤8 nodes each, so it stays legible side by side.
 - **Status classes:** append `:::added`, `:::changed` or `:::removed` to flowchart, class and state nodes. The page colors them and shows a legend. Don't write your own `classDef`.
 - **Links, notes and pins key on the node's rendered text** (case-insensitive), so keep those labels on one line with no `<br/>`. `render --check` reports any label it can't find.
-- **Key spots are the code layer.** Give `code` to the 2-6 nodes a reviewer must read to trust the picture: every node carrying a risk, blocker, question or decision pin first, then the guard, the default, the wiring the caption relies on, and the test that proves it. Point at the lines that carry the point, about 3-20 changed lines per spot and never a whole file; `render` names a spot over 40 changed lines. A pin about an area rather than lines (such as "page code untested") gets `[]`. A node with code selects its spot instead of opening a popover, and its note shows above the lines.
+- **Key spots are the code layer.** Every risk, blocker, question and decision gets its code: put the lines that prove the pin in its `lines` (they lead the spot, badged), and give `code` to the 2-6 nodes a reviewer must read to trust the picture: the guard, the default, the wiring the caption relies on, and the test that proves it. Don't repeat a pin's lines in its node's `code`. Point at the lines that carry the point, about 3-20 changed lines per spot and never a whole file; `render` names a spot over 40 changed lines. A pin about an area rather than lines (such as "page code untested") gets `"lines": []`. A node with code selects its spot instead of opening a popover, and its note shows above the lines. A chapter with no pins still gets its spots, in spec order.
 - **Notes are the click-to-reveal layer.** Put mechanisms, edge cases and the "how" there, in plain words. A node with a note or pins opens a popover; a node with only a link jumps to code.
 - **Mermaid hygiene:** quote labels with punctuation (`A["foo(bar)"]`); don't use `end` as a node id.
 
@@ -197,7 +199,7 @@ wb.py render --out <out> --check
 ```
 
 - Exit 1 means invalid hunk refs, a line ref that names no changed line, a retired field, a missing diagram, a broken word budget, a restated fact, misplaced or missing top pins, malformed pins or evidence, or an inconsistent verdict. Fix the spec and re-run.
-- `code:` prints the changed lines each diagram shows by default against the chapter's total (`page 5 spots 30/1657`), names pins whose node has no `code`, and names spots over 40 changed lines. Treat these like word overruns: fix them before you finish.
+- `code:` prints per diagram its spots, the changed lines the first spot opens on, and the lines in all spots against the chapter's total (`page 5 spots, opens 5, 30/1657`); it names pins with no code (no `lines` and no `code` on their node) and spots over 40 changed lines. Treat these like word overruns: fix them before you finish.
 - `words:` over target and `plain language:` lines are not errors, but treat them like unexplained hunks: fix them before you finish.
 - The check expands all code cards and verifies diff rendering, every diagram, and every link, note and pin label.
 - Exit 2 means verification failed: rendering errors, node labels not found, unavailable page libraries, or no Chromium-based browser. Read the reported reason, fix it and re-run; a missing browser is not successful verification.

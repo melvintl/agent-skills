@@ -213,8 +213,8 @@ class KeySpotTests(unittest.TestCase):
         self.assertEqual(diagram["links"], {"Request": "app.py#2", "Check the guard": "app.py#1"})
         self.assertEqual(page["pins"][1]["hunks"], ["app.py#1"])  # pins follow the node's code
         self.assertEqual(page["spec"]["architecture"]["after"]["spots"], [])  # [] = no lines on purpose
-        self.assertIn("code: changed lines shown by default per diagram (spots, shown/in chapter): guard 2 spots 4/4", out)
-        self.assertNotIn("sits on a node with no code", out)
+        self.assertIn("in all spots/in chapter): guard 2 spots, opens 3, 4/4", out)
+        self.assertNotIn("has no code", out)
 
     def test_report_names_uncoded_pins_and_oversized_spots(self):
         hunks = [{"id": "big.py#1", "file": "big.py", "index": 1, "old_path": "big.py", "new_path": "big.py",
@@ -227,9 +227,76 @@ class KeySpotTests(unittest.TestCase):
         spec["chapters"][0]["hunks"] = ["big.py"]
         with tempfile.TemporaryDirectory() as tmp:
             _, _, out = render_spec(spec, fixture_data(tmp, hunks))
-        self.assertIn("code: pin 1 'Unsigned callers break' sits on a node with no code", out)
-        self.assertIn("code: pin 2 'Refused callers retry at once' sits on a node with no code", out)
+        self.assertIn("code: pin 1 'Unsigned callers break' has no code", out)
+        self.assertIn("code: pin 2 'Refused callers retry at once' has no code", out)
         self.assertIn("node 'Request' shows 50 changed lines", out)
+
+
+class PinLinesTests(unittest.TestCase):
+    """A pin can name its own lines; they join its node's key spot, first and
+    badged, or make one when the node names no code."""
+
+    def render(self, spec):
+        with tempfile.TemporaryDirectory() as tmp:
+            page, _, out = render_spec(spec, sliced_data(tmp))
+        return page, out
+
+    def test_pin_lines_make_a_spot_on_a_node_without_code(self):
+        spec = spotted_spec()
+        diagram = spec["chapters"][0]["diagram"]
+        diagram["code"] = {"Request": "app.py:L41"}
+        diagram["pins"][0]["lines"] = "app.py:L12-13"  # a string works like a one-item list
+        page, out = self.render(spec)
+        d = page["spec"]["chapters"][0]["diagram"]
+        self.assertEqual([(s["node"], s["pins"], s["excerpts"]) for s in d["spots"]],
+                         [("Check the guard", [2], ["app.py#1:L12-13"]), ("Request", [], ["app.py#2:L41-41"])])
+        self.assertEqual(d["spots"][0]["badges"], {"app.py#1:L12-13": 2})
+        self.assertEqual(page["pins"][1]["hunks"], ["app.py#1"])  # pins follow their own lines
+        self.assertEqual(d["links"]["Check the guard"], "app.py#1")
+        self.assertNotIn("has no code", out)
+
+    def test_pin_lines_come_before_the_node_code_without_repeats(self):
+        spec = spotted_spec()
+        diagram = spec["chapters"][0]["diagram"]
+        diagram["code"]["Check the guard"] = ["app.py:L12-13", "app.py:L41"]
+        diagram["pins"][0]["lines"] = ["app.py:L41"]
+        page, _ = self.render(spec)
+        [spot, _] = page["spec"]["chapters"][0]["diagram"]["spots"]
+        self.assertEqual(spot["excerpts"], ["app.py#2:L41-41", "app.py#1:L12-13"])
+        self.assertEqual(spot["badges"], {"app.py#2:L41-41": 2})
+
+    def test_spots_rank_by_their_most_severe_pin(self):
+        spec = spotted_spec()
+        diagram = spec["chapters"][0]["diagram"]
+        diagram["pins"].append({"node": "Request", "kind": "risk", "level": "medium", "label": "Retries pile up",
+                                "text": "A busy client can queue many refused calls.", "lines": ["app.py:L41"]})
+        spec["architecture"]["after"]["pins"][0]["level"] = "high"  # still the most severe, so still top
+        page, _ = self.render(spec)
+        spots = page["spec"]["chapters"][0]["diagram"]["spots"]
+        self.assertEqual([(s["node"], s["pins"]) for s in spots], [("Request", [3]), ("Check the guard", [2])])
+
+    def test_area_pins_need_no_lines(self):
+        spec = spotted_spec()
+        diagram = spec["chapters"][0]["diagram"]
+        diagram["code"] = {"Request": "app.py:L41"}
+        _, out = self.render(spec)
+        self.assertIn("code: pin 2 'Refused callers retry at once' has no code", out)
+        diagram["pins"][0]["lines"] = []
+        page, out = self.render(spec)
+        self.assertNotIn("has no code", out)
+        self.assertEqual([s["node"] for s in page["spec"]["chapters"][0]["diagram"]["spots"]], ["Request"])
+
+    def test_pin_lines_are_validated(self):
+        for lines in ("app.py#1", ["app.py"], [12], {"a": 1}):
+            with self.subTest(lines=lines):
+                spec = spotted_spec()
+                spec["chapters"][0]["diagram"]["pins"][0]["lines"] = lines
+                self.assertTrue(any("lines must be line refs" in e for e in wb.spec_errors(spec)))
+        for ref in ("app.py:L1-2", "missing.py:L3"):
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as tmp:
+                spec = spotted_spec()
+                spec["chapters"][0]["diagram"]["pins"][0]["lines"] = [ref]
+                rejects(self, spec, sliced_data(tmp))
 
 
 class EmbeddedDataTests(unittest.TestCase):
@@ -545,6 +612,29 @@ def template_parts(*names):
     return "\n".join(parts)
 
 
+PAGE_HARNESS = """
+const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
+const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
+const totalA = 0, totalR = 0, color = i => 'red';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+const md = esc, mdInline = esc, tx = esc, plain = s => String(s ?? ''), RISK = r => r;
+const hunkCard = id => `<div class="hunk">${id}</div>`;
+const main = {};
+const $ = () => main, $$ = () => [], linkInline = () => {};
+"""
+
+
+def page_html(restored):
+    """The page's main column, rendered by the template's own functions in node."""
+    functions = template_parts(
+        "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
+        "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
+        "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
+        "docks", "shellQuote", "editorCommand")
+    return subprocess.run(["node", "-e", PAGE_HARNESS + functions + "\nrenderMain(); console.log(main.innerHTML);",
+                           json.dumps(restored)], capture_output=True, text=True, check=True).stdout
+
+
 class PageTests(unittest.TestCase):
     def test_page_script_syntax(self):
         template = (HERE / "template.html").read_text()
@@ -576,23 +666,7 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
             spec = spec_fixture()
             spec["architecture"]["before"] = {"mermaid": 'flowchart LR\n  A["Old entry point"]'}
             restored, _, _ = render_spec(spec, fixture_data(tmp))
-        functions = template_parts(
-            "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
-            "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
-            "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
-            "docks", "shellQuote", "editorCommand")
-        harness = """
-const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
-const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
-const totalA = 0, totalR = 0, color = i => 'red';
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
-const md = esc, mdInline = esc, tx = esc, plain = s => String(s ?? ''), RISK = r => r;
-const hunkCard = id => `<div class="hunk">${id}</div>`;
-const main = {};
-const $ = () => main, $$ = () => [], linkInline = () => {};
-"""
-        html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
-                               json.dumps(restored)], capture_output=True, text=True, check=True).stdout
+        html = page_html(restored)
         order = ["ready to merge", "<header>Before", "<header>After", 'class="zoom-next" data-only="glance"',
                  '<div id="deep" data-tier="deep">', 'id="ch-guard"', 'id="risks"', 'id="decisions"', 'id="evidence"']
         positions = [html.lower().index(marker.lower()) for marker in order]
@@ -618,27 +692,11 @@ const $ = () => main, $$ = () => [], linkInline = () => {};
     def test_chapter_docks_its_key_spots_beside_the_diagram(self):
         with tempfile.TemporaryDirectory() as tmp:
             restored, _, _ = render_spec(spotted_spec(), sliced_data(tmp))
-        functions = template_parts(
-            "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
-            "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
-            "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
-            "docks", "shellQuote", "editorCommand")
-        harness = """
-const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
-const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
-const totalA = 0, totalR = 0, color = i => 'red';
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
-const md = esc, mdInline = esc, tx = esc, plain = s => String(s ?? ''), RISK = r => r;
-const hunkCard = id => `<div class="hunk">${id}</div>`;
-const main = {};
-const $ = () => main, $$ = () => [], linkInline = () => {};
-"""
-        html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
-                               json.dumps(restored)], capture_output=True, text=True, check=True).stdout
+        html = page_html(restored)
         chapter = html[html.index('id="ch-guard"'):html.index('id="risks"')]
         # A tall picture sits beside its dock; the dump stays behind one quiet link after both.
         order = ['<div class="board split">', '<div class="card diagram"', 'id="dock-ch-guard"',
-                 'data-spotsel="ch-guard|0"', 'data-spotsel="ch-guard|1"', 'data-pane="0"',
+                 'data-spotsel="ch-guard|0"><span class="sn">', 'data-spotsel="ch-guard|1"><span class="sn">', 'data-pane="0"',
                  'data-x="app.py#1:L12-13"', 'data-pane="1" hidden', 'data-x="app.py#2:L41-41"',
                  '<details class="code all">']
         positions = [chapter.index(marker) for marker in order]
@@ -649,14 +707,62 @@ const $ = () => main, $$ = () => [], linkInline = () => {};
         # The pane names the pin by number and label; its text stays said once, under the diagram.
         pin = spotted_spec()["chapters"][0]["diagram"]["pins"][0]
         self.assertEqual(chapter.count(pin["text"]), 1)
-        self.assertIn(f'<b>{pin["label"]}</b></div>', chapter[chapter.index('data-pane="0"'):])
-        self.assertIn("Refuses unsigned requests.", chapter[chapter.index('data-pane="0"'):])  # the node's note
+        pane = chapter[chapter.index('data-pane="0"'):chapter.index('data-pane="1"')]
+        self.assertIn(f'<b>{pin["label"]}</b><span class="k">low risk</span></div>', pane)
+        self.assertIn("Refuses unsigned requests.", pane)  # the node's note
+        # The pinned spot leads, colored by its pin; the plain one follows a hairline.
+        self.assertIn('<div class="spot-pane pinned pc-low" data-pane="0">', chapter)
+        self.assertIn('class="plain1" data-spotsel="ch-guard|1"', chapter)
+        self.assertIn("pinned first, most severe on top", chapter)
+        # The pin under the diagram opens its spot rather than the raw hunk.
+        self.assertIn('<li class="pc-low" data-tier="deep" data-spotsel="ch-guard|0" title="Show its code">', chapter)
         self.assertNotIn('id="dock-arch"', html)  # [] on the architecture: no dock there
-        # Wide pictures put the dock under the diagram instead.
+        # Wide pictures start with the dock under them; the page re-measures once drawn.
         restored["spec"]["chapters"][0]["diagram"]["mermaid"] = 'sequenceDiagram\n  A->>B: hi'
-        html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
-                               json.dumps(restored)], capture_output=True, text=True, check=True).stdout
-        self.assertIn('<div class="board stacked">', html)
+        self.assertIn('<div class="board stacked">', page_html(restored))
+
+    def test_fit_board_keeps_tall_pictures_beside_the_dock_and_stacks_wide_ones(self):
+        harness = """
+const innerHeight = 900, narrow = () => false;
+const board = (w, h) => { const svg = { viewBox: { baseVal: { width: w, height: h } } }, cls = new Set(), vars = {};
+  return { clientWidth: 1014, svg, cls, vars, classList: { toggle: (c, on) => on ? cls.add(c) : cls.delete(c) },
+           style: { setProperty: (k, v) => vars[k] = v } }; };
+const $ = (sel, b) => b.svg, $$ = () => [];
+"""
+        script = harness + template_parts("DOCK_MIN", "fitBoard") + """
+// PR-5's request guard (tall decision tree), inbox states (small) and page loop (wide flow)
+const out = [[972, 1086], [337, 422], [1206, 370]].map(([w, h]) => { const b = board(w, h); fitBoard(b);
+  return [[...b.cls].join(), b.vars["--dg-col"]]; });
+console.log(JSON.stringify(out));"""
+        got = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # 82% of a 900 px window caps the tree at 660 px wide; it keeps 622 of them, the dock the rest.
+        # A small picture still gets 40% of the board, so its caption and pins don't squeeze.
+        self.assertEqual(got, [["split", "622px"], ["split", "406px"], ["stacked", ""]])
+
+    def test_a_chapter_with_nothing_pinned_keeps_spec_order_and_says_so(self):
+        spec = spotted_spec()
+        spec["chapters"][0]["diagram"]["pins"] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(spec, sliced_data(tmp))
+        chapter = page_html(restored)
+        chapter = chapter[chapter.index('id="ch-guard"'):]
+        self.assertIn("no risks or decisions pinned in this chapter", chapter)
+        self.assertLess(chapter.index('data-x="app.py#2:L41-41"'), chapter.index('data-x="app.py#1:L12-13"'))
+        self.assertNotIn("plain1", chapter)
+        self.assertNotIn("spot-pane pinned", chapter)
+
+    def test_pin_lines_lead_their_spot_with_the_pin_badge(self):
+        spec = spotted_spec()
+        diagram = spec["chapters"][0]["diagram"]
+        diagram["pins"][0]["lines"] = ["app.py:L41"]
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(spec, sliced_data(tmp))
+        chapter = page_html(restored)
+        pane = chapter[chapter.index('data-pane="0"'):chapter.index('data-pane="1"')]
+        # The pin's own line first, badged and colored; the node's code after it, plain.
+        self.assertLess(pane.index('<div class="xc badged pc-low" data-x="app.py#2:L41-41">'),
+                        pane.index('<div class="xc" data-x="app.py#1:L12-13">'))
+        self.assertIn('<div class="xc-head"><span class="pin-n pc-low" data-pin="2"', pane)
 
 
 if __name__ == "__main__":

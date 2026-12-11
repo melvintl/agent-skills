@@ -10,9 +10,11 @@
   wb.py render [--out DIR] [--no-open] [--check] [--shot]
       Validate <out>/spec.json against hunks.json (every hunk must be explained,
       in a chapter or a bulk group, or flagged as noise; every reference must
-      exist; every text field must fit its word budget; the 30-second tier
-      keeps to its limit; no fact is written twice), compute the change map,
-      then write index.html and pr-description.md and open the page. --check
+      exist; every line ref must hold a changed line; every text field must
+      fit its word budget; the 30-second tier keeps to its limit; no fact is
+      written twice), slice each node's and pin's lines from the diff into key
+      spots, compute the change map, then write index.html and
+      pr-description.md and open the page. --check
       loads the page in headless Chromium and reports diagram/link errors;
       --shot also saves screenshot.png (30 s) and screenshot-deep.png.
 
@@ -487,8 +489,17 @@ def slice_lines(ref, by_id, by_file):
 
 
 def code_refs(value):
-    """A node's code: one line ref or a list of them ([] = deliberately none)."""
+    """A node's code or a pin's lines: one line ref or a list of them ([] = deliberately none)."""
     return [value] if isinstance(value, str) else value
+
+
+def line_refs_ok(value):
+    refs = code_refs(value)
+    return isinstance(refs, list) and all(isinstance(r, str) and LINES_RE.match(r) for r in refs)
+
+
+def changed(h):
+    return (h.get("added") or 0) + (h.get("removed") or 0)
 
 
 CODE_TERM = re.compile(r"(?<![`\w])(?:[a-z]+_[a-z_]+|[a-z]+[A-Z]\w*|\w+\(\))(?![`\w])")
@@ -685,9 +696,7 @@ def diagram_errors(where, d):
         if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
             errors.append(f"{where}: {key} must map node labels to text")
     code = d.get("code", {})
-    if not isinstance(code, dict) or not all(
-            isinstance(k, str) and isinstance(code_refs(v), list)
-            and all(isinstance(r, str) and LINES_RE.match(r) for r in code_refs(v)) for k, v in code.items()):
+    if not isinstance(code, dict) or not all(isinstance(k, str) and line_refs_ok(v) for k, v in code.items()):
         errors.append(f"{where}: code must map node labels to line refs like \"path:L18-24\" "
                       "(new-file line numbers), or [] for none")
     pins = d.get("pins", [])
@@ -711,6 +720,9 @@ def diagram_errors(where, d):
                 errors.append(f"{at}: {key} must be non-empty text")
         if not isinstance(p.get("hunks", []), list) or not all(isinstance(r, str) for r in p.get("hunks", [])):
             errors.append(f"{at}: hunks must be a list of strings")
+        if not line_refs_ok(p.get("lines", [])):
+            errors.append(f"{at}: lines must be line refs like [\"path:L18-24\"] (new-file line numbers), "
+                          "or [] for an area")
     return errors
 
 
@@ -816,45 +828,56 @@ def collect_pins(spec):
 
 
 def diagram_spots(d):
-    """The diagram's key spots: nodes with code, most severe pin first, then
-    in the order the spec lists them. The page docks the first one open."""
-    pins_on = {}
+    """The diagram's key spots: one per node with code or a pin with lines.
+    A spot shows its pins' lines first, badged with the pin, then the node's
+    own code. Pinned spots lead, most severe first; the rest keep spec order.
+    The page opens the first one."""
+    key = lambda label: label.strip().lower()
+    spots = {}
+    for node, ids in (d.get("excerpts") or {}).items():
+        spots.setdefault(key(node), {"node": node, "own": ids, "pins": []})
     for p in d.get("pins") or []:
-        pins_on.setdefault(p["node"].strip().lower(), []).append(p)
-    spots = []
-    for i, (node, ids) in enumerate((d.get("excerpts") or {}).items()):
+        spots.setdefault(key(p["node"]), {"node": p["node"], "own": [], "pins": []})["pins"].append(p)
+    out = []
+    for i, s in enumerate(spots.values()):
+        pins = sorted(s["pins"], key=pin_rank)
+        badged = {}  # excerpt -> the pin whose lines it shows
+        for p in pins:
+            for x in p.get("excerpts") or []:
+                badged.setdefault(x, p["n"])
+        ids = list(dict.fromkeys([*badged, *s["own"]]))
         if not ids:
             continue
-        pins = sorted(pins_on.get(node.strip().lower(), []), key=pin_rank)
-        spots.append({"node": node, "excerpts": ids, "pins": [p["n"] for p in pins],
-                      "rank": pin_rank(pins[0]) if pins else 6, "order": i})
-    spots.sort(key=lambda s: (s["rank"], s["order"]))
-    return spots
+        out.append({"node": s["node"], "excerpts": ids, "badges": badged, "pins": [p["n"] for p in pins],
+                    "rank": pin_rank(pins[0]) if pins else 6, "order": i})
+    out.sort(key=lambda s: (s["rank"], s["order"]))
+    return out
 
 
 def code_report(spec, by_id, excerpts):
-    """How much code each diagram shows by default, and pins left without any."""
-    changed = lambda h: h.get("added", 0) + h.get("removed", 0)
+    """How much code each diagram opens on and holds in its spots, and pins left without any."""
     rows, lines = [], []
     for where, d in spec_diagrams(spec):
         spots = d.get("spots") or []
-        shown = sum(changed(excerpts[x]) for s in spots for x in s["excerpts"])
+        size = lambda s: sum(changed(excerpts[x]) for x in s["excerpts"])
+        opens = f"opens {size(spots[0])}" if spots else "opens 0"
+        held = sum(size(s) for s in spots)
         ch = next((c for c in spec.get("chapters") or [] if c.get("diagram") is d), None)
         if ch is not None:
-            rows.append(f"{ch['id']} {len(spots)} spots {shown}/{sum(changed(by_id[h]) for h in ch['hunks'])}")
+            rows.append(f"{ch['id']} {len(spots)} spots, {opens}, {held}/{sum(changed(by_id[h]) for h in ch['hunks'])}")
         elif spots:
-            rows.append(f"{where.removeprefix('architecture.')} {len(spots)} spots {shown}")
+            rows.append(f"{where.removeprefix('architecture.')} {len(spots)} spots, {opens}, {held}")
         coded = {k.strip().lower() for k in d.get("code") or {}}
         for p in d.get("pins") or []:
-            if p["node"].strip().lower() not in coded:
-                lines.append(f"code: pin {p['n']} {p['label']!r} sits on a node with no code; give the node "
-                             f"\"code\" (path:L18-24), or [] if the pin concerns a whole area")
+            if "lines" not in p and p["node"].strip().lower() not in coded:
+                lines.append(f"code: pin {p['n']} {p['label']!r} has no code: its node names none and the pin "
+                             "has no \"lines\"; give it \"lines\" (path:L18-24), or [] if it concerns a whole area")
         for s in spots:
-            n = sum(changed(excerpts[x]) for x in s["excerpts"])
-            if n > SPOT_HINT:
-                lines.append(f"code: {where} node {s['node']!r} shows {n} changed lines; "
+            if size(s) > SPOT_HINT:
+                lines.append(f"code: {where} node {s['node']!r} shows {size(s)} changed lines; "
                              f"narrow it to the lines that carry the point (max {SPOT_HINT})")
-    return ["code: changed lines shown by default per diagram (spots, shown/in chapter): " + " · ".join(rows)] + lines
+    return ["code: changed lines per diagram (spots, lines the first spot opens on, "
+            "lines in all spots/in chapter): " + " · ".join(rows)] + lines
 
 
 def verdict_errors(spec, pins, unexplained):
@@ -976,6 +999,21 @@ def cmd_render(a):
         d["links"] = {k: (resolve(v, f"{where} link {k!r}") or [None])[0] for k, v in d.get("links", {}).items()}
         for p in d.get("pins", []):
             p["hunks"] = [h for r in p.get("hunks", []) for h in resolve(r, f"{where} pin {p['label']!r}")]
+            # A pin's own lines: shown first in its node's spot, badged with the pin.
+            if "lines" in p:
+                p["lines"] = code_refs(p["lines"])
+            p["excerpts"] = []
+            for ref in p.get("lines", []):
+                got = slice_lines(ref, by_id, by_file)
+                if got is None:
+                    errors.append(f"{where} pin {p['label']!r}: lines {ref!r} name no changed line in this diff "
+                                  "(line refs use new-file numbers and must include a + or - line)")
+                    continue
+                for x in got:
+                    excerpts[x["id"]] = x
+                    p["excerpts"].append(x["id"])
+            if not p["hunks"] and p["excerpts"]:
+                p["hunks"] = list(dict.fromkeys(excerpts[x]["of"] for x in p["excerpts"]))
         # A node's code: the few changed lines behind it, shown when it is selected.
         d["code"] = {k: code_refs(v) for k, v in d.get("code", {}).items()}
         d["excerpts"] = {}
@@ -990,9 +1028,11 @@ def cmd_render(a):
                 for x in got:
                     excerpts[x["id"]] = x
                     d["excerpts"][node].append(x["id"])
-            # The node's link defaults to the hunk its code comes from.
-            if d["excerpts"][node] and not any(k.strip().lower() == node.strip().lower() for k in d["links"]):
-                d["links"][node] = excerpts[d["excerpts"][node][0]]["of"]
+        # A node's link defaults to the hunk its code, or its pin's lines, come from.
+        sources = [*d["excerpts"].items(), *((p["node"], p["excerpts"]) for p in d.get("pins", []))]
+        for node, ids in sources:
+            if ids and not any(k.strip().lower() == node.strip().lower() for k in d["links"]):
+                d["links"][node] = excerpts[ids[0]]["of"]
 
     # [plain words](#hunk:REF) links inside any text field must resolve too
     def text_fields(value, where="spec"):
