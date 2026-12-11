@@ -127,6 +127,111 @@ def rejects(test, spec, data=None):
     test.assertEqual(result.exception.code, 1)
 
 
+def sliced_data(tmp):
+    """One file, two hunks: new lines 10-15 (one line replaced, one added) and 40-42."""
+    first = {"id": "app.py#1", "file": "app.py", "index": 1, "old_path": "app.py", "new_path": "app.py",
+             "old_start": 10, "new_start": 10, "added": 2, "removed": 1, "symbols": [], "noise": False,
+             "patch": " a\n b\n-old c\n+new c\n+added d\n e\n f"}
+    second = {**first, "id": "app.py#2", "index": 2, "old_start": 39, "new_start": 40, "added": 1, "removed": 0,
+              "patch": " x\n+y\n z"}
+    return fixture_data(tmp, hunks=[first, second], files=[{"path": "app.py", "old_path": "app.py", "status": "modified",
+                                                         "binary": False, "added": 3, "removed": 1,
+                                                         "hunks": ["app.py#1", "app.py#2"]}])
+
+
+def spotted_spec():
+    """The fixture with chapter code: the pinned node and one plain node have lines."""
+    spec = spec_fixture()
+    spec["architecture"]["after"]["links"] = {"New guard": "app.py#2"}
+    spec["architecture"]["after"]["code"] = {"New guard": []}
+    spec["chapters"][0]["hunks"] = ["app.py"]
+    diagram = spec["chapters"][0]["diagram"]
+    diagram["mermaid"] = 'flowchart TD\n  R["Request"] --> G["Check the guard"]'
+    diagram["links"] = {}
+    diagram["code"] = {"Request": "app.py:L41", "Check the guard": ["app.py:L12-13"]}
+    return spec
+
+
+class KeySpotTests(unittest.TestCase):
+    """Each meaningful node names its few changed lines; render slices them
+    from the diff and the page docks them beside the diagram."""
+
+    def setUp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = sliced_data(tmp)
+        self.by_id = {h["id"]: h for h in data["hunks"]}
+        self.by_file = {"app.py": ["app.py#1", "app.py#2"]}
+
+    def test_a_range_keeps_its_lines_and_the_removals_between_them(self):
+        [x] = wb.slice_lines("app.py:L12-13", self.by_id, self.by_file)
+        self.assertEqual(x["patch"], "-old c\n+new c\n+added d")
+        self.assertEqual(x["header"], "@@ -12,1 +12,2 @@")
+        self.assertEqual((x["of"], x["lines"], x["added"], x["removed"]), ("app.py#1", "L12-13", 2, 1))
+
+    def test_a_range_across_hunks_gives_one_excerpt_each(self):
+        got = wb.slice_lines("app.py:L10-45", self.by_id, self.by_file)
+        self.assertEqual([x["of"] for x in got], ["app.py#1", "app.py#2"])
+        self.assertEqual(got[1]["patch"], " x\n+y\n z")
+        self.assertEqual(got[1]["lines"], "L40-42")
+
+    def test_shared_indentation_is_hidden(self):
+        h = {**self.by_id["app.py#1"], "patch": "         if ok:\n-            old()\n+            new()\n\\ No newline at end of file"}
+        [x] = wb.slice_lines("app.py:L10-11", {"app.py#1": h}, {"app.py": ["app.py#1"]})
+        self.assertEqual(x["patch"], " if ok:\n-    old()\n+    new()\n\\ No newline at end of file")
+        self.assertEqual(x["dedent"], 8)
+
+    def test_ranges_without_a_changed_line_are_refused(self):
+        for ref in ("app.py:L10-11", "app.py:L100", "other.py:L12", "app.py:L13-12", "app.py:L0", "app.py#1"):
+            with self.subTest(ref=ref):
+                self.assertIsNone(wb.slice_lines(ref, self.by_id, self.by_file))
+
+    def test_code_maps_are_validated(self):
+        for code in ({"Check the guard": "app.py#1"}, {"Check the guard": 12}, {"Check the guard": ["app.py"]},
+                     ["app.py:L12"]):
+            with self.subTest(code=code):
+                spec = spotted_spec()
+                spec["chapters"][0]["diagram"]["code"] = code
+                self.assertTrue(any("code must map" in e for e in wb.spec_errors(spec)))
+        self.assertEqual(wb.spec_errors(spotted_spec()), [])
+
+    def test_a_bad_line_ref_is_rejected(self):
+        for ref in ("app.py:L1-2", "app.py:L14-15", "missing.py:L3"):
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory() as tmp:
+                spec = spotted_spec()
+                spec["chapters"][0]["diagram"]["code"]["Check the guard"] = ref
+                rejects(self, spec, sliced_data(tmp))
+
+    def test_spots_put_the_most_severe_pin_first_and_default_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            page, _, out = render_spec(spotted_spec(), sliced_data(tmp))
+        diagram = page["spec"]["chapters"][0]["diagram"]
+        # "Request" comes first in the spec, but the pinned node leads.
+        self.assertEqual([(s["node"], s["pins"]) for s in diagram["spots"]],
+                         [("Check the guard", [2]), ("Request", [])])
+        self.assertEqual(diagram["spots"][0]["excerpts"], ["app.py#1:L12-13"])
+        self.assertEqual(page["excerpts"]["app.py#2:L41-41"]["patch"], "+y")
+        self.assertEqual(diagram["links"], {"Request": "app.py#2", "Check the guard": "app.py#1"})
+        self.assertEqual(page["pins"][1]["hunks"], ["app.py#1"])  # pins follow the node's code
+        self.assertEqual(page["spec"]["architecture"]["after"]["spots"], [])  # [] = no lines on purpose
+        self.assertIn("code: changed lines shown by default per diagram (spots, shown/in chapter): guard 2 spots 4/4", out)
+        self.assertNotIn("sits on a node with no code", out)
+
+    def test_report_names_uncoded_pins_and_oversized_spots(self):
+        hunks = [{"id": "big.py#1", "file": "big.py", "index": 1, "old_path": "big.py", "new_path": "big.py",
+                  "old_start": 0, "new_start": 1, "added": 50, "removed": 0, "symbols": [], "noise": False,
+                  "patch": "\n".join(f"+line {i}" for i in range(50))}]
+        spec = spec_fixture()
+        spec["architecture"]["after"]["links"] = {}
+        spec["chapters"][0]["diagram"]["links"] = {}
+        spec["chapters"][0]["diagram"]["code"] = {"Request": "big.py:L1-50"}
+        spec["chapters"][0]["hunks"] = ["big.py"]
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, out = render_spec(spec, fixture_data(tmp, hunks))
+        self.assertIn("code: pin 1 'Unsigned callers break' sits on a node with no code", out)
+        self.assertIn("code: pin 2 'Refused callers retry at once' sits on a node with no code", out)
+        self.assertIn("node 'Request' shows 50 changed lines", out)
+
+
 class EmbeddedDataTests(unittest.TestCase):
     def test_script_tokens_are_escaped_and_round_trip(self):
         attack = '<!-- <script> </script><script>alert("bad")</script> & 日本語'
@@ -474,9 +579,10 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         functions = template_parts(
             "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
             "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
-            "STATUS_LEGEND", "diagramN", "diagrams")
+            "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
+            "docks", "shellQuote", "editorCommand")
         harness = """
-const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks;
+const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
 const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
 const totalA = 0, totalR = 0, color = i => 'red';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
@@ -504,8 +610,53 @@ const $ = () => main, $$ = () => [], linkInline = () => {};
         self.assertIn('<p class="why" data-tier="deep">' + spec["verdict"]["because"], html)
         self.assertIn("+1 more in Deep", html)
         self.assertIn("External integration behavior was not exercised.", html)
-        self.assertIn('<details class="code">', html)  # code stays collapsed
-        self.assertNotIn('<details class="code" open', html)
+        # No chapter dumps its hunks: one quiet link keeps them reachable.
+        self.assertIn('<details class="code all"><summary>All 1 hunk in this chapter', html)
+        self.assertNotIn('<details class="code all" open', html)
+        self.assertNotIn('class="card dock"', html)  # no node names code, so no dock
+
+    def test_chapter_docks_its_key_spots_beside_the_diagram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(spotted_spec(), sliced_data(tmp))
+        functions = template_parts(
+            "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
+            "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
+            "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
+            "docks", "shellQuote", "editorCommand")
+        harness = """
+const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
+const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
+const totalA = 0, totalR = 0, color = i => 'red';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+const md = esc, mdInline = esc, tx = esc, plain = s => String(s ?? ''), RISK = r => r;
+const hunkCard = id => `<div class="hunk">${id}</div>`;
+const main = {};
+const $ = () => main, $$ = () => [], linkInline = () => {};
+"""
+        html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
+                               json.dumps(restored)], capture_output=True, text=True, check=True).stdout
+        chapter = html[html.index('id="ch-guard"'):html.index('id="risks"')]
+        # A tall picture sits beside its dock; the dump stays behind one quiet link after both.
+        order = ['<div class="board split">', '<div class="card diagram"', 'id="dock-ch-guard"',
+                 'data-spotsel="ch-guard|0"', 'data-spotsel="ch-guard|1"', 'data-pane="0"',
+                 'data-x="app.py#1:L12-13"', 'data-pane="1" hidden', 'data-x="app.py#2:L41-41"',
+                 '<details class="code all">']
+        positions = [chapter.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('<span class="pos">1 of 2</span>', chapter)
+        self.assertIn('app.py<span>:L12-13</span>', chapter)
+        self.assertIn('data-hunk="app.py#1" title="Open the whole hunk', chapter)
+        # The pane names the pin by number and label; its text stays said once, under the diagram.
+        pin = spotted_spec()["chapters"][0]["diagram"]["pins"][0]
+        self.assertEqual(chapter.count(pin["text"]), 1)
+        self.assertIn(f'<b>{pin["label"]}</b></div>', chapter[chapter.index('data-pane="0"'):])
+        self.assertIn("Refuses unsigned requests.", chapter[chapter.index('data-pane="0"'):])  # the node's note
+        self.assertNotIn('id="dock-arch"', html)  # [] on the architecture: no dock there
+        # Wide pictures put the dock under the diagram instead.
+        restored["spec"]["chapters"][0]["diagram"]["mermaid"] = 'sequenceDiagram\n  A->>B: hi'
+        html = subprocess.run(["node", "-e", harness + functions + "\nrenderMain(); console.log(main.innerHTML);",
+                               json.dumps(restored)], capture_output=True, text=True, check=True).stdout
+        self.assertIn('<div class="board stacked">', html)
 
 
 if __name__ == "__main__":

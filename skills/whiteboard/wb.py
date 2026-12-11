@@ -426,6 +426,71 @@ def expand_ref(ref, by_id, by_file):
     return None
 
 
+# Code a node shows when selected: `path:L18-24` or `path:L18`, numbered as in
+# the new file (what the reader's editor shows). render slices it from the diff.
+LINES_RE = re.compile(r"^(?P<path>.+):L(?P<a>\d+)(?:-(?P<b>\d+))?$", re.S)
+SPOT_HINT = 40  # changed lines; a spot showing more than this isn't an excerpt
+
+
+def slice_lines(ref, by_id, by_file):
+    """`path:L18-24` -> one excerpt per hunk the range touches: the hunk's lines
+    inside the range, with the removals that sit between them. Each excerpt is
+    a valid hunk of its own. None if the reference is malformed or names no
+    changed line."""
+    m = LINES_RE.match(ref)
+    if not m or m["path"] not in by_file:
+        return None
+    a = int(m["a"]); b = int(m["b"] or a)
+    if a < 1 or b < a:
+        return None
+    excerpts = []
+    for hid in by_file[m["path"]]:
+        h = by_id[hid]
+        if h.get("type") == "metadata":
+            continue
+        o, n, kept, first, keep = h["old_start"], h["new_start"], [], None, False
+        for line in h["patch"].split("\n"):
+            tag = line[:1]
+            if tag == "\\":  # "No newline at end of file" follows the line it qualifies
+                if keep:
+                    kept.append(line)
+                continue
+            keep = a <= n <= b  # a removal sits just before new line n
+            if keep:
+                kept.append(line)
+                first = first or (o, n)
+            if tag in (" ", "-"):
+                o += 1
+            if tag in (" ", "+"):
+                n += 1
+        if not any(l[:1] in "+-" for l in kept):
+            continue
+        old_len = sum(1 for l in kept if l[:1] in " -")
+        new_len = sum(1 for l in kept if l[:1] in " +")
+        old_start = first[0] if old_len else max(first[0] - 1, 0)
+        new_start = first[1] if new_len else max(first[1] - 1, 0)
+        last = new_start + max(new_len, 1) - 1
+        # Excerpts sit in a narrow dock: drop the indentation every line shares.
+        indents = [re.match(r"[ \t]*", l[1:]).group() for l in kept if l[:1] != "\\" and l[1:].strip()]
+        cut = len(os.path.commonprefix(indents)) if indents else 0
+        kept = [l if l[:1] == "\\" else l[:1] + l[1 + cut:] for l in kept]
+        excerpts.append({
+            **{k: h[k] for k in ("file", "old_path", "new_path", "symbols", "noise")},
+            "id": f"{hid}:L{a}-{b}", "of": hid, "ref": ref, "dedent": cut,
+            "lines": f"L{new_start}" + (f"-{last}" if last > new_start else ""),
+            "header": f"@@ -{old_start},{old_len} +{new_start},{new_len} @@",
+            "old_start": old_start, "new_start": new_start,
+            "added": sum(1 for l in kept if l[:1] == "+"), "removed": sum(1 for l in kept if l[:1] == "-"),
+            "patch": "\n".join(kept),
+        })
+    return excerpts or None
+
+
+def code_refs(value):
+    """A node's code: one line ref or a list of them ([] = deliberately none)."""
+    return [value] if isinstance(value, str) else value
+
+
 CODE_TERM = re.compile(r"(?<![`\w])(?:[a-z]+_[a-z_]+|[a-z]+[A-Z]\w*|\w+\(\))(?![`\w])")
 JARGON_LIMIT = 5  # code terms per 100 words in visible text
 
@@ -619,6 +684,12 @@ def diagram_errors(where, d):
         value = d.get(key, {})
         if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
             errors.append(f"{where}: {key} must map node labels to text")
+    code = d.get("code", {})
+    if not isinstance(code, dict) or not all(
+            isinstance(k, str) and isinstance(code_refs(v), list)
+            and all(isinstance(r, str) and LINES_RE.match(r) for r in code_refs(v)) for k, v in code.items()):
+        errors.append(f"{where}: code must map node labels to line refs like \"path:L18-24\" "
+                      "(new-file line numbers), or [] for none")
     pins = d.get("pins", [])
     if not isinstance(pins, list):
         return errors + [f"{where}: pins must be a list"]
@@ -744,6 +815,48 @@ def collect_pins(spec):
     return pins
 
 
+def diagram_spots(d):
+    """The diagram's key spots: nodes with code, most severe pin first, then
+    in the order the spec lists them. The page docks the first one open."""
+    pins_on = {}
+    for p in d.get("pins") or []:
+        pins_on.setdefault(p["node"].strip().lower(), []).append(p)
+    spots = []
+    for i, (node, ids) in enumerate((d.get("excerpts") or {}).items()):
+        if not ids:
+            continue
+        pins = sorted(pins_on.get(node.strip().lower(), []), key=pin_rank)
+        spots.append({"node": node, "excerpts": ids, "pins": [p["n"] for p in pins],
+                      "rank": pin_rank(pins[0]) if pins else 6, "order": i})
+    spots.sort(key=lambda s: (s["rank"], s["order"]))
+    return spots
+
+
+def code_report(spec, by_id, excerpts):
+    """How much code each diagram shows by default, and pins left without any."""
+    changed = lambda h: h.get("added", 0) + h.get("removed", 0)
+    rows, lines = [], []
+    for where, d in spec_diagrams(spec):
+        spots = d.get("spots") or []
+        shown = sum(changed(excerpts[x]) for s in spots for x in s["excerpts"])
+        ch = next((c for c in spec.get("chapters") or [] if c.get("diagram") is d), None)
+        if ch is not None:
+            rows.append(f"{ch['id']} {len(spots)} spots {shown}/{sum(changed(by_id[h]) for h in ch['hunks'])}")
+        elif spots:
+            rows.append(f"{where.removeprefix('architecture.')} {len(spots)} spots {shown}")
+        coded = {k.strip().lower() for k in d.get("code") or {}}
+        for p in d.get("pins") or []:
+            if p["node"].strip().lower() not in coded:
+                lines.append(f"code: pin {p['n']} {p['label']!r} sits on a node with no code; give the node "
+                             f"\"code\" (path:L18-24), or [] if the pin concerns a whole area")
+        for s in spots:
+            n = sum(changed(excerpts[x]) for x in s["excerpts"])
+            if n > SPOT_HINT:
+                lines.append(f"code: {where} node {s['node']!r} shows {n} changed lines; "
+                             f"narrow it to the lines that carry the point (max {SPOT_HINT})")
+    return ["code: changed lines shown by default per diagram (spots, shown/in chapter): " + " · ".join(rows)] + lines
+
+
 def verdict_errors(spec, pins, unexplained):
     call = spec["verdict"]["call"]
     blockers = [p for p in pins if p["kind"] == "blocker"]
@@ -843,7 +956,7 @@ def cmd_render(a):
     by_file = {}
     for h in data["hunks"]:
         by_file.setdefault(h["file"], []).append(h["id"])
-    covered = set()
+    covered, excerpts = set(), {}
 
     def resolve(ref, where):
         ids = expand_ref(ref, by_id, by_file)
@@ -863,6 +976,23 @@ def cmd_render(a):
         d["links"] = {k: (resolve(v, f"{where} link {k!r}") or [None])[0] for k, v in d.get("links", {}).items()}
         for p in d.get("pins", []):
             p["hunks"] = [h for r in p.get("hunks", []) for h in resolve(r, f"{where} pin {p['label']!r}")]
+        # A node's code: the few changed lines behind it, shown when it is selected.
+        d["code"] = {k: code_refs(v) for k, v in d.get("code", {}).items()}
+        d["excerpts"] = {}
+        for node, refs in d["code"].items():
+            d["excerpts"][node] = []
+            for ref in refs:
+                got = slice_lines(ref, by_id, by_file)
+                if got is None:
+                    errors.append(f"{where} code {node!r}: {ref!r} names no changed line in this diff "
+                                  "(line refs use new-file numbers and must include a + or - line)")
+                    continue
+                for x in got:
+                    excerpts[x["id"]] = x
+                    d["excerpts"][node].append(x["id"])
+            # The node's link defaults to the hunk its code comes from.
+            if d["excerpts"][node] and not any(k.strip().lower() == node.strip().lower() for k in d["links"]):
+                d["links"][node] = excerpts[d["excerpts"][node][0]]["of"]
 
     # [plain words](#hunk:REF) links inside any text field must resolve too
     def text_fields(value, where="spec"):
@@ -881,13 +1011,15 @@ def cmd_render(a):
     noise = [h["id"] for h in data["hunks"] if h["noise"] and h["id"] not in covered]
     unexplained = [h["id"] for h in data["hunks"] if not h["noise"] and h["id"] not in covered]
     pins = collect_pins(spec)
+    for _, d in spec_diagrams(spec):
+        d["spots"] = diagram_spots(d)
     errors.extend(verdict_errors(spec, pins, unexplained))
     if errors:
         fail(errors)
 
     counts = word_count(spec)
     page = {"meta": data["meta"], "files": data["files"], "hunks": by_id, "spec": spec,
-            "noise": noise, "unexplained": unexplained, "pins": pins,
+            "noise": noise, "unexplained": unexplained, "pins": pins, "excerpts": excerpts,
             "tiers": {"30s": counts["30s"], "deep": counts["deep"]},
             "map": change_map(data, spec, pins, set(unexplained))}
     template = (HERE / "template.html").read_text()
@@ -912,6 +1044,8 @@ def cmd_render(a):
     for where, n, count in plain_language_report(spec):
         print(f"plain language: {where} has {n} code terms per 100 words (aim for 5 or fewer; "
               f"say it in everyday words and let the node link reach the code)")
+    for line in code_report(spec, by_id, excerpts):
+        print(line)
     in_bulk = sum(len(b["hunks"]) for b in spec.get("bulk", []))
     print(f"coverage: {len(covered)}/{len(data['hunks'])} hunks explained ({in_bulk} as bulk), "
           f"{len(noise)} structurally unchanged, {len(unexplained)} unexplained (accounting, not correctness)")
