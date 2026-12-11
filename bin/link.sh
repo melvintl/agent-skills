@@ -26,6 +26,7 @@ SHARED_SKILLS="$HOME/.agents/skills"
 # when its file exists. Adding a command is one line here.
 COMMANDS=(
   "screenshot-inbox|screenshot-inbox/screenshot_inbox.py"
+  "vite-annotate|screenshot-inbox/annotate/vite-annotate.mjs"
 )
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 

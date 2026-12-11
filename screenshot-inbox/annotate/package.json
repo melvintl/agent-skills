@@ -1,0 +1,17 @@
+{
+  "name": "claude-annotate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Annotate a running Vite + React app and send the notes to Screenshot Inbox",
+  "type": "module",
+  "exports": {
+    "./vite": "./vite.mjs"
+  },
+  "bin": {
+    "vite-annotate": "./vite-annotate.mjs"
+  },
+  "files": ["vite.mjs", "vite-annotate.mjs"],
+  "engines": {
+    "node": ">=18"
+  }
+}
