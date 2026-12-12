@@ -154,7 +154,7 @@ def spotted_spec():
 
 class KeySpotTests(unittest.TestCase):
     """Each meaningful node names its few changed lines; render slices them
-    from the diff and the page docks them beside the diagram."""
+    from the diff and the page opens them in a drawer from the diagram."""
 
     def setUp(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -629,7 +629,7 @@ def page_html(restored):
     functions = template_parts(
         "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
         "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
-        "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "WIDE", "dockBlock", "excerptCard",
+        "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "dockBlock", "excerptCard",
         "docks", "shellQuote", "editorCommand")
     return subprocess.run(["node", "-e", PAGE_HARNESS + functions + "\nrenderMain(); console.log(main.innerHTML);",
                            json.dumps(restored)], capture_output=True, text=True, check=True).stdout
@@ -689,14 +689,17 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         self.assertNotIn('<details class="code all" open', html)
         self.assertNotIn('class="card dock"', html)  # no node names code, so no dock
 
-    def test_chapter_docks_its_key_spots_beside_the_diagram(self):
+    def test_chapter_puts_its_key_spots_in_a_drawer_under_chips(self):
         with tempfile.TemporaryDirectory() as tmp:
             restored, _, _ = render_spec(spotted_spec(), sliced_data(tmp))
         html = page_html(restored)
         chapter = html[html.index('id="ch-guard"'):html.index('id="risks"')]
-        # A tall picture sits beside its dock; the dump stays behind one quiet link after both.
-        order = ['<div class="board split">', '<div class="card diagram"', 'id="dock-ch-guard"',
-                 'data-spotsel="ch-guard|0"><span class="sn">', 'data-spotsel="ch-guard|1"><span class="sn">', 'data-pane="0"',
+        # The picture keeps the board; chips name its spots, then the shut drawer holds their
+        # lines; the dump stays behind one quiet link after all of it.
+        order = ['<div class="board">', '<div class="card diagram"', '<ol class="chips">',
+                 '<li data-spotsel="ch-guard|0"><span class="sn">1</span>', '<li data-spotsel="ch-guard|1"><span class="sn">2</span>',
+                 'id="dock-ch-guard"', 'data-shut title="Close (Esc)"',
+                 'class="on" data-spotsel="ch-guard|0"><span class="sn">', 'class="plain1" data-spotsel="ch-guard|1"><span class="sn">', 'data-pane="0"',
                  'data-x="app.py#1:L12-13"', 'data-pane="1" hidden', 'data-x="app.py#2:L41-41"',
                  '<details class="code all">']
         positions = [chapter.index(marker) for marker in order]
@@ -717,27 +720,7 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         # The pin under the diagram opens its spot rather than the raw hunk.
         self.assertIn('<li class="pc-low" data-tier="deep" data-spotsel="ch-guard|0" title="Show its code">', chapter)
         self.assertNotIn('id="dock-arch"', html)  # [] on the architecture: no dock there
-        # Wide pictures start with the dock under them; the page re-measures once drawn.
-        restored["spec"]["chapters"][0]["diagram"]["mermaid"] = 'sequenceDiagram\n  A->>B: hi'
-        self.assertIn('<div class="board stacked">', page_html(restored))
-
-    def test_fit_board_keeps_tall_pictures_beside_the_dock_and_stacks_wide_ones(self):
-        harness = """
-const innerHeight = 900, narrow = () => false;
-const board = (w, h) => { const svg = { viewBox: { baseVal: { width: w, height: h } } }, cls = new Set(), vars = {};
-  return { clientWidth: 1014, svg, cls, vars, classList: { toggle: (c, on) => on ? cls.add(c) : cls.delete(c) },
-           style: { setProperty: (k, v) => vars[k] = v } }; };
-const $ = (sel, b) => b.svg, $$ = () => [];
-"""
-        script = harness + template_parts("DOCK_MIN", "fitBoard") + """
-// PR-5's request guard (tall decision tree), inbox states (small) and page loop (wide flow)
-const out = [[972, 1086], [337, 422], [1206, 370]].map(([w, h]) => { const b = board(w, h); fitBoard(b);
-  return [[...b.cls].join(), b.vars["--dg-col"]]; });
-console.log(JSON.stringify(out));"""
-        got = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-        # 82% of a 900 px window caps the tree at 660 px wide; it keeps 622 of them, the dock the rest.
-        # A small picture still gets 40% of the board, so its caption and pins don't squeeze.
-        self.assertEqual(got, [["split", "622px"], ["split", "406px"], ["stacked", ""]])
+        self.assertNotIn("split", chapter)  # no side-by-side layout to measure, wide or tall
 
     def test_a_chapter_with_nothing_pinned_keeps_spec_order_and_says_so(self):
         spec = spotted_spec()
