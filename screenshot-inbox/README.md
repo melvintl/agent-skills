@@ -38,6 +38,15 @@ tunnel.
   agent's message, plan mode), its versions and whether it waits for you.
   A card opens the plan's [review page](#review-a-plan).
 
+The Feedback, Whiteboard and Plans tabs have the same two filter rows as
+Agent Screenshots: search and time (Any by default) with a status beside them,
+then the project and its worktrees as chips (a whiteboard report's branches).
+The status is whether a batch has open pins, questions or every pin done; a
+report's verdict; or whether a plan waits for you, has changes requested or is
+approved. A section's pill filters to it. Each tab remembers its filters in the
+browser; the waiting counts and the Plans tab's dot ignore them, and **Clear**
+still clears everything.
+
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
 dependencies either. The agent side is the
@@ -394,6 +403,9 @@ lists every pin.
 
 In the Whiteboard tab, arrows move and `↵` opens the report in a new tab; in
 the Plans tab, `↵` opens the plan's review page.
+
+Feedback, Whiteboard and Plans also have the filter keys of Agent Screenshots:
+`/`, `1`–`6` and `esc`.
 
 `Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
 

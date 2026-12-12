@@ -1573,6 +1573,15 @@ class PageScriptTest(unittest.TestCase):
             r = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
 
+    def test_each_tab_but_the_inbox_has_the_filter_rows(self):
+        for tab in ("agent", "feedback", "whiteboard", "plans"):
+            self.assertIn(f"filterBar('{tab}', {{", si.PAGE)
+        # Each has a panel for when the filters hide everything, besides its "none yet" one.
+        for panel in ("a-empty", "f-nomatch", "wb-nomatch", "pl-nomatch"):
+            self.assertIn(f'id="{panel}" hidden', si.PAGE)
+        # Agent Screenshots keeps the localStorage keys it always used.
+        self.assertIn("const pre = tab === 'agent' ? '' : tab + '.'", si.PAGE)
+
 
 if __name__ == "__main__":
     unittest.main()
