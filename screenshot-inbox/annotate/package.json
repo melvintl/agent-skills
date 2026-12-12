@@ -1,5 +1,5 @@
 {
-  "name": "claude-annotate",
+  "name": "inbox-annotate",
   "version": "0.1.0",
   "private": true,
   "description": "Annotate a running Vite + React app and send the notes to Screenshot Inbox",

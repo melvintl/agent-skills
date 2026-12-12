@@ -1,7 +1,7 @@
 /* annotate.js: annotate a running web app and send the notes to Screenshot
  * Inbox, for a coding agent to act on.
  *
- * Served by `screenshot-inbox` at /annotate.js. The claude-annotate Vite
+ * Served by `screenshot-inbox` at /annotate.js. The inbox-annotate Vite
  * plugin adds it to the app's page; a bookmarklet can add it to any page.
  *
  *   Alt+A        open or close the toolbar
@@ -22,11 +22,11 @@
   'use strict';
 
   // A bookmarklet run a second time toggles the toolbar instead.
-  if (window.__claudeAnnotate) { window.__claudeAnnotate.toggle(); return; }
+  if (window.__inboxAnnotate) { window.__inboxAnnotate.toggle(); return; }
 
   const SCRIPT = document.currentScript;
   const INBOX = SCRIPT && SCRIPT.src ? new URL(SCRIPT.src).origin : 'http://localhost:8877';
-  const CTX = window.__CLAUDE_ANNOTATE__ || null;   // set by the Vite plugin
+  const CTX = window.__INBOX_ANNOTATE__ || null;   // set by the Vite plugin
   const ATTR = (CTX && CTX.attr) || 'data-src';
   const WRITE = {'X-Screenshot-Inbox': '1'};
   const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -35,11 +35,11 @@
     html2canvas: 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js',
   };
   const CAPTURES = [['auto', 'Auto: tab capture, else page render'], ['tab', 'Tab capture only'], ['dom', 'Page render only'], ['none', 'No screenshot']];
-  const DRAFT_KEY = 'claude-annotate:draft:' + location.pathname;
+  const DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
 
   const prefs = {
-    get(k, d) { try { const v = localStorage.getItem('claude-annotate:' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-    set(k, v) { try { localStorage.setItem('claude-annotate:' + k, JSON.stringify(v)); } catch {} },
+    get(k, d) { try { const v = localStorage.getItem('inbox-annotate:' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem('inbox-annotate:' + k, JSON.stringify(v)); } catch {} },
   };
 
   const S = {
@@ -62,7 +62,7 @@
 
   /* ------------------------------------------------------------ the DOM */
 
-  const host = document.createElement('claude-annotate');
+  const host = document.createElement('inbox-annotate');
   const root = host.attachShadow({mode: 'open'});
   root.innerHTML = `<style>${css()}</style>
 <canvas class="ink"></canvas>
@@ -1283,7 +1283,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 
   /* -------------------------------------------------------------- boot */
 
-  window.__claudeAnnotate = {toggle: () => setOpen(!S.open), open: () => setOpen(true), close: () => setOpen(false), state: S};
+  window.__inboxAnnotate = {toggle: () => setOpen(!S.open), open: () => setOpen(true), close: () => setOpen(false), state: S};
   document.documentElement.append(host);
   sizeInk();
   const restored = restore();

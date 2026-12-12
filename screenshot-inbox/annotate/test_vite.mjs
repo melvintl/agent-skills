@@ -1,4 +1,4 @@
-// Tests for the claude-annotate Vite plugin and vite-annotate. Node's own
+// Tests for the inbox-annotate Vite plugin and vite-annotate. Node's own
 // test runner, no dependencies: node --test screenshot-inbox/annotate/
 
 import assert from 'node:assert/strict';
@@ -27,14 +27,14 @@ test('the inbox URL comes from the option, then the environment', () => {
 test('dev only, and the JSX dev runtime of app code goes through the shim', () => {
   const [p] = resolved(annotate());
   assert.equal(p.apply, 'serve');
-  assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, {}), '\0claude-annotate:react/jsx-dev-runtime');
-  assert.equal(p.resolveId('@emotion/react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, {}), '\0claude-annotate:@emotion/react/jsx-dev-runtime');
+  assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, {}), '\0inbox-annotate:react/jsx-dev-runtime');
+  assert.equal(p.resolveId('@emotion/react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, {}), '\0inbox-annotate:@emotion/react/jsx-dev-runtime');
   assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/node_modules/lib/index.js`, {}), null);
-  assert.equal(p.resolveId('react/jsx-dev-runtime', '\0claude-annotate:react/jsx-dev-runtime', {}), null);
+  assert.equal(p.resolveId('react/jsx-dev-runtime', '\0inbox-annotate:react/jsx-dev-runtime', {}), null);
   assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, { ssr: true }), null);
   assert.equal(p.resolveId('react/jsx-runtime', `${ROOT}/src/App.tsx`, {}), null);
   assert.equal(p.resolveId('react', `${ROOT}/src/App.tsx`, {}), null);
-  assert.match(p.load('\0claude-annotate:react/jsx-dev-runtime'), /from "react\/jsx-dev-runtime"/);
+  assert.match(p.load('\0inbox-annotate:react/jsx-dev-runtime'), /from "react\/jsx-dev-runtime"/);
   assert.equal(p.load(`${ROOT}/src/App.tsx`), null);
 });
 
@@ -96,7 +96,7 @@ test('only the first of two plugin instances acts', () => {
 test('index.html gets the context and the overlay script', () => {
   const [p] = resolved(annotate({ inbox: 'http://localhost:8899' }));
   const [ctx, script] = p.transformIndexHtml();
-  assert.match(ctx.children, /^window\.__CLAUDE_ANNOTATE__ = \{"attr":"data-src","root":"\/home\/me\/app"/);
+  assert.match(ctx.children, /^window\.__INBOX_ANNOTATE__ = \{"attr":"data-src","root":"\/home\/me\/app"/);
   assert.deepEqual(script.attrs, { src: 'http://localhost:8899/annotate.js', defer: true });
   assert.equal(script.injectTo, 'body');
 });

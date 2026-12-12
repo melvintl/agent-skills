@@ -104,11 +104,11 @@ It runs the project's own Vite with its own `vite.config` and adds the plugin.
 **Or add the plugin to `vite.config`**, for a repo where you want it always:
 
 ```sh
-npm i -D ~/agent-skills/screenshot-inbox/annotate     # package claude-annotate
+npm i -D ~/agent-skills/screenshot-inbox/annotate     # package inbox-annotate
 ```
 
 ```ts
-import annotate from 'claude-annotate/vite'
+import annotate from 'inbox-annotate/vite'
 export default defineConfig({ plugins: [react(), annotate()] })
 ```
 

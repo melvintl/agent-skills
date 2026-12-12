@@ -620,7 +620,7 @@ class ServerTest(unittest.TestCase):
         r, data = self.request("GET", "/annotate.js", write=False)
         self.assertEqual(r.status, 200)
         self.assertTrue(r.getheader("Content-Type").startswith("text/javascript"))
-        self.assertIn(b"__claudeAnnotate", data)
+        self.assertIn(b"__inboxAnnotate", data)
         r, data = self.request("GET", "/annotate.js", headers={"If-None-Match": r.getheader("ETag")}, write=False)
         self.assertEqual((r.status, data), (304, b""))
 

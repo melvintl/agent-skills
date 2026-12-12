@@ -2008,7 +2008,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
   </section>
   <section class="view off" id="v-feedback">
     <div id="fgrid"></div>
-    <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>claude-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
+    <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
   </section>
 </main>
 <div class="viewer off" id="viewer">

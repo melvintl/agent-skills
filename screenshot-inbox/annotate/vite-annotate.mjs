@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// vite-annotate: run a project's Vite dev server with the claude-annotate
+// vite-annotate: run a project's Vite dev server with the inbox-annotate
 // plugin added, without touching the project. Run it where you would run
 // `vite`; it uses the project's own Vite and its vite.config.
 //
@@ -16,7 +16,7 @@ import annotate from './vite.mjs';
 const USAGE = `usage: vite-annotate [root] [options]
 
 Runs the Vite dev server of the project in the current directory (or root)
-with the claude-annotate plugin added. Alt+A in the page opens the overlay.
+with the inbox-annotate plugin added. Alt+A in the page opens the overlay.
 
 options (as for \`vite\`):
   --port N            port
@@ -120,7 +120,7 @@ async function main(argv) {
   });
   await server.listen();
   server.printUrls();
-  server.config.logger.info(`  ➜  Annotate: press Alt+A in the page (vite ${vite.version} + claude-annotate)`);
+  server.config.logger.info(`  ➜  Annotate: press Alt+A in the page (vite ${vite.version} + inbox-annotate)`);
   server.bindCLIShortcuts?.({ print: true });
 }
 

@@ -1,7 +1,7 @@
-// claude-annotate/vite: a dev-only Vite plugin that lets you annotate the
+// inbox-annotate/vite: a dev-only Vite plugin that lets you annotate the
 // running app and send the notes to Screenshot Inbox.
 //
-//   import annotate from 'claude-annotate/vite'
+//   import annotate from 'inbox-annotate/vite'
 //   export default defineConfig({ plugins: [react(), annotate()] })
 //
 // It does two things, and only under `vite` (dev), never in a build:
@@ -22,8 +22,8 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
-const NAME = 'claude-annotate';
-const PREFIX = '\0claude-annotate:';
+const NAME = 'inbox-annotate';
+const PREFIX = '\0inbox-annotate:';
 // react/jsx-dev-runtime, and the same for other JSX import sources such as
 // @emotion/react/jsx-dev-runtime.
 const RUNTIME = /(^|\/)jsx-dev-runtime$/;
@@ -153,7 +153,7 @@ export default function annotate(options = {}) {
       return [
         {
           tag: 'script',
-          children: `window.__CLAUDE_ANNOTATE__ = ${JSON.stringify(ctx).replace(/</g, '\\u003c')};`,
+          children: `window.__INBOX_ANNOTATE__ = ${JSON.stringify(ctx).replace(/</g, '\\u003c')};`,
           injectTo: 'head',
         },
         { tag: 'script', attrs: { src: `${inbox}/annotate.js`, defer: true }, injectTo: 'body' },
