@@ -30,6 +30,7 @@ Layout of the data directory:
   feedback/.next                          the next batch's number
   plans/P<n>/plan.json + v<k>.md          a plan under review: its source, versions,
                                           and the user's decision and notes per version
+  plans/P<n>/thumb-v<k>.png               a picture's thumbnail for its card, drawn by the plan page
   plans/.next                             the next plan's number
   .thumbs/<id>                            thumbnails, made by the browser
 
@@ -730,6 +731,8 @@ def post_review(folder: Path, body: dict) -> tuple[int, dict]:
 PLAN_RE = re.compile(r"P([1-9][0-9]{0,5})")
 MAX_PLAN = 1024 * 1024
 MAX_PLAN_NOTES = 200
+MAX_PLAN_THUMB = 200 * 1024  # a plan picture's thumbnail for its card, drawn by the plan page
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PLAN_SOURCES = ("file", "message", "plan-mode")
 NOTE_KINDS = ("comment", "remove", "answer", "general")
 PLAN_DECISIONS = ("changes", "approved")
@@ -781,6 +784,362 @@ def plan_hook_waiting(plan: dict) -> bool:
     return hook.get("v") == len(plan.get("versions") or []) and _pid_alive(hook.get("pid"))
 
 
+# A plan can carry its picture: a ```whiteboard block of JSON at the end of
+# its markdown, in the shape of a whiteboard spec (see the screenshot-inbox
+# skill). The page draws it in the browser. Publishing only runs cheap checks
+# (it parses, pins sit on real nodes, one `git grep` for the symbols), and
+# every problem is a warning shown on the page; the text is always published.
+SPEC_FENCE = re.compile(r"^```whiteboard[ \t]*\r?\n(.*?)^```[ \t]*$", re.M | re.S)
+SPEC_CHANGES = ("added", "changed", "removed")
+SPEC_PIN_KINDS = ("risk", "question", "decision")
+MAX_SPEC_WARNINGS = 30
+# The name a line defines, for the symbol check: `def x`, `class X`, `x = …`.
+SPEC_DEF = re.compile(r"(?:def|class|function|func|fn|const|let|var|type|interface|struct|enum)\s+([A-Za-z_$][\w$]*)|^([A-Za-z_$][\w$]*)\s*=")
+# Words in a Mermaid source that are syntax, not node ids.
+MERMAID_WORDS = {"flowchart", "graph", "td", "tb", "bt", "lr", "rl", "subgraph", "end", "classdef", "class", "style",
+                 "click", "linkstyle", "direction", "statediagram", "statediagram-v2", "state", "note", "as", "of",
+                 "left", "right", "over", "sequencediagram", "participant", "actor", "alt", "else", "opt", "loop",
+                 "par", "and", "rect", "critical", "break", "autonumber", "activate", "deactivate"}
+_FLOW_NODE = re.compile(r"(?<![\w-])([A-Za-z_][\w-]*)\s*(?:\(\[|\[\[|\[\(|\(\(|\{\{|\[|\(|\{|>)"
+                        r"\s*\"?([^\"\]\)\}\n|]*?)\"?\s*(?:\]\)|\]\]|\)\]|\)\)|\}\}|\]|\)|\})")
+
+
+def plan_split(text: str) -> tuple[str, str | None]:
+    """(the markdown without its whiteboard block, the last block's JSON or None)."""
+    blocks = list(SPEC_FENCE.finditer(text))
+    if not blocks:
+        return text, None
+    m = blocks[-1]
+    return (text[:m.start()] + text[m.end():]).rstrip() + "\n", m[1]
+
+
+def mermaid_nodes(src: str) -> dict[str, str]:
+    """id -> label for the nodes a Mermaid diagram draws: flowchart nodes,
+    states and sequence participants. A bare id is its own label."""
+    src = str(src or "")
+    head = (src.strip().split("\n", 1)[0].strip().split() or [""])[0].lower()
+    out: dict[str, str] = {}
+    if head == "sequencediagram":
+        for m in re.finditer(r"^\s*(?:participant|actor)\s+([\w-]+)(?:\s+as\s+(.+?))?\s*$", src, re.M):
+            out[m[1]] = (m[2] or m[1]).strip()
+        return out
+    if head.startswith("statediagram"):
+        for m in re.finditer(r'^\s*state\s+"([^"]+)"\s+as\s+([\w-]+)', src, re.M):
+            out[m[2]] = m[1]
+        for m in re.finditer(r"^\s*(\[\*\]|[\w-]+)\s*-->\s*(\[\*\]|[\w-]+)", src, re.M):
+            for s in (m[1], m[2]):
+                if s != "[*]":
+                    out.setdefault(s, s)
+        return out
+    body = re.sub(r"\|[^|\n]*\|", " ", src.split("\n", 1)[1] if "\n" in src else "")  # edge labels
+    body = re.sub(r"-[-.]\s+[^-\n>]+?\s+-?[-.]+>", " --> ", body)  # A -- text --> B
+    for m in _FLOW_NODE.finditer(body):
+        if m[1].lower() not in MERMAID_WORDS:
+            out.setdefault(m[1], m[2].strip() or m[1])
+    for line in body.splitlines():
+        line = re.sub(r":::[\w-]+", "", line.split("%%", 1)[0]).strip()
+        if not line or line.split()[0].lower() in ("classdef", "class", "style", "click", "linkstyle", "subgraph", "direction"):
+            continue
+        for tok in re.findall(r"(?<![\w\"\[\(\{>-])([A-Za-z_][\w-]*)(?![\w\[\(\{>\"-])", _FLOW_NODE.sub(r"\1", line)):
+            if tok.lower() not in MERMAID_WORDS:
+                out.setdefault(tok, tok)
+    return out
+
+
+def _spec_diagrams(spec: dict) -> list[tuple[str, dict]]:
+    """(key, diagram) for every diagram in a plan spec: before, after, step:<id>."""
+    arch = spec.get("architecture") if isinstance(spec.get("architecture"), dict) else {}
+    out = [(k, arch[k]) for k in ("before", "after") if isinstance(arch.get(k), dict)]
+    for i, step in enumerate(spec.get("steps") or []):
+        if isinstance(step, dict) and isinstance(step.get("diagram"), dict):
+            out.append((f"step:{step.get('id') or i + 1}", step["diagram"]))
+    return out
+
+
+def _find_node(nodes: dict[str, str], ref: str) -> str | None:
+    """The id of the node a pin or note names, by its label or its id."""
+    key = " ".join(str(ref or "").split()).lower()
+    for nid, label in nodes.items():
+        if key in (nid.lower(), " ".join(label.split()).lower()):
+            return nid
+    return None
+
+
+def _ref_file(ref) -> tuple[str, str, bool]:
+    """(path, symbol, new) for a planned ref: "path", "path::symbol",
+    "path:120" or "+path::symbol" (+ marks something the plan adds)."""
+    ref = str(ref or "").strip()
+    new = ref.startswith("+")
+    path, _, sym = ref.lstrip("+").partition("::")
+    path = re.sub(r":L?\d+(?:-\d+)?$", "", path)
+    return path.strip(), re.sub(r":L?\d+(?:-\d+)?$", "", sym).strip(), new
+
+
+def open_questions(body: str) -> list[str]:
+    """The items listed under a heading that names questions, in order: what
+    the page gives an answer box, and what a question pin's `ask` counts."""
+    out, inq = [], False
+    for line in body.splitlines():
+        h = re.match(r"\s{0,3}#{1,6}\s+(.*)", line)
+        if h:
+            inq = "question" in h[1].lower()
+            continue
+        m = re.match(r"\s{0,3}(?:[-*+]|\d+[.)])\s+(.*)", line)
+        if inq and m:
+            out.append(m[1].strip())
+    return out
+
+
+def plan_spec(text: str) -> tuple[dict | None, list[str]]:
+    """The plan's whiteboard block parsed, and what is wrong with it. Checks
+    nothing outside the text, so the page can run it on every read."""
+    body, src = plan_split(text)
+    if src is None:
+        return None, []
+    try:
+        spec = json.loads(src)
+    except ValueError as e:
+        return None, [f"The whiteboard block is not valid JSON ({e}); the plan shows as text only."]
+    if not isinstance(spec, dict):
+        return None, ["The whiteboard block must be a JSON object; the plan shows as text only."]
+    arch = spec.get("architecture")
+    if not (isinstance(arch, dict) and isinstance(arch.get("after"), dict) and str(arch["after"].get("mermaid") or "").strip()):
+        return None, ["The whiteboard block has no architecture.after diagram; the plan shows as text only."]
+    warnings: list[str] = []
+    if len(SPEC_FENCE.findall(text)) > 1:
+        warnings.append("The plan has more than one whiteboard block; only the last one is drawn.")
+    questions = open_questions(body)
+    headings = {" ".join(m[1].split()).lower() for m in re.finditer(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", body, re.M)}
+    seen_pins: set[str] = set()
+    refs: list[tuple[str, str]] = []
+
+    def check_pins(where: str, pins, nodes: dict | None):
+        for p in pins if isinstance(pins, list) else []:
+            if isinstance(p, str) and nodes is None:
+                refs.append((where, p))  # a step listing a pin drawn on a diagram
+                continue
+            if not isinstance(p, dict):
+                warnings.append(f"{where}: a pin is not an object")
+                continue
+            name = p.get("label") or p.get("id") or "?"
+            if p.get("kind") not in SPEC_PIN_KINDS:
+                warnings.append(f"{where}: pin “{name}” has kind {p.get('kind')!r}; use risk, question or decision")
+            if nodes is not None and p.get("node") and not _find_node(nodes, p["node"]):
+                warnings.append(f"{where}: pin “{name}” is on “{p['node']}”, which is not a node in that diagram")
+            if p.get("id"):
+                if p["id"] in seen_pins:
+                    warnings.append(f"{where}: two pins have the id {p['id']!r}")
+                seen_pins.add(p["id"])
+            if p.get("kind") == "question" and "ask" in p and not (type(p["ask"]) is int and 1 <= p["ask"] <= len(questions)):
+                warnings.append(f"{where}: question “{name}” has ask {p['ask']!r}, but the plan lists "
+                                f"{len(questions)} open question{'s' if len(questions) != 1 else ''}")
+
+    for key, d in _spec_diagrams(spec):
+        if not str(d.get("mermaid") or "").strip():
+            warnings.append(f"{key}: the diagram has no mermaid source")
+            continue
+        nodes = mermaid_nodes(d["mermaid"])
+        for field in ("notes", "code"):
+            for label in (d.get(field) or {}) if isinstance(d.get(field), dict) else {}:
+                if not _find_node(nodes, label):
+                    warnings.append(f"{key}: {field} for “{label}”, which is not a node in that diagram")
+        check_pins(key, d.get("pins"), nodes)
+    for i, step in enumerate(spec.get("steps") or []):
+        if not isinstance(step, dict):
+            warnings.append(f"step {i + 1} is not an object")
+            continue
+        check_pins(f"step:{step.get('id') or i + 1}", step.get("pins"), None)
+        sec = " ".join(str(step.get("section") or "").split()).lower()
+        if sec and sec not in headings:
+            warnings.append(f"step:{step.get('id') or i + 1}: section “{step['section']}” is not a heading in the plan")
+    for where, pid in refs:
+        if pid not in seen_pins:
+            warnings.append(f"{where}: lists pin {pid!r}, which no diagram or step defines")
+    for f in spec.get("files") or []:
+        if not (isinstance(f, dict) and f.get("path")):
+            warnings.append("files: every entry needs a path")
+        elif f.get("change", "changed") not in SPEC_CHANGES:
+            warnings.append(f"files: {f['path']} has change {f.get('change')!r}; use added, changed or removed")
+    return spec, warnings[:MAX_SPEC_WARNINGS]
+
+
+def plan_targets(spec: dict) -> dict[str, dict]:
+    """path -> {"change", "role", "symbols": {name: change}, "listed"} for
+    every file the spec names: its files list, and every step's touches and
+    node's code refs. A file only ever named with + is new; `listed` says the
+    files list gave its change explicitly."""
+    out: dict[str, dict] = {}
+    for f in spec.get("files") or []:
+        if isinstance(f, dict) and f.get("path"):
+            path, _, plus = _ref_file(f["path"])
+            t = out.setdefault(path, {"change": "changed", "role": "", "symbols": {}, "listed": True})
+            t["change"] = f.get("change") if f.get("change") in SPEC_CHANGES else "added" if plus else "changed"
+            t["role"] = str(f.get("role") or "")
+            for sym, ch in (f.get("symbols") or {}).items() if isinstance(f.get("symbols"), dict) else []:
+                t["symbols"][str(sym)] = ch if ch in SPEC_CHANGES else "changed"
+    refs = [r for s in spec.get("steps") or [] if isinstance(s, dict) for r in s.get("touches") or []]
+    refs += [r for _, d in _spec_diagrams(spec) if isinstance(d.get("code"), dict)
+             for v in d["code"].values() for r in (v if isinstance(v, list) else [v])]
+    for ref in refs:
+        path, sym, new = _ref_file(ref)
+        if not path:
+            continue
+        t = out.setdefault(path, {"change": "added" if new else "changed", "role": "", "symbols": {}, "listed": False})
+        if not t["listed"] and not new:
+            t["change"] = "changed"
+        if sym:
+            t["symbols"].setdefault(sym, "added" if new else "changed")
+    return out
+
+
+def plan_footprint(spec: dict) -> list[dict]:
+    """The files the plan touches, each with how many steps touch it: a
+    count of the plan's own steps, not a guess at the size of the work."""
+    targets = plan_targets(spec)
+    steps: dict[str, set] = {p: set() for p in targets}
+    for i, s in enumerate(spec.get("steps") or []):
+        if not isinstance(s, dict):
+            continue
+        refs = list(s.get("touches") or [])
+        code = (s.get("diagram") or {}).get("code") if isinstance(s.get("diagram"), dict) else None
+        if isinstance(code, dict):
+            refs += [r for v in code.values() for r in (v if isinstance(v, list) else [v])]
+        for ref in refs:
+            path = _ref_file(ref)[0]
+            if path:
+                steps.setdefault(path, set()).add(i)
+    def role(path: str, given: str) -> str:
+        if given in ("logic", "tests", "docs"):
+            return given
+        name = path.rsplit("/", 1)[-1].lower()
+        if re.search(r"(^test_|_test\.|\.test\.|\.spec\.|^tests?/|/tests?/)", name) or "/test" in path.lower():
+            return "tests"
+        return "docs" if name.endswith((".md", ".rst", ".txt")) else "logic"
+    rows = [{"path": p, "change": targets.get(p, {}).get("change", "changed"), "role": role(p, targets.get(p, {}).get("role", "")),
+             "steps": len(s), "symbols": len(targets.get(p, {}).get("symbols", {}))} for p, s in steps.items()]
+    return sorted(rows, key=lambda r: (-r["steps"], r["path"]))
+
+
+def plan_spec_checks(spec: dict, checkout: Path) -> tuple[list[str], dict[str, int]]:
+    """Warnings about the files and symbols a spec names, checked against the
+    checkout, and the line each existing symbol is defined on ("path::name").
+    One `git grep` for all symbols; nothing else runs."""
+    warnings, lines = [], {}
+    targets = plan_targets(spec)
+    for path, f in targets.items():
+        exists = (checkout / path).exists()
+        if f["change"] == "added" and exists:
+            if f["listed"] or not f["symbols"]:  # +file.py::new_function in a file that exists is fine
+                warnings.append(f"files: {path} is marked new, but it already exists")
+        elif f["change"] != "added" and not exists:
+            warnings.append(f"files: {path} does not exist in {checkout.name}; mark a new file with + or change \"added\"")
+    wanted = {(p, s): ch for p, f in targets.items() if (checkout / p).is_file() for s, ch in f["symbols"].items()
+              if re.fullmatch(r"[A-Za-z_$][\w$]*", s)}
+    if wanted:
+        names = "|".join(sorted({s for _, s in wanted}))
+        try:
+            r = subprocess.run(["git", "grep", "-n", "-w", "-E", "--untracked",
+                                "-e", rf"(def|class|function|func|fn|const|let|var|type|interface|struct|enum)[[:space:]]+({names})",
+                                "-e", rf"^({names})[[:space:]]*=", "--", *sorted({p for p, _ in wanted})],
+                               cwd=checkout, capture_output=True, text=True, timeout=10)
+            out = r.stdout if r.returncode in (0, 1) else None
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        if out is None:
+            warnings.append("symbols: not checked (git grep failed in the checkout)")
+        else:
+            for line in out.splitlines():
+                m = re.match(r"(.+?):(\d+):(.*)", line)
+                if not m:
+                    continue
+                d = SPEC_DEF.search(m[3])
+                name = d and (d[1] or d[2])
+                if name and (m[1], name) in wanted:
+                    lines.setdefault(f"{m[1]}::{name}", int(m[2]))
+            for (p, s), ch in sorted(wanted.items()):
+                found = f"{p}::{s}" in lines
+                if ch == "added" and found:
+                    warnings.append(f"symbols: {s} is marked new, but {p}:{lines[f'{p}::{s}']} already defines it")
+                elif ch != "added" and not found:
+                    warnings.append(f"symbols: {s} is not defined in {p}; mark a new one with + or \"added\"")
+    return warnings[:MAX_SPEC_WARNINGS], lines
+
+
+def plan_spec_diff(old: dict | None, new: dict | None) -> dict:
+    """What changed in the picture between two versions. Nodes match by label,
+    and a node that kept its id under a new label is renamed, not dropped and
+    added. Pins match by id (else label); an answered question turns into a
+    decision with the same id."""
+    out = {"diagrams": {}, "pins": {}}
+    if not (old and new):
+        return out
+    before, after = dict(_spec_diagrams(old)), dict(_spec_diagrams(new))
+    for key in after.keys() | before.keys():
+        a, b = before.get(key), after.get(key)
+        if not (a and b):
+            out["diagrams"][key] = {"added": [], "removed": [], "changed": [], "renamed": {}, "new": bool(b), "dropped": bool(a)}
+            continue
+        na, nb = mermaid_nodes(a.get("mermaid")), mermaid_nodes(b.get("mermaid"))
+        la = {" ".join(v.split()).lower(): k for k, v in na.items()}
+        lb = {" ".join(v.split()).lower(): k for k, v in nb.items()}
+        gone = [k for lab, k in la.items() if lab not in lb]
+        came = [k for lab, k in lb.items() if lab not in la]
+        renamed = {k: na[k] for k in came if k in gone}  # same id, new label
+        notes_a, notes_b = a.get("notes") or {}, b.get("notes") or {}
+        note = lambda notes, nodes, nid: next((str(v) for k, v in notes.items() if _find_node(nodes, k) == nid), "") if isinstance(notes, dict) else ""
+        cls = lambda src, nid: (re.search(rf"(?<![\w-]){re.escape(nid)}(?:\s*[\[\(\{{>]+[^\]\)\}}\n]*[\]\)\}}]+)?:::([\w-]+)", src or "") or [None, ""])[1]
+        changed = [nb[k] for lab, k in lb.items() if lab in la and (
+            note(notes_a, na, la[lab]) != note(notes_b, nb, k) or cls(a.get("mermaid"), la[lab]) != cls(b.get("mermaid"), k))]
+        out["diagrams"][key] = {
+            "added": [nb[k] for k in came if k not in renamed],
+            "removed": [{"id": k, "label": na[k]} for k in gone if k not in renamed],
+            "changed": changed + [nb[k] for k in renamed], "renamed": {nb[k]: was for k, was in renamed.items()},
+            "redrawn": " ".join(str(a.get("mermaid")).split()) != " ".join(str(b.get("mermaid")).split()),
+        }
+
+    def pins(spec):
+        got = {}
+        for key, d in _spec_diagrams(spec):
+            for p in d.get("pins") or []:
+                if isinstance(p, dict):
+                    got[str(p.get("id") or p.get("label") or "")] = p
+        for s in spec.get("steps") or []:
+            for p in (s.get("pins") or []) if isinstance(s, dict) else []:
+                if isinstance(p, dict):
+                    got[str(p.get("id") or p.get("label") or "")] = p
+        return got
+    pa, pb = pins(old), pins(new)
+    rank = {"low": 1, "medium": 2, "high": 3}
+    for pid in pa.keys() | pb.keys():
+        a, b = pa.get(pid), pb.get(pid)
+        if not a:
+            out["pins"][pid] = "new"
+        elif not b:
+            out["pins"][pid] = "dropped"
+        elif a.get("kind") == "question" and b.get("kind") != "question":
+            out["pins"][pid] = "answered"
+        elif a.get("level") and b.get("level") and a["level"] != b["level"]:
+            out["pins"][pid] = f"{a['level']} → {b['level']}" if rank.get(b["level"], 0) < rank.get(a["level"], 0) else f"raised to {b['level']}"
+        elif (a.get("label"), a.get("text"), a.get("node")) != (b.get("label"), b.get("text"), b.get("node")):
+            out["pins"][pid] = "changed"
+    return out
+
+
+def _clean_anchor(raw) -> dict | None:
+    """What a note on the picture is about: a node, a pin or a question."""
+    if not isinstance(raw, dict) or raw.get("type") not in ("node", "pin", "question"):
+        return None
+    keep = {"node": ("diagram", "id", "label"), "pin": ("pin", "label"), "question": ("pin", "ask", "label")}[raw["type"]]
+    out = {"type": raw["type"]}
+    for k in keep:
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, str) and v.strip():
+            out[k] = " ".join(v.split())[:200]
+    return out
+
+
 def _clean_note(raw, n: int) -> dict:
     if not isinstance(raw, dict) or raw.get("kind") not in NOTE_KINDS:
         raise UserError(f"note {n}: kind must be one of {', '.join(NOTE_KINDS)}")
@@ -790,6 +1149,9 @@ def _clean_note(raw, n: int) -> dict:
         raise UserError(f"note {n}: a {note['kind']} needs the text it is about")
     if note["kind"] != "remove" and not note["text"]:
         raise UserError(f"note {n}: the note is empty")
+    anchor = _clean_anchor(raw.get("anchor"))
+    if anchor and note["kind"] != "general":
+        note["anchor"] = anchor
     return note
 
 
@@ -892,7 +1254,7 @@ class Plans:
                         raise UserError(f"{plan['label']} v{last['v']} already has this text; revise it before publishing again")
                     v = len(plan["versions"]) + 1
                     write_atomic(folder / f"v{v}.md", text.encode())
-                    plan["versions"].append({"v": v, "at": now_iso(), "sha": sha})
+                    plan["versions"].append({"v": v, "at": now_iso(), "sha": sha, **_spec_entry(text, context)})
                     plan["title"] = title or plan_title(text, plan.get("title") or "")
                     plan["gate"] = bool(plan.get("gate")) or gate
                     plan["updated_at"] = now_iso()
@@ -910,7 +1272,7 @@ class Plans:
             plan = {
                 "id": new_id(), "label": f"P{n}", "title": title or plan_title(text, source.get("name") or ""),
                 "source": source, "context": context, "agent": agent, "session": session, "gate": gate,
-                "created_at": at, "updated_at": at, "versions": [{"v": 1, "at": at, "sha": sha}], "reviews": [],
+                "created_at": at, "updated_at": at, "versions": [{"v": 1, "at": at, "sha": sha, **_spec_entry(text, context)}], "reviews": [],
             }
             write_json(folder / "plan.json", plan)
             (self.dir / ".next").write_text(str(n + 1))
@@ -972,6 +1334,22 @@ class Plans:
                     shutil.rmtree(folder, ignore_errors=True)
         return gone
 
+    def save_thumb(self, folder: Path, v: int, data: bytes) -> dict:
+        """Version v's picture as a PNG, drawn by the plan page, for the card
+        in the Plans tab. Listed in plan.json, so the tab sees it arrive."""
+        if not data.startswith(PNG_MAGIC):
+            raise UserError("a plan's thumbnail is a PNG")
+        if len(data) > MAX_PLAN_THUMB:
+            raise UserError(f"a plan's thumbnail is at most {MAX_PLAN_THUMB // 1024} KB")
+        with _plan_lock(folder / ".lock"):
+            plan = self.read(folder)
+            if not 1 <= v <= len(plan["versions"]):
+                raise UserError(f"{plan['label']} has no v{v}")
+            write_atomic(folder / f"thumb-v{v}.png", data)
+            plan["thumbs"] = sorted({*(plan.get("thumbs") or []), v})
+            write_json(folder / "plan.json", plan)
+            return plan
+
     def update(self, folder: Path, **fields) -> dict:
         """Set top-level fields of plan.json (gate, hook) under the lock."""
         with _plan_lock(folder / ".lock"):
@@ -986,10 +1364,13 @@ class Plans:
         src = plan.get("source") if isinstance(plan.get("source"), dict) else {}
         n = len(plan["versions"])
         try:
-            excerpt = next((ln.strip() for ln in self.text(folder, n).splitlines()
-                            if ln.strip() and not ln.lstrip().startswith(("#", "```", "|", "---"))), "")
+            text = self.text(folder, n)
         except OSError:
-            excerpt = ""
+            text = ""
+        body = plan_split(text)[0]
+        excerpt = next((ln.strip() for ln in body.splitlines()
+                        if ln.strip() and not ln.lstrip().startswith(("#", "```", "|", "---"))), "")
+        spec = plan_spec(text)[0] if "```whiteboard" in text else None
         latest = plan_review(plan, n - 1) if n > 1 else None
         return {
             "id": plan["id"], "label": plan["label"], "n": int(plan["label"][1:]), "title": str(plan.get("title") or ""),
@@ -1003,7 +1384,8 @@ class Plans:
             "branch": str(ctx.get("branch") or ""), "toplevel": str(ctx.get("toplevel") or ""),
             "excerpt": re.sub(r"`|\*\*", "", re.sub(r"^([-*+]|\d+\.)\s+", "", excerpt))[:240],
             "created_at": plan.get("created_at", ""), "t": epoch_ms(plan.get("updated_at") or plan["created_at"]),
-            "path": str(folder), "url": f"/plan/{plan['label']}",
+            "path": str(folder), "url": f"/plan/{plan['label']}", "picture": _card_picture(spec),
+            "thumb": f"/api/plans/{plan['label']}/thumb/{n}" if spec and n in (plan.get("thumbs") or []) else "",
         }
 
     def summaries(self):
@@ -1015,12 +1397,47 @@ class Plans:
         """The plan with every version's text, for the review page."""
         plan = self.read(folder)
         out = {**self.summary(folder, plan), "reviews": plan["reviews"], "versions": []}
+        prev = None
         for ver in plan["versions"]:
             try:
-                out["versions"].append({**ver, "text": self.text(folder, ver["v"])})
+                text = self.text(folder, ver["v"])
             except OSError:
-                out["versions"].append({**ver, "text": ""})
+                text = ""
+            spec, warnings = plan_spec(text)
+            body, src = plan_split(text)
+            out["versions"].append({
+                **{k: v for k, v in ver.items() if k not in ("checks",)}, "text": body, "spec": spec,
+                "warnings": warnings + (ver.get("checks") or [] if spec else []), "has_block": src is not None,
+                "footprint": plan_footprint(spec) if spec else [], "diff": plan_spec_diff(prev, spec) if prev and spec else None,
+                "thumb": ver["v"] in (plan.get("thumbs") or []),
+            })
+            prev = spec
         return out
+
+
+def _spec_entry(text: str, context: dict) -> dict:
+    """What a version stores about its picture at publish time: the warnings
+    that need the checkout (files, symbols) and the symbols' lines."""
+    if "```whiteboard" not in text:
+        return {}
+    spec, _ = plan_spec(text)
+    top = Path(str(context.get("toplevel") or ""))
+    if not spec or not str(top) or not top.is_dir():
+        return {}
+    checks, lines = plan_spec_checks(spec, top)
+    return {"checks": checks, "lines": lines}
+
+
+def _card_picture(spec: dict | None) -> dict | None:
+    """What a Plans-tab card says about a plan's picture."""
+    if not spec:
+        return None
+    pins = [p for _, d in _spec_diagrams(spec) for p in d.get("pins") or [] if isinstance(p, dict)]
+    pins += [p for s in spec.get("steps") or [] if isinstance(s, dict) for p in s.get("pins") or [] if isinstance(p, dict)]
+    risks = [p for p in pins if p.get("kind") == "risk"]
+    top = max((p.get("level") for p in risks), key=lambda x: {"low": 1, "medium": 2, "high": 3}.get(x, 0), default="")
+    return {"goal": str(spec.get("goal") or "")[:240], "questions": sum(p.get("kind") == "question" for p in pins),
+            "risks": len(risks), "top_risk": top or "", "steps": len(spec.get("steps") or []), "files": len(plan_targets(spec))}
 
 
 def plan_prompt(plan: dict, folder: Path, decision: str) -> str:
@@ -1033,11 +1450,24 @@ def plan_prompt(plan: dict, folder: Path, decision: str) -> str:
     return f"Use the screenshot-inbox skill: plan {plan['label']} v{v} is approved ({folder}). Go ahead.{tail}"
 
 
+def _note_where(note: dict) -> str:
+    """Where a note on the picture sits, for the agent: the whiteboard
+    block's node, pin or question it is about."""
+    a = note.get("anchor") or {}
+    if a.get("type") == "node":
+        return f" (node {a.get('id') or '?'} in the {a.get('diagram') or '?'} diagram of the whiteboard block)"
+    if a.get("type") == "pin":
+        return f" (pin {a.get('pin') or '?'} in the whiteboard block)"
+    if a.get("type") == "question" and a.get("pin"):
+        return f" (question pin {a['pin']} in the whiteboard block)"
+    return ""
+
+
 def _note_lines(notes: list) -> list[str]:
     out = []
     for note in notes:
         what = {"comment": f"Comment on “{note['quote']}”", "remove": f"Remove “{note['quote']}”",
-                "answer": f"Answer to “{note['quote']}”", "general": "On the whole plan"}[note["kind"]]
+                "answer": f"Answer to “{note['quote']}”", "general": "On the whole plan"}[note["kind"]] + _note_where(note)
         out.append(f"{note['n']}. {what}")
         if note["text"]:
             out += ["   " + line for line in _quote(note["text"])]
@@ -1079,13 +1509,21 @@ def plan_markdown(folder: Path, plan: dict, here: Path | None = None) -> str:
     if status == "changes":
         out.append(f"Revise the plan to address every note, then publish it again with {again}. "
                    "Do not publish it unchanged, and keep the title. Turn each answered question into a decision. "
-                   "Do not start on the work until the user approves.")
+                   + ("Update the whiteboard block too: keep each pin's id, make an answered question a decision pin with "
+                      "the same id, and keep a node's Mermaid id if you rename it. " if _has_block(folder, v) else "")
+                   + "Do not start on the work until the user approves.")
     elif status == "approved":
         out.append("The user approved this version. Go ahead with it" + (", and take the notes above into account." if review and review["notes"] else "."))
     else:
         out.append("Wait for the user's review: their notes or approval reach you as a new turn. Do not start on the work yet.")
     return "\n".join(out) + "\n"
 
+
+def _has_block(folder: Path, v: int) -> bool:
+    try:
+        return plan_split((folder / f"v{v}.md").read_text(errors="replace"))[1] is not None
+    except OSError:
+        return False
 
 def plan_context(cwd: Path) -> dict:
     ctx = git_context(cwd)
@@ -2744,6 +3182,12 @@ def cmd_review(args) -> None:
 
 def plans_get(handler, path: str, plans: Plans) -> None:
     """/plan/P<n> is the review page; /api/plans/P<n> its data."""
+    t = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/thumb/([1-9][0-9]{0,4})", path)
+    if t:
+        f = plans.dir / t[1] / f"thumb-v{t[2]}.png"
+        if not f.is_file():
+            raise _HTTPError(404, "no such thumbnail")
+        return handler._send(200, f.read_bytes(), "image/png", {"Cache-Control": "no-cache"})
     m = re.fullmatch(r"/(plan|api/plans)/(P[1-9][0-9]{0,5})", path)
     if path in ("/plan", "/plan/"):
         handler.send_response(302)
@@ -2770,10 +3214,16 @@ def plans_post(handler, path: str, plans: Plans, deliver) -> None:
     if path == "/api/plans/clear":
         cleared, n = plans.clear()
         return handler._json(200, {"cleared": cleared, "next": f"P{n}"})
-    m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate)", path)
+    m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate|thumb)", path)
     if not m or not (plans.dir / m[1] / "plan.json").is_file():
         raise _HTTPError(404, "no such plan")
     folder = plans.dir / m[1]
+    if m[2] == "thumb":
+        v = parse_qs(urlsplit(handler.path).query).get("v", [""])[0]
+        if not v.isdigit():
+            raise _HTTPError(400, "expected ?v=N, the version the thumbnail shows")
+        plans.save_thumb(folder, int(v), handler._body(1024 * 1024))
+        return handler._json(200, {"thumb": f"/api/plans/{m[1]}/thumb/{int(v)}"})
     try:
         body = json.loads(handler._body(MAX_PLAN))
         if not isinstance(body, dict):
@@ -2872,6 +3322,13 @@ def cmd_plan(args) -> None:
         print(json.dumps({"link": link, **plans.summary(folder, plan)}, indent=2, ensure_ascii=False))
         return
     print(f"Plan {plan['label']} v{v} is up for review: {link}")
+    if "```whiteboard" in text:
+        spec, warnings = plan_spec(text)
+        warnings += (plan["versions"][-1].get("checks") or []) if spec else []
+        print(("The page draws its picture from the whiteboard block" if spec else "The page shows the text only")
+              + (f"; {len(warnings)} warning{'s' if len(warnings) != 1 else ''}, also shown on the page (fix one only if it is quick):" if warnings else "."))
+        for w in warnings[:10]:
+            print(f"  - {w}")
     print("The user's notes or approval reach you as a new turn (through workmux; otherwise the user pastes the prompt). "
           "End your turn now and do not start on the work.")
     if plan.get("gate"):
@@ -3318,6 +3775,13 @@ body.keys a.plcard.sel{box-shadow:0 0 0 2px var(--accent),0 0 0 5px var(--accent
 .plfoot .ret{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .plfoot .go{margin-left:auto;color:var(--accent);font-weight:600;white-space:nowrap}
 .plvers{display:flex;gap:4px;flex:none}
+.plex.plgoal{color:var(--text);border-left-color:var(--accent)}
+.plthumb{height:150px;padding:8px;border-radius:9px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);display:flex;align-items:center;justify-content:center;overflow:hidden}
+.plthumb img{max-width:100%;max-height:100%;object-fit:contain}
+.plchips{display:flex;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--dim)}
+.plchips span{padding:1px 8px;border-radius:9px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2)}
+.plchips .q{color:#b392f0;box-shadow:inset 0 0 0 1px #b392f0}.plchips .r.high{color:var(--danger)}.plchips .r.medium{color:var(--mock)}
+.plchips .pic{color:var(--accent);margin-left:auto}
 .plvers i{width:16px;height:5px;border-radius:3px;background:var(--accent)}
 .plvers i.changes{background:var(--danger)}.plvers i.approved{background:var(--live)}
 .tabs button.dot{position:relative}
@@ -4675,8 +5139,18 @@ function plCard(it) {
     + `<span class="pltime" data-t="${it.t}">${ago(it.t)}</span></div>`
     + `<div class="pltitle">${esc(it.title)}</div>`
     + `<div class="plsrc"><span class="s${it.source === 'plan-mode' ? ' pm' : ''}">${PL_SOURCE[it.source] || esc(it.source)}</span>${src}</div>`
-    + `<div class="plex">${esc(it.excerpt)}</div>`
+    + (it.thumb ? `<div class="plthumb"><img src="${esc(it.thumb)}" alt="" loading="lazy"></div>` : '')
+    + (it.picture ? plPicture(it.picture) : `<div class="plex">${esc(it.excerpt)}</div>`)
     + `<div class="plfoot"><span class="plvers">${it.decisions.map(d => `<i class="${d}"></i>`).join('')}</span><span class="ret">${ret}</span>${it.status === 'waiting' ? '<span class="go">Review ↵</span>' : ''}</div></a>`;
+}
+// A plan with a whiteboard block: its goal, and what waits in its picture.
+function plPicture(p) {
+  const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+  return `<div class="plex plgoal">${esc(p.goal)}</div><div class="plchips">`
+    + (p.questions ? `<span class="q">${n(p.questions, 'question', 'questions')}</span>` : '')
+    + (p.risks ? `<span class="r ${esc(p.top_risk)}">${n(p.risks, 'risk', 'risks')}${p.top_risk ? ` · top ${esc(p.top_risk)}` : ''}</span>` : '')
+    + (p.steps ? `<span>${n(p.steps, 'step', 'steps')}</span>` : '') + (p.files ? `<span>${n(p.files, 'file', 'files')}</span>` : '')
+    + '<span class="pic">picture</span></div>';
 }
 function renderPlans({top = false} = {}) {
   const items = S.plList = applyFilters(FP), groups = new Map();
@@ -5294,33 +5768,32 @@ PLAN_PAGE = r"""<!doctype html>
 <style>
 :root{
   color-scheme:dark;
-  /* One Dark, as the inbox */
-  --bg:#282c34;--bg2:#2c313a;--raise:#21252b;--raise2:#1d2026;--hi:#3a3f4b;
-  --line:#21252b;--line2:#3b4048;--line3:#4b5263;
-  --text:#dcdfe4;--dim:#abb2bf;--faint:#959ba6;--ghost:#5c6370;
-  --accent:#61afef;--accent-soft:rgba(97,175,239,.18);--on-accent:#0f1520;
-  --mock:#e5c07b;--mock-soft:rgba(229,192,123,.14);
-  --live:#98c379;--live-soft:rgba(152,195,121,.14);--on-live:#14200d;
-  --danger:#e06c75;--danger-soft:rgba(224,108,117,.14);
-  --panel:#353b45;--card:#343a46;--shadow:0 18px 50px rgba(0,0,0,.45);
-  --hl-comment:rgba(97,175,239,.28);--hl-remove:rgba(224,108,117,.3);--hl-sel:rgba(97,175,239,.42);
-  --pill-l:77%;
-  --font:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
-  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,"JetBrains Mono",Consolas,monospace;
+  /* The whiteboard report's palette (skills/whiteboard/template.html), so a
+     plan and the report of its branch look alike. Dark, then light. */
+  --bg:#141413;--panel:#1c1c1a;--panel-2:#242422;--border:#2f2f2c;--border-strong:#3d3d39;
+  --text:#e9e9e4;--dim:#cfcfc9;--muted:#a3a39c;--ghost:#75756f;
+  --accent:#8ea2ff;--accent-soft:#232a45;--on-accent:#10132a;
+  --add:#6fcf8e;--add-soft:#1b3324;--del:#ff8a7f;--del-soft:#3a1f1c;--mod:#f0b45a;--mod-soft:#3a2c16;
+  --c0:#8ea2ff;--c1:#3bc9db;--c4:#b197fc;
+  --shadow:0 10px 40px rgba(0,0,0,.5);--pill-l:77%;
+  --hl-comment:rgba(142,162,255,.26);--hl-remove:rgba(255,138,127,.28);--hl-sel:rgba(142,162,255,.4);
+  --font:system-ui,-apple-system,"Segoe UI",Inter,Roboto,sans-serif;
+  --mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,monospace;
+  /* the names the text view was written with */
+  --bg2:var(--panel);--raise:var(--panel);--raise2:var(--panel-2);--hi:var(--panel-2);
+  --line:var(--border);--line2:var(--border);--line3:var(--border-strong);--faint:var(--muted);
+  --mock:var(--mod);--mock-soft:var(--mod-soft);--live:var(--add);--live-soft:var(--add-soft);--on-live:var(--on-accent);
+  --danger:var(--del);--danger-soft:var(--del-soft);--card:var(--panel);
 }
 @media (prefers-color-scheme:light){:root{
   color-scheme:light;
-  /* One Light */
-  --bg:#f6f7f9;--bg2:#fff;--raise:#eceef2;--raise2:#e4e7ec;--hi:#fff;
-  --line:#e3e5ea;--line2:#d0d4db;--line3:#b9bec7;
-  --text:#24292f;--dim:#454b57;--faint:#5f6572;--ghost:#9aa0aa;
-  --accent:#2563c9;--accent-soft:rgba(37,99,201,.14);--on-accent:#fff;
-  --mock:#8a5d00;--mock-soft:rgba(138,93,0,.12);
-  --live:#2b7130;--live-soft:rgba(43,113,48,.12);--on-live:#fff;
-  --danger:#c0313c;--danger-soft:rgba(192,49,60,.1);
-  --panel:#fff;--card:#fff;--shadow:0 12px 32px rgba(20,30,50,.14);
-  --hl-comment:rgba(37,99,201,.2);--hl-remove:rgba(192,49,60,.2);--hl-sel:rgba(37,99,201,.3);
-  --pill-l:26%;
+  --bg:#fbfbfa;--panel:#fff;--panel-2:#f3f3f1;--border:#e3e3df;--border-strong:#cfcfc9;
+  --text:#1d1d1b;--dim:#3d3d39;--muted:#6b6b66;--ghost:#9a9a94;
+  --accent:#3b5bdb;--accent-soft:#e8ecfd;--on-accent:#fff;
+  --add:#1f7a3d;--add-soft:#e3f4e8;--del:#b42318;--del-soft:#fbe7e5;--mod:#a15c00;--mod-soft:#fcf0dc;
+  --c0:#3b5bdb;--c1:#0c8599;--c4:#5f3dc4;
+  --shadow:0 10px 40px rgba(0,0,0,.14);--pill-l:26%;
+  --hl-comment:rgba(59,91,219,.18);--hl-remove:rgba(180,35,24,.16);--hl-sel:rgba(59,91,219,.28);
 }}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased}
@@ -5338,6 +5811,7 @@ a{color:var(--accent)}
 .lbl{font:700 12px/1 var(--mono);color:var(--dim);background:var(--bg2);padding:5px 7px;border-radius:6px}
 .ptitle{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
 .seg{display:inline-flex;flex:none;gap:2px;padding:3px;border-radius:10px;background:var(--bg)}
+.seg[hidden]{display:none}
 .seg button{height:24px;padding:0 9px;border-radius:7px;color:var(--faint);font-size:12px;font-weight:500}
 .seg button[aria-pressed=true]{background:var(--hi);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.35)}
 .srcb{flex:none;display:inline-flex;align-items:center;gap:7px;height:22px;padding:0 8px;border-radius:6px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2);font:12px var(--mono);color:var(--dim);max-width:280px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -5439,6 +5913,120 @@ a{color:var(--accent)}
 .pop .prow span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toast{position:fixed;z-index:40;left:50%;bottom:26px;display:flex;align-items:center;gap:12px;max-width:min(680px,calc(100vw - 32px));padding:9px 12px 9px 15px;border-radius:11px;background:var(--panel);border:1px solid var(--line2);box-shadow:var(--shadow);font-size:13px;opacity:0;transform:translate(-50%,8px);visibility:hidden;transition:opacity .14s,transform .14s,visibility 0s .14s}
 .toast.show{opacity:1;transform:translate(-50%,0);visibility:visible;transition:opacity .14s,transform .14s,visibility 0s}
+/* ---------- the picture: drawn from the plan's ```whiteboard block */
+body[data-view=glance] [data-tier=deep]{display:none!important}
+.vis{max-width:1080px;margin:0 auto;font-size:14px;line-height:1.5}
+.vis[hidden],.md[hidden]{display:none}
+.pcard{background:var(--panel);border:1px solid var(--border);border-radius:12px}
+.pwarn{max-width:1080px;margin:0 auto 12px;padding:8px 12px;border-left:3px solid var(--mod);background:var(--mod-soft);border-radius:0 8px 8px 0;font-size:13px;color:var(--dim)}
+.pwarn summary{cursor:pointer;color:var(--text)}.pwarn ul{margin:6px 0 2px;padding-left:20px}
+.md+.pwarn,.pwarn.txt{max-width:740px}
+.strip{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;align-items:baseline;padding:12px 16px;margin:0 0 12px;border-left:4px solid var(--accent)}
+.strip .call{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--accent);white-space:nowrap}
+.strip .goal{margin:0;font-size:16px;line-height:1.45;color:var(--text)}
+.strip .tally{grid-column:2;display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12.5px;color:var(--muted)}
+.tally .qn{color:var(--c4);font-weight:600}.tally .sep{width:1px;height:15px;background:var(--border-strong);margin:0 5px}
+.revs{display:flex;gap:6px 8px;align-items:center;flex-wrap:wrap;margin:-4px 0 12px;padding:7px 12px;border:1px dashed var(--accent);border-radius:10px;background:color-mix(in srgb,var(--accent-soft) 45%,transparent);font-size:12.5px}
+.revs>b{color:var(--accent);font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;margin-right:2px}
+.rchip{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;background:var(--panel);border:1px solid var(--border);white-space:nowrap;color:var(--dim)}
+.rchip .a{color:var(--add);font-weight:700}.rchip .d{color:var(--del);font-weight:700}.rchip .c{color:var(--mod);font-weight:700}
+button.rchip{cursor:pointer;color:var(--accent);border-color:var(--accent)}
+.rchip.ok{color:var(--add);border-color:var(--add);margin-left:auto}.rchip.chk{color:var(--mod);border-color:var(--mod)}
+.arch{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.45fr);gap:12px}
+.arch.one{grid-template-columns:minmax(0,1fr)}
+.dg{overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.dg>header{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13.5px;font-weight:600}
+.dg>header .tag{font-weight:500;color:var(--ghost);font-size:12px}.dg>header .hint{font-weight:400;color:var(--ghost);font-size:12px;margin-left:auto}
+.dg .canvas{flex:1;padding:12px;display:flex;justify-content:center;align-items:center;overflow-x:auto;min-height:80px}
+.dg .canvas svg{max-width:100%;height:auto;max-height:min(70vh,640px)}
+body[data-view=glance] .arch .canvas svg{max-height:360px}
+.dg .canvas.wide{justify-content:flex-start;align-items:flex-start;overflow:auto}
+.dg .canvas.wide svg{flex:none}
+.dg>header .enl{margin-left:8px;height:24px;padding:0 9px;border-radius:7px;box-shadow:inset 0 0 0 1px var(--border-strong);font-size:12px;font-weight:500;color:var(--muted)}
+.dg>header .enl:hover{color:var(--text)}
+.dg>header .hint+.enl{margin-left:12px}
+#enlarge{position:fixed;inset:0;z-index:60;background:var(--bg);overflow:auto;padding:52px 24px 24px;display:flex;justify-content:center;align-items:flex-start}
+#enlarge[hidden]{display:none}
+#enlarge svg{max-width:none!important;max-height:none!important;width:auto!important;height:auto!important}
+#enlarge>header{position:fixed;top:0;left:0;right:0;display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);font-weight:600;z-index:1}
+#enlarge>header span{flex:1}#enlarge>header button{height:28px;padding:0 12px;border-radius:7px;box-shadow:inset 0 0 0 1px var(--border-strong)}
+.step .dg .canvas svg{max-height:460px}
+.dg .canvas .err{color:var(--del);background:var(--del-soft);padding:10px;border-radius:8px;font-size:12.5px;white-space:pre-wrap;width:100%}
+.dg .canvas .wait{color:var(--ghost);font-size:12.5px}
+.legend{display:flex;gap:5px 14px;flex-wrap:wrap;font-size:12px;color:var(--muted);padding:0 14px 8px}
+.lsw{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:-1px;background:var(--fc);border:1px solid var(--border-strong)}
+.lsw.st-added{background:var(--add-soft);border:1.5px solid var(--add)}.lsw.st-changed{background:var(--mod-soft);border:1.5px solid var(--mod)}.lsw.st-removed{background:var(--del-soft);border:1.5px dashed var(--del)}
+.legend .rv i{display:inline-block;font:700 9.5px/14px var(--font);padding:0 5px;border-radius:4px;background:var(--accent);color:var(--on-accent);margin-right:5px}.legend .rv i.gone{background:var(--del)}
+.dg g.node.added>:is(rect,polygon,path,circle,ellipse){fill:var(--add-soft)!important;stroke:var(--add)!important;stroke-width:2px!important}
+.dg g.node.changed>:is(rect,polygon,path,circle,ellipse){fill:var(--mod-soft)!important;stroke:var(--mod)!important;stroke-width:2px!important}
+.dg g.node.removed>:is(rect,polygon,path,circle,ellipse){fill:var(--del-soft)!important;stroke:var(--del)!important;stroke-dasharray:5 3}
+.dg g.node.removed .nodeLabel{text-decoration:line-through;opacity:.8}
+.dg g.node.gone>:is(rect,polygon,path,circle){fill:transparent!important;stroke:var(--del)!important;stroke-dasharray:4 3}
+.dg g.node.gone .nodeLabel{text-decoration:line-through;opacity:.6}
+.dg g.node.revnew>:is(rect,polygon,path,circle){stroke:var(--accent)!important;stroke-width:2.5px!important}
+.dg .pl-node{cursor:pointer}.dg .pl-node:hover{filter:drop-shadow(0 0 4px var(--accent))}
+.dg .pl-node.sel>:is(rect,polygon,path,circle){stroke:var(--accent)!important;stroke-width:3.5px!important}
+.dg .pl-node.sel{filter:drop-shadow(0 0 6px var(--accent))}
+.dg .caption{padding:10px 16px 4px;font-size:14.5px;border-top:1px solid var(--border);color:var(--dim)}
+.pc-high{--pc:var(--del)}.pc-medium{--pc:var(--mod)}.pc-low{--pc:var(--add)}.pc-question{--pc:var(--c4)}.pc-decision{--pc:var(--accent)}
+.pinmark{cursor:pointer}.pinmark :is(circle,rect){fill:var(--pc)!important;stroke:var(--panel)!important;stroke-width:2.5px!important}
+.pinmark text{fill:var(--on-accent)!important;font:700 12px var(--font)!important}
+.notemark circle{fill:var(--panel)!important;stroke:var(--accent)!important;stroke-width:1.6px!important}
+.notemark text{fill:var(--accent)!important;font:700 10px var(--font)!important}
+.revmark rect{fill:var(--accent)!important;stroke:var(--panel)!important;stroke-width:1.5px!important}
+.revmark text{fill:var(--on-accent)!important;font-weight:700!important;font-family:var(--font)!important}.revmark.gone rect{fill:var(--del)!important}
+.pn{display:inline-grid;place-items:center;min-width:21px;height:21px;padding:0 5px;border-radius:999px;background:var(--pc);color:var(--on-accent);font-size:11.5px;font-weight:700;cursor:pointer;font-variant-numeric:tabular-nums;flex:none}
+.pn.sq{border-radius:5px}
+.plist{list-style:none;margin:0;padding:4px 10px 10px;display:grid;gap:2px}
+.plist li{display:grid;grid-template-columns:28px minmax(0,1fr);gap:8px;align-items:baseline;padding:5px 8px;border-radius:7px;font-size:13.5px;cursor:pointer}
+.plist li:hover{background:var(--panel-2)}
+.plist .k,.pcards .k{font-size:11px;color:var(--pc);text-transform:uppercase;letter-spacing:.05em;font-weight:700;margin-left:8px;white-space:nowrap}
+.plist .t{color:var(--muted)}.mine{color:var(--accent);font-size:12px;font-weight:600;margin-left:6px}
+.rtag{display:inline-block;margin-left:6px;font-size:11px;padding:0 7px;border-radius:999px;border:1px solid var(--accent);color:var(--accent)}
+.pcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px;margin:12px 0}
+.qc{padding:10px 14px 12px;border-left:3px solid var(--pc)}
+.qc .qh{display:flex;gap:8px;align-items:baseline;cursor:pointer}.qc .qh b{font-size:14px;line-height:1.4}
+.qc .on{font-size:12px;color:var(--ghost);margin:2px 0 6px 31px}
+.qc .on code{font:12px var(--font);background:var(--panel-2);padding:0 5px;border-radius:4px;color:var(--muted)}
+.qc .body{margin-left:31px;font-size:13.5px;color:var(--muted)}
+.opts{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 0 31px}
+.opt{font-size:12.5px;padding:2px 10px;border-radius:999px;border:1px solid var(--border-strong);background:var(--panel);color:var(--text)}
+.opt[aria-pressed=true]{background:color-mix(in srgb,var(--c4) 16%,var(--panel));border-color:var(--c4);font-weight:600}
+.qc input{margin:8px 0 0 31px;width:calc(100% - 31px);height:30px;font:13px var(--font);padding:0 9px;border:1px solid var(--border-strong);border-radius:7px;background:var(--bg);color:var(--text)}
+.qc input:focus{border-color:var(--c4)}
+.qc .ans{margin:8px 0 0 31px;font-size:13px;color:var(--text)}.qc .ans span{color:var(--ghost)}
+.qc.done{--pc:var(--accent)}
+.fmap{display:flex;flex-wrap:wrap;gap:3px;margin:8px 12px 10px;height:120px;align-content:stretch}
+body[data-view=glance] .fmap{height:44px;flex-wrap:nowrap}
+.fmap .tf{position:relative;flex:var(--w) 1 0;min-width:64px;background:var(--fc);border:1px solid var(--panel);border-radius:4px;padding:2px 6px;overflow:hidden;font-size:11px;line-height:1.3;cursor:pointer}
+.fmap .tf span{display:block;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.fmap .tf small{color:var(--muted)}.fmap .tf.new{outline:2px solid var(--add);outline-offset:-2px}.fmap .tf em{font-style:normal;font-weight:700;color:var(--add);font-size:10px;text-transform:uppercase}
+.r-logic{--fc:color-mix(in srgb,var(--c0) 30%,var(--panel))}.r-tests{--fc:color-mix(in srgb,var(--c1) 30%,var(--panel))}.r-docs{--fc:color-mix(in srgb,var(--c4) 22%,var(--panel))}
+.fh{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px;flex-wrap:wrap}
+.fh .hint{color:var(--ghost);font-size:12px}.fh .legend{padding:0;margin-left:auto}
+.next{display:flex;gap:12px;align-items:center;justify-content:space-between;margin:10px 0 0;padding:6px 8px 6px 14px;border:1px dashed var(--border-strong);border-radius:12px;color:var(--muted);font-size:13.5px}
+.next button,.vbtn{height:28px;padding:0 12px;border-radius:7px;background:var(--accent);color:var(--on-accent);font-weight:600}
+.steps h4{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:26px 0 8px}
+.step{margin:0 0 34px}
+.step .eye{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.step .eye a{text-transform:none;letter-spacing:0;color:var(--muted);cursor:pointer}
+.step h3{font-size:20px;line-height:1.3;margin:4px 0 10px;letter-spacing:-.01em}
+.rb{font-size:11.5px;padding:0 8px;border-radius:999px;border:1px solid var(--pc);color:var(--pc);text-transform:none;letter-spacing:0}
+.stext{padding:4px 18px 8px}.stext.md{max-width:none;font-size:14px}
+.touch{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.touch .lead{font-size:12.5px;color:var(--ghost)}
+.touch button{display:inline-flex;gap:6px;align-items:center;font:12px var(--mono);padding:2px 8px;border-radius:6px;background:var(--panel-2);color:var(--muted)}
+.touch button.added{background:var(--add-soft);color:var(--add)}.touch button.changed{background:var(--mod-soft);color:var(--mod)}.touch button.removed{background:var(--del-soft);color:var(--del)}
+.touch small{font:700 10px var(--font);text-transform:uppercase;letter-spacing:.05em;opacity:.85}
+.pinfo h5{margin:0 26px 4px 0;font-size:14px;display:flex;gap:8px;align-items:center}
+.pinfo .st{font-size:11px;font-weight:600;padding:0 7px;border-radius:999px;border:1px solid currentColor}
+.pinfo .st.added{color:var(--add)}.pinfo .st.changed{color:var(--mod)}.pinfo .st.removed{color:var(--del)}
+.pinfo p{margin:0 0 6px;color:var(--muted);font-size:13px}
+.pinfo .plist{padding:0 0 6px}.pinfo .plist li{cursor:default;font-size:13px;padding:3px 2px}
+.pinfo .refs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.pinfo+.tools{border-top:1px solid var(--line2);padding-top:8px}
+.pop.ro .tools,.pop.ro textarea,.pop.ro .prow{display:none}
+.note .where{font-size:12px;color:var(--faint);margin:5px 0 2px}.note .where b{color:var(--text);font-weight:600}
 @media (max-width:900px){.layout{grid-template-columns:1fr;grid-template-rows:auto auto;overflow:auto}.side{border-left:0;border-top:1px solid var(--line2)}.docw{overflow:visible;padding:18px 16px 40px}.srcb,.wpill{display:none}}
 </style>
 </head>
@@ -5446,6 +6034,7 @@ a{color:var(--accent)}
 <header class="bar">
   <a class="back" href="/#p">← Plans</a>
   <span class="lbl" id="lbl"></span><span class="ptitle" id="ptitle"></span>
+  <div class="seg" id="tabs" hidden></div>
   <div class="seg" id="vers"></div>
   <span class="srcb" id="srcb"></span>
   <span class="wpill" id="wpill"></span>
@@ -5454,8 +6043,11 @@ a{color:var(--accent)}
 <main class="layout">
   <div class="docw" id="docw">
     <div class="dbar" id="dbar"></div>
+    <div id="twarn"></div>
+    <div id="vis" class="vis" hidden></div>
     <article class="md" id="doc"></article>
     <div class="pop" id="pop" hidden>
+      <div class="pinfo" id="pinfo"></div>
       <div class="tools"><button id="pk-comment" aria-pressed="true">✎ Comment</button><button class="rm" id="pk-remove" aria-pressed="false">⌫ Remove</button></div>
       <textarea id="ptext" placeholder="What should change?" aria-label="Your note"></textarea>
       <div class="prow"><span id="pquote"></span><button class="btn line" id="pcancel" style="flex:none;height:26px">Cancel <kbd>esc</kbd></button><button class="btn good" id="psave" style="flex:none;height:26px;background:var(--accent);color:var(--on-accent)">Save <kbd>↵</kbd></button></div>
@@ -5632,7 +6224,8 @@ function diffHtml(oldText, newText) {
 /* --------------------------------------------------------------- state */
 
 let P = BOOT.plan;
-const S = {v: P ? P.v : 1, view: 'doc', draft: [], kind: 'comment', range: null, sending: false};
+const S = {v: P ? P.v : 1, view: 'doc', draft: [], kind: 'comment', range: null, anchor: null, sending: false,
+  tab: ['glance', 'deep', 'text'].includes(store.get('tab', 'glance')) ? store.get('tab', 'glance') : 'glance'};
 const latest = () => P.versions.length;
 const reviewOf = v => [...P.reviews].reverse().find(r => r.v === v) || null;
 const editable = () => S.v === latest() && !reviewOf(S.v) && S.view === 'doc';
@@ -5668,15 +6261,20 @@ function renderTop() {
 }
 function renderDoc() {
   const ver = P.versions[S.v - 1], doc = $('doc'), bar = $('dbar');
-  const prev = S.v > 1 ? P.versions[S.v - 2] : null;
+  const prev = S.v > 1 ? P.versions[S.v - 2] : null, pic = showsPic();
+  document.body.dataset.view = pic ? S.tab : 'text';
+  $('vis').hidden = !pic; doc.hidden = pic;
+  $('twarn').innerHTML = !pic && ver.has_block && ver.warnings && ver.warnings.length ? warnBanner(ver).replace('class="pwarn"', 'class="pwarn txt"') : '';
   let badge = '';
   if (prev) {
     const d = diffHtml(prev.text, ver.text);
-    badge = `<button class="dbadge" id="dtoggle" aria-pressed="${S.view === 'diff'}">since v${S.v - 1} <b>+${d.add}</b> <s>−${d.del}</s></button>`;
-    if (S.view === 'diff') { doc.className = 'diff'; doc.innerHTML = d.html; }
+    badge = `<button class="dbadge" id="dtoggle" aria-pressed="${!pic && S.view === 'diff'}">since v${S.v - 1} <b>+${d.add}</b> <s>−${d.del}</s></button>`;
+    if (S.view === 'diff' && !pic) { doc.className = 'diff'; doc.innerHTML = d.html; }
   }
+  bar.style.maxWidth = pic ? '1080px' : '';
   bar.innerHTML = `<span>v${S.v} · ${esc(hm(ver.at))}${S.v !== latest() ? ' · an older version' : ''}</span><span class="sp"></span>`
-    + (editable() ? '<span>Select text to comment on it or remove it</span>' : '') + badge;
+    + (editable() ? `<span>${pic ? 'Click a node, a pin or a question to leave a note' : 'Select text to comment on it or remove it'}</span>` : '') + badge;
+  if (pic) { if (CSS.highlights) CSS.highlights.clear(); renderPic(); return; }
   if (!(prev && S.view === 'diff')) {
     doc.className = 'md' + (editable() ? ' editable' : '');
     doc.innerHTML = md(ver.text);
@@ -5712,11 +6310,11 @@ function addAnswers(root) {
     li.append(box);
   }
 }
-function setAnswer(question, text) {
+function setAnswer(question, text, anchor) {
   const q = norm(question), i = S.draft.findIndex(n => n.kind === 'answer' && norm(n.quote) === q);
   if (!text.trim()) { if (i >= 0) S.draft.splice(i, 1); }
-  else if (i >= 0) S.draft[i].text = text;
-  else S.draft.push({kind: 'answer', quote: question, text});
+  else if (i >= 0) { S.draft[i].text = text; if (anchor) S.draft[i].anchor = anchor; }
+  else S.draft.push({kind: 'answer', quote: question, text, ...(anchor ? {anchor} : {})});
   saveDraft(); renderSide();
 }
 
@@ -5745,10 +6343,18 @@ function paint() {
   if (S.range) CSS.highlights.set('pn-sel', new Highlight(S.range));
 }
 
+// Where a note on the picture sits, in words.
+function anchorHtml(a) {
+  if (!a) return '';
+  if (a.type === 'node') return `<div class="where">on node <b>${esc(a.label || a.id)}</b> · ${esc(a.diagram === 'before' ? 'Today' : a.diagram === 'after' ? 'After this plan' : 'step ' + String(a.diagram).slice(5))}</div>`;
+  if (a.type === 'pin') return `<div class="where">on pin <b>${esc(a.label || a.pin)}</b></div>`;
+  return '<div class="where">on its question card</div>';
+}
 function noteHtml(n, i, opts = {}) {
-  return `<div class="note" data-i="${i}" data-quote="${esc(n.quote)}"><div class="h"><span class="n ${n.kind}">${opts.num ?? i + 1}</span><span class="k ${n.kind}">${KIND[n.kind]}</span>`
+  const at = n.anchor && n.anchor.type !== 'question';
+  return `<div class="note" data-i="${i}" data-quote="${esc(n.quote)}"${n.anchor ? ` data-anchor="${esc(JSON.stringify(n.anchor))}"` : ''}><div class="h"><span class="n ${n.kind}">${opts.num ?? i + 1}</span><span class="k ${n.kind}">${KIND[n.kind]}</span>`
     + (opts.remove ? `<button class="x" data-del="${i}" title="Delete this note" aria-label="Delete note ${i + 1}">×</button>` : '') + '</div>'
-    + (n.quote ? `<div class="q">“${esc(n.quote)}”</div>` : '') + (n.text ? `<div class="t">${esc(n.text)}</div>` : '') + (opts.res || '') + '</div>';
+    + anchorHtml(n.anchor) + (n.quote && !at ? `<div class="q">“${esc(n.quote)}”</div>` : '') + (n.text ? `<div class="t">${esc(n.text)}</div>` : '') + (opts.res || '') + '</div>';
 }
 // An earlier note against the text now shown: deterministic, from the text alone.
 function checkNote(n, text) {
@@ -5764,24 +6370,22 @@ function renderSide() {
   if (v === latest() && !review) {
     h += `<h3>Your notes <span>${S.draft.length ? S.draft.length + ' on v' + v : ''}</span></h3>`;
     h += S.draft.length ? S.draft.map((n, i) => noteHtml(n, i, {remove: true})).join('')
+      : showsPic() ? '<p class="hint">Click a node or a pin to comment on it or mark it for removal, and answer the questions on their cards. The Text tab takes notes on the text. A note on the whole plan goes below.</p>'
       : '<p class="hint">Select text in the plan to comment on it or mark it for removal. Answer open questions in their boxes. A note on the whole plan goes below.</p>';
   } else if (review) {
     h += `<h3>${review.decision === 'approved' ? 'Approved' : 'Changes requested'} on v${v} <span>${esc(hm(review.at))}</span></h3>`;
     h += review.notes.length ? review.notes.map((n, i) => noteHtml(n, i)).join('') : '<p class="hint">No notes.</p>';
   }
-  const before = v > 1 ? reviewOf(v - 1) : null;
-  if (before && before.notes.length) {
-    const tmp = document.createElement('div');
-    tmp.innerHTML = md(P.versions[v - 1].text);
-    const text = norm(tmp.textContent);
-    const checks = before.notes.map(n => checkNote(n, text));
-    const ok = checks.filter(c => c.includes('res ok')).length, chk = checks.filter(c => c.includes('res chk')).length;
+  const before = v > 1 ? reviewOf(v - 1) : null, ck = earlierChecks();
+  if (before && ck) {
+    const checks = ck.res, ok = ck.ok, chk = ck.chk;
     h += `<h3 style="margin-top:10px">Your notes on v${v - 1} <span>${before.notes.length}</span></h3>`
       + `<div class="sum">${ok ? `<span class="ok">${ok} changed in v${v}</span>` : ''}${chk ? `<span class="chk">${chk} to check</span>` : ''}</div>`
       + before.notes.map((n, i) => noteHtml(n, 'p' + i, {res: checks[i], num: i + 1})).join('');
   }
   box.innerHTML = h;
   renderDecide();
+  if (showsPic()) markNotes();
 }
 function renderDecide() {
   const v = latest(), review = reviewOf(v), d = $('decide');
@@ -5814,7 +6418,8 @@ function selectionInDoc() {
   return text ? {range: r.cloneRange(), text} : null;
 }
 function openPop(sel) {
-  S.range = sel.range; S.quote = sel.text; setKind('comment');
+  S.range = sel.range; S.quote = sel.text; S.anchor = null; setKind('comment');
+  $('pinfo').innerHTML = ''; $('pop').classList.remove('ro');
   const rect = sel.range.getBoundingClientRect(), wrap = $('docw').getBoundingClientRect(), pop = $('pop');
   pop.hidden = false;
   const left = Math.min(Math.max(8, rect.left - wrap.left), wrap.width - pop.offsetWidth - 16);
@@ -5824,7 +6429,7 @@ function openPop(sel) {
   $('ptext').value = ''; $('ptext').focus({preventScroll: true});
   getSelection().removeAllRanges(); paint();
 }
-function closePop() { $('pop').hidden = true; S.range = null; paint(); }
+function closePop() { $('pop').hidden = true; S.range = null; S.anchor = null; $$('#vis .pl-node.sel').forEach(x => x.classList.remove('sel')); paint(); }
 function setKind(k) {
   S.kind = k;
   $('pk-comment').setAttribute('aria-pressed', String(k === 'comment'));
@@ -5834,8 +6439,10 @@ function setKind(k) {
 function savePop() {
   const text = $('ptext').value.trim();
   if (S.kind === 'comment' && !text) { $('ptext').focus(); return; }
-  S.draft.push({kind: S.kind, quote: S.quote, text});
+  const onPin = S.anchor && S.anchor.type === 'pin';
+  S.draft.push({kind: S.kind, quote: S.quote, text, ...(S.anchor ? {anchor: S.anchor} : {})});
   saveDraft(); closePop(); renderSide(); paint();
+  if (onPin && showsPic()) renderPic();
 }
 
 /* ------------------------------------------------------------ decide */
@@ -5843,7 +6450,7 @@ function savePop() {
 async function decide(decision) {
   if (S.sending) return;
   const overall = $('overall') ? $('overall').value.trim() : '';
-  const notes = [...S.draft.map(n => ({kind: n.kind, quote: n.quote, text: n.text}))];
+  const notes = [...S.draft.map(n => ({kind: n.kind, quote: n.quote, text: n.text, ...(n.anchor ? {anchor: n.anchor} : {})}))];
   if (overall) notes.push({kind: 'general', quote: '', text: overall});
   if (decision === 'changes' && !notes.length) return;
   S.sending = true;
@@ -5870,9 +6477,500 @@ async function setGate(on) {
   } catch (e) { toast('Could not change it: ' + esc(e.message)); }
 }
 
+/* ------------------------------------------------------------- picture */
+
+// A plan whose markdown ends in a ```whiteboard block gets a picture, drawn
+// here: 30 s (the goal, the before/after diagrams with the top pins, up to
+// three open questions as cards) and Deep (every pin, one chapter per step).
+// The server parses and checks the block. Mermaid loads only for such a plan,
+// from the pinned file the whiteboard report uses.
+const MERMAID = ['https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js', 'sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2'];
+const MAX_Q30 = 3, SVGNS = 'http://www.w3.org/2000/svg';
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+let mermaidP = null, PIC = null, picGen = 0;
+function loadMermaid() {
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (!mermaidP) mermaidP = new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = MERMAID[0]; s.integrity = MERMAID[1]; s.crossOrigin = 'anonymous';
+    s.onload = () => ok(window.mermaid); s.onerror = () => { mermaidP = null; no(new Error('Mermaid did not load from cdn.jsdelivr.net')); };
+    document.head.append(s);
+  });
+  return mermaidP;
+}
+const verOf = v => P.versions[v - 1];
+const hasPic = () => !!verOf(S.v).spec;
+const showsPic = () => hasPic() && S.tab !== 'text';
+const pinKey = p => String(p.id || p.label || '');
+const RANKS = {low: 1, medium: 2, high: 3};
+
+function pinsOf(spec) {
+  const out = [];
+  if (!spec) return out;
+  const arch = spec.architecture || {};
+  for (const k of ['before', 'after']) for (const p of (arch[k] && arch[k].pins) || []) if (p && typeof p === 'object') out.push({...p, at: k});
+  (spec.steps || []).forEach((s, i) => {
+    if (!s || typeof s !== 'object') return;
+    const at = 'step:' + (s.id || i + 1);
+    for (const p of (s.diagram && s.diagram.pins) || []) if (p && typeof p === 'object') out.push({...p, at});
+    for (const p of s.pins || []) if (p && typeof p === 'object') out.push({...p, at, loose: true});
+  });
+  return out;
+}
+// Pin numbers stay put from one version to the next: Q1, Q2… for questions, 1, 2… for the rest.
+function pinBadges() {
+  const b = {}; let n = 0, q = 0;
+  for (let v = 1; v <= S.v; v++) for (const p of pinsOf(verOf(v).spec)) { const k = pinKey(p); if (!(k in b)) b[k] = p.kind === 'question' ? 'Q' + (++q) : String(++n); }
+  return b;
+}
+const pinRev = p => (PIC && PIC.diff && PIC.diff.pins && PIC.diff.pins[pinKey(p)]) || '';
+const pinClass = p => p.kind === 'question' ? 'pc-question' : pinRev(p) === 'answered' || p.kind === 'decision' ? 'pc-decision' : 'pc-' + (RANKS[p.level] ? p.level : 'medium');
+const pinKind = p => p.kind === 'risk' ? `${RANKS[p.level] ? p.level : 'medium'} risk` : p.kind === 'question' ? 'open question'
+  : `decision${p.basis === 'documented' || pinRev(p) === 'answered' ? ' · your answer' : p.basis ? ' · ' + p.basis : ''}`;
+const pinBadge = p => `<span class="pn ${pinClass(p)}${p.kind === 'decision' ? ' sq' : ''}" data-pin="${esc(pinKey(p))}" title="${esc(p.label || '')}">${esc(PIC.B[pinKey(p)] || '?')}</span>`;
+const revTag = p => { const r = pinRev(p); return r ? `<span class="rtag">v${S.v}: ${esc(r)}</span>` : ''; };
+
+// Node ids and labels in a Mermaid source; the server's mermaid_nodes, ported.
+const MWORDS = new Set('flowchart graph td tb bt lr rl subgraph end classdef class style click linkstyle direction statediagram statediagram-v2 state note as of left right over sequencediagram participant actor alt else opt loop par and rect critical break autonumber activate deactivate'.split(' '));
+const FLOW_NODE = /(?<![\w-])([A-Za-z_][\w-]*)\s*(?:\(\[|\[\[|\[\(|\(\(|\{\{|\[|\(|\{|>)\s*"?([^"\])}\n|]*?)"?\s*(?:\]\)|\]\]|\)\]|\)\)|\}\}|\]|\)|\})/g;
+function mermaidNodes(src) {
+  src = String(src || '');
+  const head = (src.trim().split('\n')[0].trim().split(/\s+/)[0] || '').toLowerCase(), out = new Map();
+  if (head === 'sequencediagram') {
+    for (const m of src.matchAll(/^\s*(?:participant|actor)\s+([\w-]+)(?:\s+as\s+(.+?))?\s*$/gm)) out.set(m[1], (m[2] || m[1]).trim());
+    return out;
+  }
+  if (head.startsWith('statediagram')) {
+    for (const m of src.matchAll(/^\s*state\s+"([^"]+)"\s+as\s+([\w-]+)/gm)) out.set(m[2], m[1]);
+    for (const m of src.matchAll(/^\s*(\[\*\]|[\w-]+)\s*-->\s*(\[\*\]|[\w-]+)/gm)) for (const s of [m[1], m[2]]) if (s !== '[*]' && !out.has(s)) out.set(s, s);
+    return out;
+  }
+  const body = (src.includes('\n') ? src.slice(src.indexOf('\n') + 1) : '').replace(/\|[^|\n]*\|/g, ' ').replace(/-[-.]\s+[^-\n>]+?\s+-?[-.]+>/g, ' --> ');
+  for (const m of body.matchAll(FLOW_NODE)) if (!MWORDS.has(m[1].toLowerCase()) && !out.has(m[1])) out.set(m[1], m[2].trim() || m[1]);
+  for (let line of body.split('\n')) {
+    line = line.split('%%')[0].replace(/:::[\w-]+/g, '').trim();
+    if (!line || /^(classdef|class|style|click|linkstyle|subgraph|direction)\b/i.test(line)) continue;
+    for (const m of line.replace(FLOW_NODE, '$1').matchAll(/(?<![\w"[({>-])([A-Za-z_][\w-]*)(?![\w[({>"-])/g))
+      if (!MWORDS.has(m[1].toLowerCase()) && !out.has(m[1])) out.set(m[1], m[1]);
+  }
+  return out;
+}
+const findNode = (nodes, ref) => { const k = norm(ref); for (const [id, label] of nodes) if (k === id.toLowerCase() || k === norm(label)) return id; return null; };
+const byNode = (map, nodes, id) => { if (!map || typeof map !== 'object') return undefined; for (const k of Object.keys(map)) if (findNode(nodes, k) === id) return map[k]; return undefined; };
+const nodeClass = (src, id) => ((String(src).match(new RegExp(`(?<![\\w-])${id.replace(/[-]/g, '\\-')}(?:\\s*[\\[({>]+[^\\])}\\n]*[\\])}]+)?:::([\\w-]+)`)) || [])[1] || '');
+
+function diagramsOf(spec) {
+  const out = [], arch = spec.architecture || {};
+  for (const k of ['before', 'after']) if (arch[k] && typeof arch[k] === 'object') out.push([k, arch[k]]);
+  (spec.steps || []).forEach((s, i) => { if (s && s.diagram && typeof s.diagram === 'object') out.push(['step:' + (s.id || i + 1), s.diagram]); });
+  return out;
+}
+const diagramTitle = (key, d) => (d && d.title) || (key === 'before' ? 'Today' : key === 'after' ? 'After this plan' : 'How it works');
+const refLink = ref => {
+  const r = String(ref || '').trim(), isNew = r.startsWith('+'), [file, sym = ''] = r.replace(/^\+/, '').split('::');
+  const path = file.replace(/:L?\d+(?:-\d+)?$/, ''), name = sym.replace(/:L?\d+(?:-\d+)?$/, '');
+  const at = (r.match(/:L?(\d+)(?:-\d+)?$/) || [])[1] || (name && (verOf(S.v).lines || {})[`${path}::${name}`]) || '';
+  return {path, name, isNew, line: at ? +at : 0, text: path + (at ? ':' + at : '')};
+};
+// The plan's Open questions, as the Text tab lists them: what a question pin's `ask` counts.
+function openQuestions(text) { const tmp = document.createElement('div'); tmp.innerHTML = md(text); return questionItems(tmp).map(li => li.textContent.trim()); }
+function sectionText(text, heading) {
+  const lines = text.split('\n'), k = norm(heading);
+  const at = lines.findIndex(l => { const m = l.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/); return m && norm(m[2]) === k; });
+  if (at < 0) return '';
+  const level = lines[at].trim().match(/^#+/)[0].length, out = [];
+  for (const l of lines.slice(at + 1)) { const m = l.match(/^\s{0,3}(#{1,6})\s/); if (m && m[1].length <= level) break; out.push(l); }
+  return out.join('\n').trim();
+}
+const visibleNotes = () => editable() ? S.draft : (reviewOf(S.v) || {notes: []}).notes;
+
+function renderPic() {
+  const ver = verOf(S.v), spec = ver.spec, gen = ++picGen;
+  PIC = {spec, diff: ver.diff, prev: S.v > 1 ? verOf(S.v - 1).spec : null, dg: [], gen};
+  PIC.B = pinBadges();
+  const pins = pinsOf(spec), questions = pins.filter(p => p.kind === 'question' || pinRev(p) === 'answered');
+  const archPins = pins.filter(p => p.at === 'before' || p.at === 'after');
+  const top = archPins.filter(p => p.top && p.kind !== 'question' && pinRev(p) !== 'answered').slice(0, 2);
+  PIC.shown30 = new Set([...top, ...questions.slice(0, MAX_Q30)].map(pinKey));
+  PIC.oq = openQuestions(ver.text);
+  const steps = (spec.steps || []).filter(s => s && typeof s === 'object'), fp = ver.footprint || [];
+  const more = pins.filter(p => !PIC.shown30.has(pinKey(p))).length;
+  let h = warnBanner(ver);
+  h += `<div class="pcard strip"><span class="call">${S.v > 1 ? 'Review v' + S.v : 'Your review'}</span><p class="goal">${inline(spec.goal || P.title)}</p>
+    <div class="tally">${questions.length ? `${questions.map(pinBadge).join(' ')}<span class="qn">${questions.every(p => pinRev(p) === 'answered') ? 'answered' : `${questions.filter(p => p.kind === 'question').length} question${questions.length === 1 ? '' : 's'} for you`}</span><span class="sep"></span>` : ''}
+      ${top.length ? `${top.map(pinBadge).join(' ')}<span>top risk${top.length > 1 ? 's' : ''}</span>` : ''}${more ? `<button class="rchip" data-tab="deep">+${more} pin${more === 1 ? '' : 's'} in Deep</button>` : ''}<span class="sep"></span>
+      <span>${steps.length ? `${steps.length} step${steps.length === 1 ? '' : 's'} · ` : ''}${fp.length} file${fp.length === 1 ? '' : 's'}${fp.filter(f => f.change === 'added').length ? `, ${fp.filter(f => f.change === 'added').length} new` : ''}</span></div></div>`;
+  if (PIC.diff && PIC.prev) h += revStrip(pins);
+  const arch = spec.architecture || {};
+  const archList = key => archPins.filter(p => p.at === key && p.kind !== 'question' && pinRev(p) !== 'answered');
+  h += `<div class="arch${arch.before ? '' : ' one'}">${arch.before ? dgCard('before', arch.before, {list: archList('before')}) : ''}${dgCard('after', arch.after, {tag: 'v' + S.v, list: archList('after')})}</div>`;
+  h += `<div class="pcards">${top.map(riskCard).join('')}${questions.slice(0, MAX_Q30).map(qCard).join('')}</div>`;
+  if (questions.length > MAX_Q30) h += `<div class="pcards" data-tier="deep">${questions.slice(MAX_Q30).map(qCard).join('')}</div>`;
+  if (fp.length) h += footprint(fp);
+  if (S.tab === 'glance' && steps.length) h += `<div class="next"><span><b>Deep</b> adds ${steps.length} step${steps.length === 1 ? '' : 's'}${more ? ` and ${more} more pin${more === 1 ? '' : 's'}` : ''}</span><button data-tab="deep">Open Deep →</button></div>`;
+  if (S.tab === 'deep' && steps.length) h += `<div class="steps"><h4>Steps</h4>${steps.map((s, i) => stepHtml(s, i, steps.length, pins)).join('')}</div>`;
+  $('vis').innerHTML = h;
+  drawPic(gen);
+}
+function warnBanner(ver) {
+  const w = ver.warnings || [];
+  if (!w.length) return '';
+  return `<details class="pwarn"><summary>${ver.spec ? `The picture has ${w.length} problem${w.length === 1 ? '' : 's'}; it is drawn as far as it goes` : 'The whiteboard block could not be drawn; this is the text'}</summary><ul>${w.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>`;
+}
+function revStrip(pins) {
+  const t = {a: 0, d: 0, c: 0}, redrawn = [];
+  for (const [key, r] of Object.entries(PIC.diff.diagrams || {})) {
+    t.a += (r.added || []).length; t.d += (r.removed || []).length; t.c += (r.changed || []).length;
+    if (key.startsWith('step:') && (r.redrawn || r.new)) redrawn.push(key.slice(5));
+  }
+  const answered = pins.filter(p => pinRev(p) === 'answered'), other = pins.filter(p => pinRev(p) && pinRev(p) !== 'answered');
+  const td = diffHtml(verOf(S.v - 1).text, verOf(S.v).text), ck = earlierChecks();
+  return `<div class="revs"><b>Since v${S.v - 1}</b><span class="rchip">nodes <span class="a">+${t.a}</span> <span class="d">−${t.d}</span> <span class="c">~${t.c}</span></span>
+    ${answered.length ? `<span class="rchip">${answered.map(p => esc(PIC.B[pinKey(p)])).join(' ')} answered</span>` : ''}
+    ${other.map(p => `<span class="rchip">pin ${esc(PIC.B[pinKey(p)])} ${esc(pinRev(p))}</span>`).join('')}
+    ${redrawn.length ? `<span class="rchip">step${redrawn.length > 1 ? 's' : ''} ${redrawn.map(esc).join(', ')} redrawn</span>` : ''}
+    <button class="rchip" id="totext">text <span class="a">+${td.add}</span> <span class="d">−${td.del}</span></button>
+    ${ck ? `<span class="rchip ${ck.chk ? 'chk' : 'ok'}" style="margin-left:auto">${ck.chk ? '● ' : '✓ '}${ck.ok} of ${ck.n} notes addressed</span>` : ''}</div>`;
+}
+function pinList(pins) {
+  if (!pins.length) return '';
+  return `<ul class="plist" data-tier="deep">${pins.map(p => `<li class="${pinClass(p)}" data-pin="${esc(pinKey(p))}">${pinBadge(p)}
+    <div><b>${inline(p.label || '')}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${inline(p.text || '')}</span>${revTag(p)}${noteMark('pin', pinKey(p))}</div></li>`).join('')}</ul>`;
+}
+const noteMark = (type, key) => visibleNotes().map((n, i) => n.anchor && n.anchor.type === type && n.anchor.pin === key ? `<span class="mine">✎${i + 1}</span>` : '').join('');
+function riskCard(p) {
+  return `<div class="pcard qc ${pinClass(p)}" data-pin="${esc(pinKey(p))}"><div class="qh">${pinBadge(p)}<b>${inline(p.label || '')}</b></div>
+    <div class="on"><span class="k" style="margin:0">${esc(pinKind(p))}</span>${p.node ? ` on <code>${esc(p.node)}</code>` : ''}</div><div class="body">${inline(p.text || '')}${revTag(p)}${noteMark('pin', pinKey(p))}</div></div>`;
+}
+const questionQuote = p => (Number.isInteger(p.ask) && PIC.oq[p.ask - 1]) || p.label || '';
+function qCard(p) {
+  const key = pinKey(p), tier = PIC.shown30.has(key) ? '' : ' data-tier="deep"';
+  if (pinRev(p) === 'answered') {
+    const was = pinsOf(PIC.prev).find(x => pinKey(x) === key) || {};
+    return `<div class="pcard qc done"${tier} data-pin="${esc(key)}"><div class="qh">${pinBadge(p)}<b>${inline(p.label || '')}</b></div>
+      <div class="on">was: ${esc(was.label || '')}</div><div class="body">${inline(p.text || '')}${revTag(p)}</div></div>`;
+  }
+  const quote = questionQuote(p), mine = visibleNotes().find(n => n.kind === 'answer' && norm(n.quote) === norm(quote));
+  const opts = (Array.isArray(p.options) ? p.options : []).map(o => `<button class="opt" data-opt="${esc(o)}" aria-pressed="${!!mine && norm(mine.text).startsWith(norm(o))}"${editable() ? '' : ' disabled'}>${esc(o)}</button>`).join('');
+  const box = editable() ? `<input type="text" data-q="${esc(key)}" placeholder="${p.options && p.options.length ? 'Or answer in your own words…' : 'Your answer…'}" aria-label="Your answer to ${esc(PIC.B[key])}" value="${esc(mine ? mine.text : '')}">`
+    : mine ? `<div class="ans"><span>Your answer:</span> ${esc(mine.text)}</div>` : '';
+  return `<div class="pcard qc pc-question"${tier} data-pin="${esc(key)}"><div class="qh">${pinBadge(p)}<b>${inline(p.label || '')}</b></div>
+    <div class="on">${p.node ? `on <code>${esc(p.node)}</code> in the picture` : 'open question'}</div>${opts ? `<div class="opts">${opts}</div>` : ''}${box}</div>`;
+}
+function footprint(fp) {
+  return `<div class="pcard" style="margin-top:12px"><div class="fh"><b>Footprint</b><span class="hint">files the plan touches, sized by how many steps touch each</span>
+    <span class="legend"><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c0) 30%,var(--panel))"></i>logic</span><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c1) 30%,var(--panel))"></i>tests</span><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c4) 22%,var(--panel))"></i>docs</span><span><i class="lsw" style="background:transparent;border:2px solid var(--add)"></i>new file</span></span></div>
+    <div class="fmap">${fp.map(f => `<div class="tf r-${esc(f.role)}${f.change === 'added' ? ' new' : ''}" style="--w:${Math.max(1, f.steps)}" title="${esc(f.path)} · ${f.steps} step${f.steps === 1 ? '' : 's'}" data-copy="${esc(f.path)}"><span>${esc(f.path.split('/').pop())}</span>
+      <small>${f.change === 'added' ? '<em>new</em> · ' : f.change === 'removed' ? 'removed · ' : ''}${f.steps} step${f.steps === 1 ? '' : 's'}</small></div>`).join('')}</div></div>`;
+}
+function stepHtml(s, i, n, pins) {
+  const key = 'step:' + (s.id || i + 1), listed = (s.pins || []).filter(x => typeof x === 'string');
+  const own = pins.filter(p => (p.at === key || (listed.includes(pinKey(p)) && p.at !== key)) && p.kind !== 'question' && pinRev(p) !== 'answered');
+  const risk = RANKS[s.risk] ? s.risk : '';
+  const touch = (s.touches || []).map(r => { const l = refLink(r), ch = l.isNew ? 'added' : 'changed';
+    return `<li><button class="${ch}" data-copy="${esc(l.text)}" title="Copy ${esc(l.text)}"><small>${l.isNew ? 'new' : 'changes'}</small>${esc(l.path.split('/').pop())}${l.name ? ' · ' + esc(l.name) : ''}${l.line ? ':' + l.line : ''}</button></li>`; }).join('');
+  let body;
+  if (s.diagram && typeof s.diagram === 'object') body = dgCard(key, s.diagram, {caption: s.caption, list: own});
+  else {
+    const text = s.section ? sectionText(verOf(S.v).text, s.section) : '';
+    body = `<div class="pcard">${text || s.caption ? `<div class="stext md">${text ? md(text) : `<p>${inline(s.caption)}</p>`}</div>` : ''}${own.length ? pinList(own) : ''}</div>`;
+  }
+  return `<section class="step" id="st-${esc(s.id || i + 1)}"><div class="eye">Step ${i + 1} of ${n}${risk ? ` <span class="rb pc-${risk}">${risk} risk</span>` : ''}${s.section ? `<a data-section="${esc(s.section)}">§ ${esc(s.section)}</a>` : ''}</div>
+    <h3>${inline(s.title || s.section || 'Step ' + (i + 1))}</h3>${body}${touch ? `<ul class="touch"><li class="lead">Touches</li>${touch}</ul>` : ''}</section>`;
+}
+function dgCard(key, d, o = {}) {
+  const n = PIC.dg.length; PIC.dg.push({key, d});
+  const status = /:::(added|changed|removed)\b/.test(String(d.mermaid || ''));
+  const r = PIC.diff && PIC.diff.diagrams && PIC.diff.diagrams[key], rev = r && ((r.added || []).length + (r.removed || []).length + (r.changed || []).length);
+  const legend = status || rev ? `<div class="legend">${status ? '<span><i class="lsw st-added"></i>new</span><span><i class="lsw st-changed"></i>changed</span><span><i class="lsw st-removed"></i>removed</span>' : ''}${rev ? `<span class="rv"><i>v${S.v}</i>changed since v${S.v - 1}</span><span class="rv"><i class="gone">v${S.v - 1}</i>dropped in v${S.v}</span>` : ''}</div>` : '';
+  return `<div class="pcard dg" data-n="${n}"><header>${esc(diagramTitle(key, d))}${o.tag ? `<span class="tag">${esc(o.tag)}</span>` : ''}${editable() ? '<span class="hint">click a node to comment</span>' : ''}<button class="enl" data-enlarge="${n}" title="The whole diagram at full size">Enlarge</button></header>
+    <div class="canvas" id="pdg-${n}"><span class="wait">Drawing…</span></div>${legend}${o.caption ? `<div class="caption">${inline(o.caption)}</div>` : ''}${o.list ? pinList(o.list) : ''}</div>`;
+}
+// Nodes the new version dropped come back as ghosts, with their old edges dotted.
+function withGhosts(key, d) {
+  const r = PIC.diff && PIC.diff.diagrams && PIC.diff.diagrams[key], prev = PIC.prev && diagramsOf(PIC.prev).find(([k]) => k === key);
+  const src = String(d.mermaid || '');
+  if (!r || !prev || !(r.removed || []).length || !/^\s*(flowchart|graph)\b/.test(src)) return src;
+  const extra = [];
+  for (const {id} of r.removed) {
+    const ghost = 'ghost_' + id, re = new RegExp(`(?<![\\w-])${id}(?![\\w-])`);
+    for (const line of String(prev[1].mermaid).split('\n').slice(1)) {
+      if (!re.test(line) || !/-->|-\.->/.test(line)) continue;
+      extra.push(line.replace(/-\.->|-->/g, '-.-').replace(/\|[^|]*\|/g, '').replace(/:::[\w-]+/g, '')
+        .replace(new RegExp(`(?<![\\w-])${id}(?![\\w-])(\\s*\\["[^"]*"\\]|\\s*\\[[^\\]]*\\])?`), (m, shape) => `${ghost}${shape || ''}:::gone`));
+    }
+  }
+  return src + '\n' + extra.join('\n');
+}
+function nodeGroups(svg, label) {
+  const k = norm(label), gs = [];
+  for (const e of svg.querySelectorAll('text, tspan, span, p, div')) {
+    if ((e.children.length && e.tagName !== 'text') || norm(e.textContent) !== k) continue;
+    const g = e.closest('g.node') || e.closest('g');
+    if (g && !gs.includes(g)) gs.push(g);
+  }
+  return gs;
+}
+function mark(g, cls, html) { const m = document.createElementNS(SVGNS, 'g'); m.setAttribute('class', cls); m.innerHTML = html; g.appendChild(m); return m; }
+const svgScale = svg => { const vb = svg.viewBox.baseVal, w = svg.getBoundingClientRect().width; return vb && vb.width && w ? Math.max(1, vb.width / w) : 1; };
+function fitViewBox(svg) {  // from the whiteboard template: keep corner marks inside the picture
+  const vb = svg.viewBox.baseVal; if (!vb || !vb.width) return;
+  const bb = svg.getBBox(), pad = 6;
+  const x0 = Math.min(vb.x, bb.x - pad), y0 = Math.min(vb.y, bb.y - pad);
+  const x1 = Math.max(vb.x + vb.width, bb.x + bb.width + pad), y1 = Math.max(vb.y + vb.height, bb.y + bb.height + pad);
+  svg.setAttribute('viewBox', `${x0} ${y0} ${x1 - x0} ${y1 - y0}`);
+  if (svg.style.maxWidth) svg.style.maxWidth = `${x1 - x0}px`;
+}
+function attach(svg, key, d) {
+  const nodes = mermaidNodes(d.mermaid), k = svgScale(svg);
+  for (const [id, label] of nodes) nodeGroups(svg, label).forEach((g, i) => { g.classList.add('pl-node'); g.dataset.node = key + '|' + id; if (i) g.dataset.dup = '1'; });
+  const pins = pinsOf(PIC.spec).filter(p => p.at === key && !p.loose && p.node);
+  const on = {};
+  for (const p of pins) { const id = findNode(nodes, p.node); if (id) (on[id] ||= []).push(p); }
+  for (const [id, list] of Object.entries(on)) {
+    const g = svg.querySelector(`.pl-node[data-node="${CSS.escape(key + '|' + id)}"]:not([data-dup])`); if (!g) continue;
+    const bb = g.getBBox(); let x = bb.x + bb.width - 2;
+    for (const p of list) {
+      const label = PIC.B[pinKey(p)] || '?', w = (label.length > 1 ? 28 : 23) * Math.min(k, 1.6), cy = bb.y + 1, r = w / 2;
+      const shape = p.kind === 'decision' || pinRev(p) === 'answered' ? `<rect x="${x - r}" y="${cy - r * .92}" width="${w}" height="${r * 1.84}" rx="5"/>`
+        : label.length > 1 ? `<rect x="${x - r}" y="${cy - r * .8}" width="${w}" height="${r * 1.6}" rx="${r * .8}"/>` : `<circle cx="${x}" cy="${cy}" r="${r}"/>`;
+      const m = mark(g, `pinmark ${pinClass(p)}`, shape + `<text x="${x}" y="${cy}" text-anchor="middle" dominant-baseline="central" style="font-size:${12 * Math.min(k, 1.6)}px">${esc(label)}</text>`);
+      m.dataset.pin = pinKey(p); if (!PIC.shown30.has(pinKey(p))) m.dataset.tier = 'deep';
+      x -= w + 3;
+    }
+  }
+  const r = PIC.diff && PIC.diff.diagrams && PIC.diff.diagrams[key];
+  if (r) {
+    const tag = (label, kind) => {
+      const g = nodeGroups(svg, label)[0]; if (!g) return;
+      const bb = g.getBBox(), t = `${kind === 'removed' ? 'dropped' : kind === 'added' ? 'new' : 'changed'} in v${S.v}`;
+      const fs = 10.5 * k, h = fs * 1.6, w = t.length * fs * .58 + fs, x = bb.x + 2, y = bb.y - h * .6;
+      mark(g, 'revmark' + (kind === 'removed' ? ' gone' : ''), `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4"/><text x="${x + w / 2}" y="${y + h / 2}" text-anchor="middle" dominant-baseline="central" style="font-size:${fs}px">${t}</text>`);
+      if (kind === 'added') g.classList.add('revnew');
+    };
+    (r.added || []).forEach(l => tag(l, 'added')); (r.changed || []).forEach(l => tag(l, 'changed')); (r.removed || []).forEach(x => tag(x.label, 'removed'));
+  }
+  fitViewBox(svg);
+}
+// Mermaid fits a diagram to its panel by shrinking it, labels and all. Below
+// MIN_SCALE the labels get hard to read (Mermaid draws them at 16px), so at 30 s a
+// top-down flowchart that is too tall is tried left to right, and whatever
+// is still too big is drawn at MIN_SCALE in a panel that scrolls. Enlarge
+// shows any diagram at full size.
+const MIN_SCALE = 0.8;
+const drawnScale = svg => { const vb = svg.viewBox.baseVal, r = svg.getBoundingClientRect(); return vb && vb.width && r.width ? Math.min(r.width / vb.width, r.height / vb.height) : 1; };
+async function drawReadable(mm, el, id, src, flip) {
+  el.classList.remove('wide');
+  el.innerHTML = (await mm.render(id, src)).svg;
+  const svg = el.querySelector('svg'), k = drawnScale(svg);
+  const cap = parseFloat(getComputedStyle(svg).maxHeight), TD = /^(\s*(?:flowchart|graph))\s+(TD|TB)\b/i;
+  if (flip && k < MIN_SCALE && cap && svg.getBoundingClientRect().height >= cap - 1 && TD.test(src)) {
+    const first = el.innerHTML;
+    el.innerHTML = (await mm.render(id + '-lr', src.replace(TD, '$1 LR'))).svg;
+    if (drawnScale(el.querySelector('svg')) <= k) el.innerHTML = first;
+  }
+  return el.querySelector('svg');
+}
+// Draw at scale k exactly; the panel scrolls if that is bigger than it.
+function drawAt(el, svg, k) {
+  const vb = svg.viewBox.baseVal;
+  svg.removeAttribute('width');
+  Object.assign(svg.style, {width: vb.width * k + 'px', height: vb.height * k + 'px', maxWidth: 'none', maxHeight: 'none'});
+  el.classList.add('wide');
+}
+// Below MIN_SCALE, draw at MIN_SCALE and let the panel scroll.
+function keepReadable(el, svg) { if (drawnScale(svg) < MIN_SCALE) drawAt(el, svg, MIN_SCALE); }
+// Today and After are read side by side, so they share one scale: the
+// largest at which both fit, but not below ARCH_MIN.
+const ARCH_MIN = 0.7;
+function sameScale(pair) {
+  const k = Math.min(1, ...pair.map(([, svg]) => drawnScale(svg)));
+  for (const [el, svg] of pair) drawAt(el, svg, Math.max(ARCH_MIN, k));
+}
+// Today and After share the row by the width each needs, within 35-65%.
+function shareArch() {
+  const ws = ['before', 'after'].map(k => { const i = PIC.dg.findIndex(x => x.key === k), svg = i >= 0 && $('pdg-' + i) && $('pdg-' + i).querySelector('svg'); return svg ? svg.viewBox.baseVal.width : 0; });
+  const arch = $('vis').querySelector('.arch');
+  if (!arch || !ws[0] || !ws[1]) return;
+  const f = Math.min(.65, Math.max(.35, ws[0] / (ws[0] + ws[1])));
+  arch.style.gridTemplateColumns = `minmax(0, ${f}fr) minmax(0, ${1 - f}fr)`;
+}
+// The Plans tab shows each plan's After diagram on its card. The tab
+// doesn't load Mermaid, so this page draws it once per version and saves a
+// PNG. Its labels are plain SVG text: a canvas drawn from HTML labels
+// (foreignObject) can't be exported. The grey and the status colours read
+// on the tab's light and dark backgrounds alike.
+const THUMB_H = 300, THUMB_W = 1000;  // pixels; the card shows it 150px tall
+const thumbsTried = new Set();
+async function saveThumb(mm) {
+  const ver = verOf(S.v), after = ver.spec && ver.spec.architecture && ver.spec.architecture.after;
+  if (!after || ver.thumb || thumbsTried.has(S.v)) return;
+  thumbsTried.add(S.v);
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;left:-10000px;top:0;width:2000px';
+  document.body.append(box);
+  try {
+    const grey = '#8a8a84';
+    mm.initialize({startOnLoad: false, securityLevel: 'strict', theme: 'base', htmlLabels: false, fontFamily: 'system-ui, sans-serif',
+      flowchart: {htmlLabels: false, useMaxWidth: false}, sequence: {useMaxWidth: false},
+      themeVariables: {background: 'transparent', primaryColor: grey + '22', primaryBorderColor: grey, primaryTextColor: grey, secondaryColor: grey + '22',
+        tertiaryColor: grey + '11', lineColor: grey, textColor: grey, edgeLabelBackground: 'transparent', fontSize: '16px'}});
+    let src = String(after.mermaid || '');
+    if (/^\s*(flowchart|graph)\b/.test(src)) src += '\n  classDef added fill:#2f9e5a33,stroke:#2f9e5a,stroke-width:2px\n  classDef changed fill:#d4880f33,stroke:#d4880f,stroke-width:2px\n  classDef removed fill:#d6453a22,stroke:#d6453a,stroke-dasharray:4 3';
+    box.innerHTML = (await mm.render(`pthumb-${S.v}-${Date.now()}`, src)).svg;
+    const svg = box.querySelector('svg'), vb = svg.viewBox.baseVal;
+    const k = Math.min(THUMB_H / vb.height, THUMB_W / vb.width), w = Math.max(1, Math.round(vb.width * k)), h = Math.max(1, Math.round(vb.height * k));
+    svg.removeAttribute('style'); svg.setAttribute('width', w); svg.setAttribute('height', h);
+    const img = new Image();
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+    await img.decode();
+    const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+    const png = await new Promise(ok => canvas.toBlob(ok, 'image/png'));
+    const r = await fetch(`/api/plans/${P.label}/thumb?v=${S.v}`, {method: 'POST', headers: {...W, 'Content-Type': 'image/png'}, body: png});
+    if (r.ok) ver.thumb = true;
+  } catch {
+    // No thumbnail: the card keeps its text.
+  } finally { box.remove(); }
+}
+function enlarge(n) {
+  const svg = $('pdg-' + n) && $('pdg-' + n).querySelector('svg'); if (!svg) return;
+  let box = $('enlarge');
+  if (!box) { box = document.createElement('div'); box.id = 'enlarge'; box.hidden = true; document.body.append(box);
+    box.addEventListener('click', e => { if (e.target.closest('[data-close]')) box.hidden = true; }); }
+  const copy = svg.cloneNode(true), vb = svg.viewBox.baseVal;
+  copy.removeAttribute('style'); copy.setAttribute('width', vb.width); copy.setAttribute('height', vb.height);
+  box.innerHTML = `<header><span>${esc(diagramTitle(PIC.dg[n].key, PIC.dg[n].d))}</span><button data-close>Close <kbd>esc</kbd></button></header>`;
+  box.append(copy); box.hidden = false;
+}
+function markNotes() {
+  if (!PIC) return;
+  $$('#vis .notemark').forEach(m => m.remove());
+  visibleNotes().forEach((n, i) => {
+    const a = n.anchor; if (!a || a.type !== 'node') return;
+    const g = $('vis').querySelector(`.pl-node[data-node="${CSS.escape(a.diagram + '|' + a.id)}"]:not([data-dup])`); if (!g) return;
+    const bb = g.getBBox(), cx = bb.x + bb.width - 4, cy = bb.y + bb.height, s = svgScale(g.ownerSVGElement);
+    mark(g, 'notemark', `<circle cx="${cx}" cy="${cy}" r="${9 * Math.min(s, 1.6)}"/><text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" style="font-size:${10 * Math.min(s, 1.6)}px">✎${i + 1}</text>`);
+  });
+}
+async function drawPic(gen) {
+  let mm;
+  try { mm = await loadMermaid(); }
+  catch (e) { for (const c of $$('#vis .canvas')) c.innerHTML = `<div class="err">${esc(e.message)}. The cards, pins and notes still work; the diagrams need it.</div>`; return; }
+  if (gen !== picGen) return;
+  mm.initialize({startOnLoad: false, securityLevel: 'strict', theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'neutral',
+    fontFamily: getComputedStyle(document.body).fontFamily, sequence: {useMaxWidth: true}, flowchart: {useMaxWidth: true, htmlLabels: true}});
+  const drawn = [];
+  for (let i = 0; i < PIC.dg.length; i++) {
+    const {key, d} = PIC.dg[i], el = $('pdg-' + i);
+    if (!el) continue;
+    try {
+      // Only 30 s is short of height; Deep lets a tall diagram stay tall.
+      const svg = await drawReadable(mm, el, `pmmd-${gen}-${i}`, withGhosts(key, d), S.tab === 'glance' && (key === 'before' || key === 'after'));
+      if (gen !== picGen) return;
+      drawn.push([el, svg, key, d]);
+    } catch (e) {
+      if (gen !== picGen) return;
+      el.innerHTML = `<div class="err">This diagram did not draw: ${esc(String(e.message || e).split('\n')[0])}</div>`;
+      document.getElementById('dpmmd-' + gen + '-' + i)?.remove();
+    }
+  }
+  shareArch();
+  const pair = drawn.filter(x => x[2] === 'before' || x[2] === 'after');
+  if (pair.length === 2) sameScale(pair);
+  for (const [el, svg, key, d] of drawn) { if (!pair.includes(drawn.find(x => x[0] === el)) || pair.length !== 2) keepReadable(el, svg); attach(svg, key, d); }
+  markNotes();
+  saveThumb(mm);
+}
+
+// Notes on the picture: on a node, a pin or a question. The quote is what the
+// note is about in words (a node's label, a pin's label, the question), so
+// the agent reads it as it reads a note on the text; the anchor says where.
+function placePop(rect) {
+  const pop = $('pop'), wrap = $('docw').getBoundingClientRect();
+  pop.hidden = false;
+  pop.style.left = Math.min(Math.max(8, rect.left - wrap.left), wrap.width - pop.offsetWidth - 16) + 'px';
+  pop.style.top = (rect.bottom - wrap.top + $('docw').scrollTop + 8) + 'px';
+}
+function openPicPop(info, quote, anchor, rect) {
+  S.range = null; S.quote = quote; S.anchor = anchor; setKind('comment');
+  $('pinfo').innerHTML = info;
+  $('pop').classList.toggle('ro', !editable());
+  $('pquote').textContent = editable() ? 'Your note goes to the agent with the others' : '';
+  $('ptext').value = '';
+  placePop(rect);
+  if (editable()) $('ptext').focus({preventScroll: true});
+}
+function openNodePop(g) {
+  const [key, id] = g.dataset.node.split('|'), entry = PIC.dg.find(x => x.key === key); if (!entry) return;
+  const d = entry.d, nodes = mermaidNodes(d.mermaid), label = nodes.get(id) || id, cls = nodeClass(d.mermaid, id);
+  const pins = pinsOf(PIC.spec).filter(p => p.at === key && p.node && findNode(nodes, p.node) === id);
+  const refs = [].concat(byNode(d.code, nodes, id) || []).map(refLink);
+  const note = byNode(d.notes, nodes, id);
+  $$('#vis .pl-node.sel').forEach(x => x.classList.remove('sel')); g.classList.add('sel');
+  openPicPop(`<h5>${esc(label)}${['added', 'changed', 'removed'].includes(cls) ? `<span class="st ${cls}">${cls === 'added' ? 'new' : cls}</span>` : ''}</h5>
+    <p>${esc(diagramTitle(key, d))}${note ? ' · ' + inline(String(note)) : ''}</p>
+    ${pins.length ? `<ul class="plist">${pins.map(p => `<li class="${pinClass(p)}">${pinBadge(p)}<div><b>${inline(p.label || '')}</b><span class="k">${esc(pinKind(p))}</span></div></li>`).join('')}</ul>` : ''}
+    ${refs.length ? `<div class="refs touch">${refs.map(l => `<button class="${l.isNew ? 'added' : 'changed'}" data-copy="${esc(l.text)}"><small>${l.isNew ? 'new' : 'code'}</small>${esc(l.text)}${l.name ? ' · ' + esc(l.name) : ''}</button>`).join('')}</div>` : ''}`,
+    label, {type: 'node', diagram: key, id, label}, g.getBoundingClientRect());
+}
+function openPinPop(key, rect) {
+  const p = pinsOf(PIC.spec).find(x => pinKey(x) === key); if (!p) return;
+  if (p.kind === 'question') { const input = $('vis').querySelector(`input[data-q="${CSS.escape(key)}"]`); if (input) { input.scrollIntoView({block: 'center', behavior: 'smooth'}); input.focus({preventScroll: true}); return; } }
+  openPicPop(`<h5>${pinBadge(p)} ${inline(p.label || '')}</h5><p><span class="k" style="color:var(--pc)">${esc(pinKind(p))}</span>${p.node ? ` · on ${esc(p.node)}` : ''}</p><p>${inline(p.text || '')}</p>`,
+    p.label || key, {type: 'pin', pin: key, label: p.label || ''}, rect);
+}
+function answerQuestion(key, text) {
+  const p = pinsOf(PIC.spec).find(x => pinKey(x) === key); if (!p) return;
+  setAnswer(questionQuote(p), text, {type: 'question', pin: key, ...(Number.isInteger(p.ask) ? {ask: p.ask} : {}), label: p.label || ''});
+  for (const b of $('vis').querySelectorAll(`.qc[data-pin="${CSS.escape(key)}"] .opt`)) b.setAttribute('aria-pressed', String(!!text && norm(text).startsWith(norm(b.dataset.opt))));
+}
+function showAnchor(a) {
+  const deep = a.type === 'node' ? a.diagram.startsWith('step:') : !PIC || !PIC.shown30.has(a.pin);
+  const go = () => {
+    const el = a.type === 'node' ? $('vis').querySelector(`.pl-node[data-node="${CSS.escape(a.diagram + '|' + a.id)}"]`) : $('vis').querySelector(`[data-pin="${CSS.escape(a.pin)}"]`);
+    if (!el) return;
+    el.scrollIntoView({block: 'center', behavior: 'smooth'});
+    if (a.type === 'node') { el.classList.add('sel'); setTimeout(() => el.classList.remove('sel'), 1600); }
+  };
+  if (S.tab === 'text' || (deep && S.tab === 'glance')) { setTab(deep ? 'deep' : 'glance'); setTimeout(go, 700); } else go();
+}
+function setTab(t) {
+  S.tab = t; store.set('tab', t); closePop(); renderTabs(); renderDoc();
+}
+function renderTabs() {
+  const tabs = $('tabs'); tabs.hidden = !hasPic();
+  tabs.innerHTML = [['glance', '30 s'], ['deep', 'Deep'], ['text', 'Text']].map(([k, l]) => `<button data-tab="${k}" aria-pressed="${S.tab === k}" title="${k === 'text' ? 'The plan as written' : k === 'deep' ? 'Every step and pin' : 'The goal, the picture, your questions'}">${l}</button>`).join('');
+}
+
+// An earlier note, checked against the picture now shown: by its anchor when
+// it has one and both versions have a picture.
+function checkAnchored(n) {
+  const a = n.anchor, diff = verOf(S.v).diff;
+  if (!a || !diff || !verOf(S.v).spec) return '';
+  if (a.type === 'node') {
+    const r = (diff.diagrams || {})[a.diagram] || {}, lab = norm(a.label);
+    const gone = (r.removed || []).some(x => x.id === a.id || norm(x.label) === lab) || r.dropped;
+    const changed = (r.changed || []).some(l => norm(l) === lab) || Object.values(r.renamed || {}).some(l => norm(l) === lab);
+    if (n.kind === 'remove') return gone ? '<div class="res ok">✓ Removed from the picture</div>' : '<div class="res chk">● Still in the picture. Check it.</div>';
+    return gone ? '<div class="res ok">✓ The node is gone from the picture</div>' : changed ? '<div class="res ok">✓ The node changed</div>' : '<div class="res chk">● The node is unchanged. Check it.</div>';
+  }
+  const r = (diff.pins || {})[a.pin];
+  if (a.type === 'question' || n.kind === 'answer') return r === 'answered' ? '<div class="res ok">✓ Became a decision</div>' : r === 'dropped' ? '<div class="res ok">✓ The question is gone</div>' : '';
+  if (n.kind === 'remove') return r === 'dropped' ? '<div class="res ok">✓ Pin removed</div>' : '<div class="res chk">● The pin is still there. Check it.</div>';
+  return r ? `<div class="res ok">✓ The pin changed (${esc(r)})</div>` : '<div class="res chk">● The pin is unchanged. Check it.</div>';
+}
+function earlierChecks() {
+  const before = S.v > 1 ? reviewOf(S.v - 1) : null;
+  if (!before || !before.notes.length) return null;
+  const tmp = document.createElement('div'); tmp.innerHTML = md(verOf(S.v).text);
+  const text = norm(tmp.textContent), res = before.notes.map(n => checkAnchored(n) || checkNote(n, text));
+  return {res, n: before.notes.length, ok: res.filter(c => c.includes('res ok')).length, chk: res.filter(c => c.includes('res chk')).length};
+}
+
 /* ------------------------------------------------------------- wiring */
 
-function render() { renderTop(); renderDoc(); renderSide(); }
+function render() { renderTop(); renderTabs(); renderDoc(); renderSide(); }
 async function refresh(force) {
   let next;
   try { const r = await fetch(`/api/plans/${P.label}`, {cache: 'no-store'}); if (!r.ok) return; next = await r.json(); } catch { return; }
@@ -5885,7 +6983,30 @@ async function refresh(force) {
 }
 
 $('vers').addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (!b) return; S.v = +b.dataset.v; S.view = 'doc'; closePop(); render(); });
-$('dbar').addEventListener('click', e => { if (e.target.closest('#dtoggle')) { S.view = S.view === 'diff' ? 'doc' : 'diff'; closePop(); renderDoc(); renderSide(); } });
+$('dbar').addEventListener('click', e => {
+  if (!e.target.closest('#dtoggle')) return;
+  if (showsPic()) { S.view = 'diff'; setTab('text'); renderSide(); return; }
+  S.view = S.view === 'diff' ? 'doc' : 'diff'; closePop(); renderDoc(); renderSide();
+});
+$('tabs').addEventListener('click', e => { const b = e.target.closest('button[data-tab]'); if (b) { S.view = 'doc'; setTab(b.dataset.tab); renderSide(); } });
+$('vis').addEventListener('click', async e => {
+  const t = e.target;
+  const tab = t.closest('button[data-tab]'); if (tab) { setTab(tab.dataset.tab); return; }
+  const enl = t.closest('[data-enlarge]'); if (enl) { enlarge(+enl.dataset.enlarge); return; }
+  if (t.closest('#totext')) { S.view = 'diff'; setTab('text'); renderSide(); return; }
+  const sec = t.closest('[data-section]');
+  if (sec) { S.view = 'doc'; setTab('text'); const h = [...$('doc').querySelectorAll('h1,h2,h3,h4,h5,h6')].find(x => norm(x.textContent) === norm(sec.dataset.section)); if (h) h.scrollIntoView({block: 'start'}); return; }
+  const copy = t.closest('[data-copy]');
+  if (copy) { toast((await copyText(copy.dataset.copy)) ? `Copied <code>${esc(copy.dataset.copy)}</code>` : esc(copy.dataset.copy)); return; }
+  const opt = t.closest('[data-opt]');
+  if (opt) { if (!editable()) return; const card = opt.closest('[data-pin]'), input = card.querySelector('input'); input.value = opt.dataset.opt; answerQuestion(card.dataset.pin, input.value); input.focus(); return; }
+  if (t.closest('input')) return;
+  const node = t.closest('.pl-node');
+  const pin = t.closest('[data-pin]');
+  if (pin && (t.closest('.pinmark') || t.closest('.plist li') || t.closest('.qh') || t.closest('.pn'))) { openPinPop(pin.dataset.pin, pin.getBoundingClientRect()); return; }
+  if (node && !node.dataset.node.includes('|ghost_')) { openNodePop(node); return; }
+});
+$('vis').addEventListener('input', e => { const q = e.target.dataset && e.target.dataset.q; if (q) answerQuestion(q, e.target.value); });
 $('doc').addEventListener('mouseup', () => setTimeout(() => { const sel = selectionInDoc(); if (sel) openPop(sel); }, 0));
 $('pk-comment').addEventListener('click', () => { setKind('comment'); $('ptext').focus(); });
 $('pk-remove').addEventListener('click', () => { setKind('remove'); $('ptext').focus(); });
@@ -5899,6 +7020,7 @@ $('notes').addEventListener('click', e => {
   const del = e.target.closest('[data-del]');
   if (del) { S.draft.splice(+del.dataset.del, 1); saveDraft(); renderSide(); renderDoc(); return; }
   const n = e.target.closest('.note');
+  if (n && n.dataset.anchor) { try { showAnchor(JSON.parse(n.dataset.anchor)); } catch {} return; }
   if (n && S.view === 'doc') { const r = rangeOf($('doc'), n.dataset.quote); if (r) { const top = r.getBoundingClientRect().top - $('docw').getBoundingClientRect().top; $('docw').scrollBy({top: top - 120, behavior: 'smooth'}); } }
 });
 $('decide').addEventListener('click', e => {
@@ -5915,7 +7037,11 @@ $('decide').addEventListener('input', e => {
   const way = P.hook ? 'as the answer to ExitPlanMode' : `to ${P.agent === 'claude' ? 'Claude' : P.agent || 'the agent'} as a new turn`;
   $('dhint').textContent = n ? `Sends ${n} note${n === 1 ? '' : 's'} ${way}` : 'Request changes needs a note';
 });
-addEventListener('keydown', e => { if (e.key === 'Escape' && !$('pop').hidden) closePop(); });
+addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('enlarge') && !$('enlarge').hidden) $('enlarge').hidden = true;
+  else if (e.key === 'Escape' && !$('pop').hidden) closePop();
+  else if (e.key === 'z' && hasPic() && !e.target.closest('input, textarea') && !e.metaKey && !e.ctrlKey) setTab(S.tab === 'glance' ? 'deep' : 'glance');
+});
 
 if (P) { loadDraft(); render(); setInterval(() => { if (!document.hidden) refresh(); }, 3000); }
 else document.body.innerHTML = '<p style="padding:40px;color:var(--faint)">No such plan.</p>';

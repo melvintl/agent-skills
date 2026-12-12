@@ -90,8 +90,46 @@ Use this when the user wants to see a plan before you act on it: they ask you to
    screenshot-inbox plan list        # every plan; --here: only those from this checkout
    ```
 
-4. **Changes requested**: revise the same file to address every note. A comment asks for a change to the text it quotes; a remove asks you to take that text out; an answer settles an open question, so turn it into a decision; a note on the whole plan applies throughout. Then publish the same file again. It becomes the next version of the same plan (P7 v2), and the user sees what changed and their notes checked against it. Do not publish it unchanged, and keep the title. End your turn again.
+4. **Changes requested**: revise the same file to address every note. A comment asks for a change to the text it quotes; a remove asks you to take that text out; an answer settles an open question, so turn it into a decision; a note on the whole plan applies throughout. A note on the picture names its node, pin or question in the block: change that part of the block too. Then publish the same file again. It becomes the next version of the same plan (P7 v2), and the user sees what changed and their notes checked against it. Do not publish it unchanged, and keep the title. End your turn again.
 5. **Approved**: go ahead with that version. Notes on an approval are for the implementation: take them into account.
+
+### A picture of the plan (optional)
+
+For a plan that changes how parts of the system fit together, end the markdown with a ```` ```whiteboard ```` block: JSON the page draws as a picture, in the shape of a whiteboard spec. The user sees the goal in one sentence, a Today and an After diagram with the risks and open questions pinned on their nodes, and can comment on a node or a pin. Skip it for small or linear plans.
+
+**Keep it quick.** Write the block once, in the same pass as the plan, with about 40 lines: two diagrams of at most 8 nodes, a few pins. Don't render it, preview it or redraw it; the page draws it in the browser. Publishing never fails because of the block: anything wrong with it shows as a warning on the page and in the command's output. Fix a warning only when it takes a moment (a typo in a node or symbol name); otherwise leave it.
+
+````
+```whiteboard
+{
+  "goal": "≤25 words: what changes, and what stays the same",
+  "architecture": {
+    "before": {"mermaid": "flowchart TD\n  S[\"Inbox server\"] --> W[\"workmux send\"]"},
+    "after": {
+      "mermaid": "flowchart TD\n  S[\"Inbox server\"]:::changed --> R[\"Delivery router\"]:::added",
+      "notes": {"Delivery router": "≤50 words, shown when the node is clicked"},
+      "code": {"Delivery router": "screenshot-inbox/screenshot_inbox.py::deliver_feedback"},
+      "pins": [
+        {"id": "stale", "node": "Delivery router", "kind": "risk", "level": "high", "top": true,
+         "label": "≤8 words", "text": "≤20 words: the consequence, and what to do"},
+        {"id": "who", "node": "Delivery router", "kind": "question", "ask": 1,
+         "label": "the question, short", "options": ["one answer", "another"]}
+      ]
+    }
+  },
+  "files": [{"path": "screenshot-inbox/screenshot_inbox.py", "symbols": {"Agents": "added", "deliver_feedback": "changed"}}],
+  "steps": [{"id": "router", "section": "3. One delivery router", "title": "≤12 words",
+             "touches": ["screenshot-inbox/screenshot_inbox.py::deliver_feedback", "+screenshot-inbox/pi/bridge.ts"]}]
+}
+```
+````
+
+- **Diagrams**: Mermaid, as in the whiteboard skill. Mark nodes `:::added`, `:::changed` or `:::removed`, and keep labels plain and on one line. `before` is optional; `after` is required.
+- **Pins** sit on a node, named by its label or its Mermaid id: `risk` (with `level`), `decision`, or `question`. A question's `ask` is its number under `## Open questions` in the markdown, so its answer is the same note in the Text tab. Give every pin an `id`. At most 3 questions show at first; mark the 1-2 worst risks `"top": true`.
+- **Files and symbols** replace a diff: refs are `path`, `path::symbol` or `path:120`; a leading `+` marks something the plan adds. The command checks them against the checkout with one `git grep`: a changed symbol must exist, a new one must not. The footprint sizes each file by how many steps touch it.
+- **Steps** are optional, one per step under `section`, the heading they illustrate. A step can have its own `diagram`; without one the page shows its text, files and `pins`.
+
+**When you revise**, update the block with the text: keep each pin's `id`, turn an answered question into a `decision` pin with the same `id`, and keep a node's Mermaid id when you rename it. The page then shows what changed on the picture, and checks the user's notes on nodes and pins against it.
 
 A plan you already wrote in the chat: when the user asks to review it in the inbox, publish the text from stdin, and revise it the same way with `--plan`:
 
