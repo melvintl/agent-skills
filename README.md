@@ -35,7 +35,7 @@ make link
 | Path | Contents |
 | --- | --- |
 | `skills/<name>/` | One skill per directory, each with a `SKILL.md` |
-| `screenshot-inbox/` | The Screenshot Inbox app (`screenshot_inbox.py` and its pages in `web/`), its browser overlay and Vite plugin (`annotate/`), and their tests |
+| `screenshot-inbox/` | The Screenshot Inbox app (`screenshot_inbox.py`, `inboxapp/`, and its pages in `web/`), its browser overlay and Vite plugin (`annotate/`), and their tests |
 | `skills.conf` | Which agents a skill is for, when not all of them |
 | `bin/link.sh` | The linker behind `make link`, `link-dry-run` and `doctor` |
 | `bin/check.sh` | The checks behind `make check` |
