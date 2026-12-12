@@ -630,7 +630,7 @@ def page_html(restored):
         "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
         "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
         "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "dockBlock", "excerptCard",
-        "docks", "shellQuote", "editorCommand")
+        "docks", "shellQuote", "editorCommand", "askBtn")
     return subprocess.run(["node", "-e", PAGE_HARNESS + functions + "\nrenderMain(); console.log(main.innerHTML);",
                            json.dumps(restored)], capture_output=True, text=True, check=True).stdout
 
@@ -660,6 +660,17 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
                     self.assertFalse(overlap_w > 1e-6 and overlap_h > 1e-6)
         areas = {c["item"]["i"]: c["w"] * c["h"] for c in cells}
         self.assertAlmostEqual(areas[0] / areas[1], 500 / 300, places=3)
+
+    def test_every_pin_the_verdict_and_each_chapter_can_be_asked_about(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = spec_fixture()
+            restored, _, _ = render_spec(spec, fixture_data(tmp))
+        asks = set(re.findall(r'data-ask="([^"]+)"', page_html(restored)))
+        pins = {f"pin:{p['n']}" for p in restored["pins"]}
+        self.assertTrue(pins)
+        self.assertEqual(asks, {"verdict", *pins, *(f"ch:{c['id']}" for c in spec["chapters"])})
+        # Opened as a file the page cannot reach the inbox: the buttons stay hidden.
+        self.assertIn(".ask { display: none !important; }", (HERE / "template.html").read_text())
 
     def test_layout_puts_pictures_first_and_states_each_pin_once(self):
         with tempfile.TemporaryDirectory() as tmp:

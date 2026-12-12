@@ -27,6 +27,11 @@ tunnel.
   Batches are grouped by the worktree of the app they came from, under the
   same coloured pills as the Agent Screenshots tab, with its branch, how many
   batches and open pins it has, and when the latest arrived.
+- **Whiteboard** tab: the reports the [`whiteboard`
+  skill](../skills/whiteboard/SKILL.md) wrote, one section per repo, each
+  with its verdict, risk and how many of your questions wait for the agent.
+  A card opens the report, served by the inbox at `/wb/<repo>/<report>/`,
+  where you can [ask the agent about it](#ask-about-a-whiteboard-report).
 
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
@@ -53,6 +58,7 @@ no login; the tunnel is the access control.
 | --- | --- |
 | `SCREENSHOT_INBOX_DIR` | `/tmp/screenshot-inbox` (gone after a reboot) |
 | `SCREENSHOT_INBOX_PORT` or `--port` | `8877` |
+| `WHITEBOARD_DIR` | `~/.cache/whiteboard` (`$XDG_CACHE_HOME/whiteboard`), where the whiteboard skill writes |
 | `--host` | `127.0.0.1` |
 
 ## Commands
@@ -66,12 +72,34 @@ no login; the tunnel is the access control.
 | `screenshot-inbox feedback F3` | Print feedback batch F3 as Markdown for an agent (`latest` for the newest from the checkout you are in, or the batch's folder) |
 | `screenshot-inbox feedback list [--here]` | List feedback batches, marking those from the checkout you are in (`--here`: only those) |
 | `screenshot-inbox feedback F3 --pin 2 --status done\|question\|open --reply "..."` | Record the agent's answer to a pin; the overlay shows it |
+| `screenshot-inbox questions REPORT` | Print your questions on a whiteboard report as Markdown for an agent (`REPORT` is its folder or `<repo>/<report>`; `list` lists the reports) |
+| `screenshot-inbox questions REPORT --q 2 --reply "..."` | Record the agent's answer to Q2; the report's page shows it |
 | `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
 
 `push` reads the repo and worktree from git: the repo is named after the main
 checkout (through `git rev-parse --git-common-dir`), the worktree after its
 directory, which is what workmux calls its handle. The main checkout shows as
 `main`.
+
+## Ask about a whiteboard report
+
+Open a report from the Whiteboard tab (not the `index.html` file: a page
+opened as a file can't reach the inbox, so it has no Ask buttons). Every pin,
+the verdict and each chapter get an **Ask** button, and the top bar a
+**Questions** button (or `q`) for the whole change. Write the question and
+press Send (⌘↵):
+
+1. The inbox adds it to `questions.json` next to the report, as Q1, Q2…, with
+   what it is about (the pin's text, the verdict or the chapter).
+2. It types `Use the whiteboard skill: answer question Q2 on the report in
+   <folder>` into the workmux agent of the checkout the report was made in,
+   the same way it hands over [feedback](#annotate-a-running-app). Without one
+   it copies the prompt and the toast says why.
+3. The agent reads the question with `screenshot-inbox questions <folder>`
+   and answers with `--q 2 --reply "..."`.
+4. The page checks every 3 seconds: the answer appears under the question,
+   or as a toast when the panel is closed, and the Ask button gets a dot
+   until you read it. **Follow up** continues the same question.
 
 ## Annotate a running app
 
@@ -208,6 +236,12 @@ cross-origin request, and only from `http://localhost:*`,
 Every other write still needs the `X-Screenshot-Inbox` header that other
 origins cannot send.
 
+`POST /api/wb/ask` answers only the inbox's own pages (the reports it
+serves), and only names reports in the whiteboard directory. A report's page
+is served from the inbox's origin, so the libraries it loads from CDNs
+(marked, DOMPurify, Mermaid, diff2html) run with the inbox's API in reach,
+as they already ran with your files when the page was opened from disk.
+
 Handing batches to agents means a page on a localhost port can start an
 agent turn: the prompt is fixed, but the notes it points the agent at are
 whatever the page sent. That is the same trust as before (you pasted the
@@ -234,6 +268,8 @@ The Feedback tab has the inbox's keys for moving (across its worktree
 sections), opening, copying the prompt and deleting; in its zoom view `i`
 lists every pin.
 
+In the Whiteboard tab, arrows move and `↵` opens the report in a new tab.
+
 `Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
 
 ## Data
@@ -246,6 +282,9 @@ feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and its conversation with the agent
 .thumbs/<id>                            thumbnails, made by the browser
 ```
+
+Questions on a whiteboard report live with the report, not in this directory:
+`<whiteboard dir>/<repo>/<report>/questions.json`, each with its conversation.
 
 Feedback numbers continue after a delete and restart at F1 when you clear the
 feedback (it moves to `archive/<stamp>/feedback/`). Batches are not split by

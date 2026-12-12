@@ -828,5 +828,134 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("empty", data["error"])
 
 
+
+def report(root, repo="myrepo", name="feat-x", checkout="/src/myrepo"):
+    """A whiteboard report as `wb.py render` leaves it."""
+    folder = root / repo / name
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("<!doctype html><title>report</title>")
+    si.write_json(folder / "spec.json", {"title": "Feature X", "risk": "low", "tagline": "Adds X.",
+                                         "verdict": {"call": "ready to merge", "because": "Tests pass."}})
+    si.write_json(folder / "hunks.json", {"meta": {"repo": checkout, "repo_name": repo, "base": "main",
+                                                   "head": name, "head_sha": "abc1234def"}, "files": [], "hunks": {}})
+    return folder
+
+
+class WhiteboardTest(unittest.TestCase):
+    """Questions on whiteboard reports, asked from the report's page."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.wb = self.tmp / "whiteboard"
+        self.folder = report(self.wb)
+        self.store = si.Store(self.tmp / "data", self.wb)
+        self.handed = []
+        def deliver(item, prompt=None):
+            self.handed.append((item, prompt))
+            return {"sent": True, "worktree": "feat-x"}
+        self.server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0, deliver))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r, data
+
+    def ask(self, body):
+        r, data = self.request("POST", "/api/wb/ask", json.dumps(body),
+                               {"X-Screenshot-Inbox": "1", "Content-Type": "application/json"})
+        return r, json.loads(data)
+
+    def test_lists_reports_with_their_questions(self):
+        (self.wb / "myrepo" / ".hidden").mkdir()
+        (self.wb / "myrepo" / ".hidden" / "index.html").write_text("x")
+        [item] = self.store.snapshot()[0]["whiteboard"]
+        self.assertEqual((item["id"], item["url"], item["title"], item["call"], item["checkout"]),
+                         ("myrepo/feat-x", "/wb/myrepo/feat-x/", "Feature X", "ready to merge", "/src/myrepo"))
+        self.assertEqual((item["questions"], item["waiting"], item["shot"]), (0, 0, None))
+        _, etag = self.store.snapshot()
+        si.add_message(self.folder, "user", "Why X?", target="verdict")
+        data, etag2 = self.store.snapshot()
+        self.assertNotEqual(etag, etag2)
+        self.assertEqual((data["whiteboard"][0]["questions"], data["whiteboard"][0]["waiting"]), (1, 1))
+        self.assertEqual(si.Store(self.tmp / "data").snapshot()[0]["whiteboard"], [])
+
+    def test_a_conversation_about_a_question(self):
+        q = si.add_message(self.folder, "user", "Why X?", target="pin:2", title="Pin 2 · X", context="high risk: X")
+        self.assertEqual((q["label"], q["target"], q["waiting"]), ("Q1", "pin:2", True))
+        si.add_message(self.folder, "agent", "Because **Y**.", n=1)
+        q = si.add_message(self.folder, "user", "And Z?", n=1)
+        self.assertEqual([(m["from"], m["text"]) for m in q["thread"]],
+                         [("user", "Why X?"), ("agent", "Because **Y**."), ("user", "And Z?")])
+        self.assertEqual(si.add_message(self.folder, "user", "Another", target="ch:a")["n"], 2)
+        with self.assertRaisesRegex(si.UserError, r"no question Q7 \(questions: Q1, Q2\)"):
+            si.add_message(self.folder, "agent", "x", n=7)
+        with self.assertRaisesRegex(si.UserError, "only the user"):
+            si.add_message(self.folder, "agent", "x")
+        with self.assertRaisesRegex(si.UserError, "empty"):
+            si.add_message(self.folder, "user", "  ", n=1)
+        md = si.questions_markdown(self.folder, si.read_questions(self.folder))
+        self.assertIn("## Q1 · Pin 2 · X — waiting for your answer", md)
+        self.assertIn("> high risk: X", md)
+        self.assertIn("Waiting for your answer: Q1, Q2.", md)
+
+    def test_serves_the_report_and_only_its_page_files(self):
+        r, _ = self.request("GET", "/wb/myrepo/feat-x")
+        self.assertEqual((r.status, r.getheader("Location")), (301, "/wb/myrepo/feat-x/"))
+        r, body = self.request("GET", "/wb/myrepo/feat-x/")
+        self.assertEqual((r.status, body), (200, b"<!doctype html><title>report</title>"))
+        for path in ("/wb/myrepo/feat-x/hunks.json", "/wb/myrepo/feat-x/questions.json", "/wb/myrepo/nope/",
+                     "/wb/..%2F..%2Fdata/feat-x/", "/wb/myrepo/feat-x/a/index.html"):
+            self.assertEqual(self.request("GET", path)[0].status, 404, path)
+
+    def test_asking_hands_the_question_to_the_agent_in_the_reports_checkout(self):
+        r, data = self.ask({"report": "myrepo/feat-x", "text": "Why X?", "target": "pin:2", "title": "Pin 2 · X"})
+        self.assertEqual(r.status, 201, data)
+        self.assertEqual(data["prompt"], f"Use the whiteboard skill: answer question Q1 on the report in {self.folder}")
+        self.assertEqual(self.handed, [({"toplevel": "/src/myrepo"}, data["prompt"])])
+        self.assertEqual(data["delivery"], {"sent": True, "worktree": "feat-x"})
+        r, data = self.ask({"report": "myrepo/feat-x", "text": "And Z?", "n": 1})
+        self.assertEqual(r.status, 200, data)
+        self.assertIn("answer my follow-up on question Q1", data["prompt"])
+        r, body = self.request("GET", "/api/wb/questions?report=myrepo/feat-x")
+        self.assertEqual([m["text"] for m in json.loads(body)["questions"][0]["thread"]], ["Why X?", "And Z?"])
+
+    def test_asking_refuses_what_it_cannot_place(self):
+        self.assertEqual(self.ask({"report": "myrepo/nope", "text": "x"})[0].status, 404)
+        self.assertEqual(self.ask({"report": str(self.folder), "text": "x"})[0].status, 404)
+        self.assertEqual(self.ask({"report": "myrepo/feat-x", "text": "x", "n": 4})[0].status, 400)
+        self.assertEqual(self.ask({"report": "myrepo/feat-x", "text": "x", "n": "1"})[0].status, 400)
+        r, _ = self.request("POST", "/api/wb/ask", json.dumps({"report": "myrepo/feat-x", "text": "x"}), {"Content-Type": "application/json"})
+        self.assertEqual(r.status, 403)
+        r, _ = self.request("OPTIONS", "/api/wb/ask", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
+        self.assertEqual(r.status, 403)
+        self.assertEqual(self.handed, [])
+
+    def test_cli_prints_and_answers_questions(self):
+        si.add_message(self.folder, "user", "Why X?", target="verdict", title="The verdict")
+        env = {**os.environ, "SCREENSHOT_INBOX_DIR": str(self.tmp / "data"), "WHITEBOARD_DIR": str(self.wb)}
+        def cli(*args):
+            return subprocess.run([sys.executable, str(SCRIPT), "questions", *args], env=env, capture_output=True, text=True)
+        r = cli("list")
+        self.assertRegex(r.stdout, r"myrepo/feat-x .* 1 question, 1 waiting +Feature X")
+        r = cli(str(self.folder / "index.html"))
+        self.assertIn("## Q1 · The verdict — waiting for your answer", r.stdout)
+        r = cli("myrepo/feat-x", "--q", "1", "--reply", "Because tests pass.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        last = si.read_questions(self.folder)[0]["thread"][-1]
+        self.assertEqual((last["from"], last["text"]), ("agent", "Because tests pass."))
+        self.assertIn("Every question is answered.", cli("myrepo/feat-x").stdout)
+        r = cli("myrepo/feat-x", "--q", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--q N and --reply", r.stderr)
+        self.assertIn("no whiteboard report at nope", cli("nope").stderr)
+
 if __name__ == "__main__":
     unittest.main()

@@ -315,6 +315,45 @@ svg [data-node] .nodeLabel, svg [data-node] > text { text-decoration: underline 
 #pop.open { display: block; }
 #pop h5 { margin: 0 28px 6px 0; font-size: 14.5px; }
 #pop .x { position: absolute; top: 6px; right: 6px; }
+
+/* ---------- questions to the agent: only when the Screenshot Inbox serves the page */
+.ask { display: none !important; }
+body.can-ask .ask { display: inline-flex !important; }
+button.ask { font-size: 11.5px; padding: 1px 7px; margin-left: 8px; color: var(--muted); border-color: var(--border); background: transparent; vertical-align: 1px; white-space: nowrap; }
+button.ask:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+button.ask.has { color: var(--accent); border-color: var(--accent); }
+button.ask .n { font-weight: 700; }
+button.ask .n:empty { display: none; }
+button.ask.new::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+header.top button.ask { font-size: 12.5px; padding: 5px 10px; margin: 0 2px; }
+.pinindex td.a { width: 1%; white-space: nowrap; text-align: right; }
+#qa { position: fixed; top: var(--top-h); right: 0; bottom: 0; z-index: 65; width: min(440px, 100vw); display: none; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
+#qa.open { display: flex; }
+.qa-head { display: flex; align-items: center; gap: 6px; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--border); }
+.qa-head h4 { margin: 0; text-transform: none; letter-spacing: normal; color: var(--text); flex: 1; min-width: 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qa-list { flex: 1; overflow: auto; padding: 12px 16px 16px; display: grid; gap: 12px; align-content: start; }
+.qa-empty { margin: 0; color: var(--muted); font-size: 14px; }
+.qa-q { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px 10px; }
+.qa-q.waiting { border-color: var(--accent); }
+.qa-q header { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.qa-q header b { color: var(--text); }
+.qa-q header a { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qa-q header .sp { flex: 1; }
+.qa-q header button { font-size: 12px; padding: 2px 6px; }
+.qa-msg { margin-top: 8px; font-size: 14px; line-height: 1.5; }
+.qa-msg .who { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--faint); }
+.qa-msg.agent .who { color: var(--accent); }
+.qa-msg.user .body { white-space: pre-wrap; }
+.qa-msg .body > :first-child { margin-top: 2px; } .qa-msg .body > :last-child { margin-bottom: 0; }
+.qa-msg .body pre { overflow: auto; background: var(--panel-2); padding: 8px; border-radius: 6px; }
+.qa-wait { margin-top: 8px; font-size: 12.5px; color: var(--muted); font-style: italic; }
+.qa-compose { border-top: 1px solid var(--border); padding: 10px 12px 12px; display: grid; gap: 8px; }
+.qa-compose textarea { width: 100%; min-height: 76px; resize: vertical; font: inherit; font-size: 14px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg); color: var(--text); }
+.qa-compose textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+.qa-compose .row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+.qa-compose .row .sp { flex: 1; }
+.qa-chip { display: inline-flex; gap: 2px; align-items: center; background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 0 0 0 8px; font-weight: 600; }
+.qa-chip button { padding: 2px 6px; color: inherit; }
 #pop .prose p { margin: .3em 0; }
 #pop .pins { padding: 6px 0; }
 #pop > button.primary { margin-top: 6px; }
@@ -490,9 +529,11 @@ details.code.all .hunks { border-top: 1px solid var(--border); border-radius: 10
   <tr><td><kbd>d</kbd></td><td>Unified / split diff</td></tr>
   <tr><td><kbd>c</kbd></td><td>Change map: color by role / risk</td></tr>
   <tr><td><kbd>t</kbd></td><td>Theme: auto / light / dark</td></tr>
+  <tr class="ask"><td><kbd>q</kbd></td><td>Questions to the agent</td></tr>
   <tr><td><kbd>Esc</kbd></td><td>Close dialogs</td></tr>
 </table></div></div></div>
 <div id="pop" role="dialog" aria-label="Node detail"></div>
+<aside id="qa" aria-label="Questions to the agent"></aside>
 <div id="modal"><div class="bar"><button data-z="1.25">+</button><button data-z="0.8">−</button><button data-z="0">Fit</button><button id="modal-close">Close <kbd>Esc</kbd></button></div><div class="stage"><div></div></div><div class="help">Scroll to zoom · drag to pan · click a highlighted node to jump to its code</div></div>
 <script>
 const D = /*__DATA__*/null;
@@ -531,6 +572,7 @@ const ICON = {
   auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>',
   code: '<path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-11.8 7L4 20l1.2-4.6A8 8 0 1 1 21 12z"/>',
   split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
   unified: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h10M7 17h6"/>',
 };
@@ -574,6 +616,7 @@ function renderTop() {
     <button class="ib" id="search-btn-sm" title="Jump to… (/)" aria-label="Jump to" style="display:none">${icon("search")}</button>
     <button class="ib hide-sm" id="mode-btn" title="Diff layout (d)"></button>
     <button class="ib hide-sm" id="expand-btn" title="Show / hide code in this section (e)" aria-label="Toggle code">${icon("code")}</button>
+    <button class="ask" data-ask="*" title="Questions to the agent (q)">${icon("chat")}<span class="hide-sm">Questions</span><span class="n"></span></button>
     <button class="ib" id="theme-btn" aria-label="Theme"></button>
     <button class="ib hide-sm" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("help")}</button>
     <div class="readbar" id="readbar"></div>`;
@@ -907,7 +950,7 @@ function pinList(pins) {
   const to = p => pinSpot[p.n] ? ` data-spotsel="${esc(pinSpot[p.n])}" title="Show its code"`
     : p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : "";
   return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${to(p)}>${pinBadge(p)}
-    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span></div></li>`).join("")}</ul>`;
+    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span>${askBtn("pin:" + p.n)}</div></li>`).join("")}</ul>`;
 }
 async function goPin(n) {
   pushBack(); closePop(); closeOverlays();
@@ -928,6 +971,139 @@ function openPop(n, key, x, y) {
   p.style.top = Math.max(8, Math.min(innerHeight - r.height - 8, y + 14)) + "px";
 }
 function closePop() { $("#pop").classList.remove("open"); }
+
+// --------------------------------------------------------------- questions
+// Served by the Screenshot Inbox at /wb/<repo>/<report>/, the page can ask
+// the agent about a pin, the verdict, a chapter or the whole change. The
+// inbox keeps each question in questions.json next to the report and hands
+// it to the agent through workmux; the agent answers with `screenshot-inbox
+// questions`, and the answer shows up here. Opened as a file, the page has
+// no Ask buttons.
+const QA = { on: false, report: "", list: [], stamp: "", scope: null, follow: null, sending: false };
+const askBtn = (target, label = "Ask") => `<button class="ask" data-ask="${esc(target)}" title="Ask the agent about this">${label}<span class="n"></span></button>`;
+const agentCount = q => q.thread.filter(m => m.from === "agent").length;
+const stampOf = qs => qs.map(q => q.n + ":" + q.thread.length).join(",");
+const unseen = q => agentCount(q) > ((store.get("qa:seen") || {})[q.n] || 0);
+const hhmm = at => { const d = new Date(at); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
+// What the agent is told the question is about.
+function qaTarget(t) {
+  if (t === "verdict") return { title: "The verdict", context: `${S.verdict.call}: ${plain(S.tagline)}\n${plain(S.verdict.because)}` };
+  const p = t.startsWith("pin:") && PINS.find(p => p.n === +t.slice(4));
+  if (p) return { title: `Pin ${p.n} · ${plain(p.label)}`, context: `${pinKind(p)}: ${plain(p.label)}\n${plain(p.text)}` };
+  const i = t.startsWith("ch:") ? chapters.findIndex(c => c.id === t.slice(3)) : -1;
+  if (i >= 0) return { title: `Chapter ${i + 1} · ${plain(chapters[i].title)}`, context: plain(chapters[i].caption || "") };
+  return { title: "The whole change", context: plain(S.title) };
+}
+async function qaFetch() {
+  const r = await fetch(`/api/wb/questions?report=${encodeURIComponent(QA.report)}`, { cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()).questions;
+}
+async function initQA() {
+  const m = location.protocol.startsWith("http") && location.pathname.match(/^\/wb\/([^/]+)\/([^/]+)\//);
+  if (!m) return;
+  QA.report = decodeURIComponent(m[1]) + "/" + decodeURIComponent(m[2]);
+  try { QA.list = await qaFetch(); } catch { return; }
+  QA.on = true; QA.stamp = stampOf(QA.list);
+  document.body.classList.add("can-ask");
+  updateAsk();
+  setInterval(qaPoll, 3000);
+}
+async function qaPoll() {
+  if (document.hidden || QA.sending) return;
+  let qs; try { qs = await qaFetch(); } catch { return; }
+  const stamp = stampOf(qs); if (stamp === QA.stamp) return;
+  const before = new Map(QA.list.map(q => [q.n, agentCount(q)]));
+  QA.list = qs; QA.stamp = stamp;
+  const fresh = qs.filter(q => agentCount(q) > (before.get(q.n) || 0));
+  const open = $("#qa").classList.contains("open");
+  if (open) renderQA();
+  updateAsk();
+  const missed = fresh.filter(q => !open || (QA.scope && QA.scope !== q.target));
+  if (missed.length) toast(`The agent answered ${missed.map(q => q.label).join(", ")}`, "Show", () => openQA(missed[0].target, missed[0].n));
+}
+// Each Ask button counts its questions; a dot marks an answer not yet read.
+function updateAsk() {
+  for (const b of $$("[data-ask]")) {
+    const t = b.dataset.ask, qs = t === "*" ? QA.list : QA.list.filter(q => q.target === t);
+    $(".n", b).textContent = qs.length ? (t === "*" ? "" : "· ") + qs.length : "";
+    b.classList.toggle("has", qs.length > 0); b.classList.toggle("new", qs.some(unseen));
+  }
+}
+function openQA(target, n) {
+  QA.scope = target && target !== "*" ? target : null;
+  const mine = QA.scope ? QA.list.filter(q => q.target === QA.scope) : [];
+  QA.follow = n || (mine.length ? mine[mine.length - 1].n : null);
+  renderQA(true); $("#qa").classList.add("open");
+  $("#qa-text")?.focus({ preventScroll: true });
+}
+function closeQA() { $("#qa").classList.remove("open"); }
+function qaCard(q) {
+  return `<article class="qa-q${q.waiting ? " waiting" : ""}" data-qn="${q.n}"><header><b>${q.label}</b>${QA.scope ? "" : `<a href="#" data-qa-scope="${esc(q.target)}" title="Only the questions about this">${esc(q.title || q.target)}</a>`}
+    <span class="sp"></span><button class="ib" data-qa-follow="${q.n}">Follow up</button></header>
+    ${q.thread.map(m => `<div class="qa-msg ${m.from === "agent" ? "agent" : "user"}"><div class="who">${m.from === "agent" ? "Agent" : "You"} · ${esc(hhmm(m.at))}</div>
+      <div class="body">${m.from === "agent" ? md(m.text) : esc(m.text)}</div></div>`).join("")}
+    ${q.waiting ? `<div class="qa-wait">Waiting for the agent…</div>` : ""}</article>`;
+}
+function renderQA(bottom) {
+  const p = $("#qa"), sc = QA.scope, info = qaTarget(sc || "report");
+  const qs = sc ? QA.list.filter(q => q.target === sc) : QA.list;
+  const ta = $("#qa-text"), draft = ta ? ta.value : "", focused = document.activeElement === ta;
+  const list = $(".qa-list", p), keep = list && !bottom ? list.scrollTop : null;
+  p.innerHTML = `<div class="qa-head"><h4 title="${esc(sc ? info.title : "")}">${esc(sc ? info.title : "Questions to the agent")}</h4>
+      ${sc && sc !== "report" ? `<button class="ib" data-qa-goto title="Show it on the page">Show</button>` : ""}
+      ${sc ? `<button class="ib" data-qa-all title="Every question on this report">All</button>` : ""}
+      <button class="ib" data-qa-close aria-label="Close" title="Close (Esc)">✕</button></div>
+    <div class="qa-list">${qs.map(qaCard).join("") || `<p class="qa-empty">${sc ? "No questions about this yet." : "No questions yet. Ask about a pin, the verdict or a chapter with its Ask button, or about the whole change below."}</p>`}</div>
+    <div class="qa-compose"><div class="row">${QA.follow ? `<span class="qa-chip">Follow-up to Q${QA.follow}<button class="ib" data-qa-new title="Ask a new question instead">✕</button></span>`
+      : `<span>New question about ${esc(sc ? info.title.toLowerCase().startsWith("the ") ? info.title.toLowerCase() : info.title : "the whole change")}</span>`}</div>
+      <textarea id="qa-text" placeholder="Ask the agent…" aria-label="Your question"></textarea>
+      <div class="row"><span class="sp">${/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"} Enter sends</span><button class="primary" data-qa-send>Send</button></div></div>`;
+  const nt = $("#qa-text"); nt.value = draft; if (focused) nt.focus({ preventScroll: true });
+  const nl = $(".qa-list", p); linkInline(nl); nl.scrollTop = keep ?? nl.scrollHeight;
+  // What the panel shows is read.
+  const seen = { ...(store.get("qa:seen") || {}) }; for (const q of qs) seen[q.n] = agentCount(q); store.set("qa:seen", seen);
+  updateAsk();
+}
+async function qaSend() {
+  const ta = $("#qa-text"), text = ta?.value.trim();
+  if (!text || QA.sending) return;
+  const target = QA.scope || "report";
+  const body = QA.follow ? { report: QA.report, text, n: QA.follow } : { report: QA.report, text, target, ...qaTarget(target) };
+  QA.sending = true; $("[data-qa-send]").disabled = true;
+  try {
+    const r = await fetch("/api/wb/ask", { method: "POST", headers: { "Content-Type": "application/json", "X-Screenshot-Inbox": "1" }, body: JSON.stringify(body) });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+    const q = out.question, i = QA.list.findIndex(x => x.n === q.n);
+    if (i >= 0) QA.list[i] = q; else QA.list.push(q);
+    QA.stamp = stampOf(QA.list); QA.follow = q.n;
+    $("#qa-text").value = ""; renderQA(true);
+    const d = out.delivery;
+    if (d?.sent) toast(`Sent ${q.label} to the agent in ${d.worktree}`);
+    else { await copy(out.prompt); toast(`Saved ${q.label}; paste the copied prompt to the agent` + (d ? ` (${d.reason})` : "")); }
+  } catch (e) { toast("Could not send: " + e.message); }
+  finally { QA.sending = false; const b = $("[data-qa-send]"); if (b) b.disabled = false; }
+}
+function qaGoto(t) {
+  if (t.startsWith("pin:")) return goPin(t.slice(4));
+  if (t.startsWith("ch:")) return goTo("ch-" + t.slice(3), { push: true });
+  return goTo("overview", { push: true });
+}
+function qaClick(e, t) {
+  const b = t.closest("[data-qa-close], [data-qa-all], [data-qa-new], [data-qa-send], [data-qa-follow], [data-qa-scope], [data-qa-goto]");
+  if (!b) return false;
+  e.preventDefault();
+  const d = b.dataset;
+  if ("qaClose" in d) closeQA();
+  else if ("qaAll" in d) openQA("*");
+  else if ("qaScope" in d) openQA(d.qaScope);
+  else if ("qaGoto" in d) qaGoto(QA.scope);
+  else if ("qaSend" in d) qaSend();
+  else if ("qaNew" in d) { QA.follow = null; renderQA(); $("#qa-text").focus(); }
+  else if ("qaFollow" in d) { QA.follow = +d.qaFollow; renderQA(); $("#qa-text").focus(); }
+  return true;
+}
 
 // ------------------------------------------------------------- key spots
 // A dock lists one or more diagrams' key spots, most severe pin first, and
@@ -1201,6 +1377,7 @@ function verdictStrip() {
       ${hidden ? `<a class="more" href="#deep" data-only="glance" data-setzoom="deep">+${hidden} more in Deep</a>` : ""}
       <span class="sep"></span><a href="#evidence" data-goto="evidence">Evidence</a>${counts.map(([s, c]) => `<span class="ev ev-${s}">${c} ${s}</span>`).join("") || `<span class="none">no checks run</span>`}
       ${D.unexplained.length ? `<span class="sep"></span><a href="#unexplained" data-goto="unexplained" class="del">${D.unexplained.length} unexplained</a>` : ""}
+      ${askBtn("verdict", "Ask about the verdict")}
     </div><p class="why" data-tier="deep">${mdInline(v.because)}</p></div>`;
 }
 function archBlock() {
@@ -1224,7 +1401,7 @@ function pinIndex(id, title, lede, list, empty) {
   return `<section class="block" id="${id}" data-label="${title}"><div class="eyebrow">Index of pins</div><h3 class="ch">${title}</h3><p class="lede">${lede}</p>
     ${list.length ? `<div class="card"><table class="pinindex">${list.map(p => { const [sec, label] = where(p);
       return `<tr class="${pinClass(p)}"><td>${pinBadge(p)}</td><td title="${esc(plain(p.text))}"><b>${tx(p.label)}</b></td><td class="k">${esc(pinKind(p))}</td>
-        <td class="w"><a href="#${sec}" data-goto="${sec}">${label}</a></td></tr>`; }).join("")}</table></div>` : `<p class="lede">${empty}</p>`}</section>`;
+        <td class="w"><a href="#${sec}" data-goto="${sec}">${label}</a></td><td class="a">${askBtn("pin:" + p.n)}</td></tr>`; }).join("")}</table></div>` : `<p class="lede">${empty}</p>`}</section>`;
 }
 function evidenceBlock() {
   const v = S.verdict, nb = bulk.reduce((s, b) => s + b.hunks.length, 0), nc = new Set(chapters.flatMap(c => c.hunks)).size;
@@ -1253,7 +1430,7 @@ function renderMain() {
     h += `<section class="block chapter ${r ? "risk-" + r : ""}" id="ch-${esc(c.id)}" data-ch="${esc(c.id)}" data-label="Chapter ${i + 1} · ${esc(plain(c.title))}" data-crumb="${esc(crumb)}">
       <div class="chapter-top"><div class="eyebrow"><span class="chip" style="background:${color(i)}">${i + 1}</span>Chapter ${i + 1} of ${chapters.length}
       ${r ? `<span class="badge risk">${r} risk</span>` : ""}</div>
-      <label class="reviewed"><input type="checkbox" data-done="${esc(c.id)}"> reviewed</label></div>
+      <label class="reviewed"><input type="checkbox" data-done="${esc(c.id)}"> reviewed</label>${askBtn("ch:" + c.id, "Ask about this chapter")}</div>
       <h3 class="ch">${tx(c.title)}</h3>
       ${chapterBoard(c)}
       ${allHunks(c.hunks, c.hunk_notes)}
@@ -1292,6 +1469,8 @@ function toggleCodeInCurrent() {
 document.addEventListener("click", e => {
   const t = e.target;
   if (t.closest("#modal .bar")) return;
+  const ak = t.closest("[data-ask]"); if (ak) { e.preventDefault(); closePop(); return openQA(ak.dataset.ask); }
+  if (t.closest("#qa") && qaClick(e, t)) return;
   if (t.closest("#pop .x")) return closePop();
   const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock, .chips") }); }
   if (t.closest("[data-shut]")) return shutDock();
@@ -1330,7 +1509,8 @@ $("#scrim").addEventListener("click", () => toggleSide(false));
 function toggleMode() { diffMode = diffMode === "side-by-side" ? "line-by-line" : "side-by-side"; prefs.set("mode", diffMode); updateModeBtn(); redrawHunks(); toast(`Diff layout: ${diffMode === "side-by-side" ? "split" : "unified"}`); }
 document.addEventListener("change", e => { const id = e.target.dataset.done; if (id) setDone(id, e.target.checked); });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); shutDock(); if (narrow()) toggleSide(false); return; }
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.id === "qa-text") { e.preventDefault(); return qaSend(); }
+  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); shutDock(); closeQA(); if (narrow()) toggleSide(false); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
   if (e.target.matches("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($(".overlay.open") || $("#modal.open")) return;
@@ -1350,6 +1530,7 @@ document.addEventListener("keydown", e => {
   else if (k === "ArrowLeft" || k === "h") { if (stepSpot(-1)) e.preventDefault(); }
   else if (k === "c") setMapMode(mapMode === "role" ? "risk" : "role");
   else if (k === "?") $("#help").classList.add("open");
+  else if (k === "q" && QA.on) { e.preventDefault(); openQA("*"); }
   else if (k === "x") { const s = sections[currentIndex()]; const c = s?.el.dataset.ch; if (c) { setDone(c, !store.get("done:" + c)); toast(store.get("done:" + c) ? "Marked reviewed" : "Marked not reviewed"); } }
 });
 addEventListener("scroll", () => { onScroll(); closePop(); const o = openDock(); if (o && offView(picOf(o)) && offView(o.closest(".board"))) shutDock(o); }, { passive: true });
@@ -1377,6 +1558,7 @@ addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => {
   else if (location.hash.length > 1 && document.getElementById(location.hash.slice(1))) document.getElementById(location.hash.slice(1)).scrollIntoView();
   else restorePos();
   onScroll();
+  initQA();
   const st = document.createElement("script"); st.type = "application/json"; st.id = "wb-status";
   st.textContent = JSON.stringify(status); document.body.append(st);
 })().catch(e => { status.errors.push("page: " + e.message); const st = document.createElement("script"); st.type = "application/json"; st.id = "wb-status"; st.textContent = JSON.stringify(status); document.body.append(st); });
