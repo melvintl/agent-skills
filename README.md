@@ -6,8 +6,9 @@ currently Claude Code and pi.
 
 It also holds [Screenshot Inbox](screenshot-inbox/README.md), a small web app
 for passing screenshots between me and agents on a remote dev box, with a
-browser overlay for pinning feedback on a running app; its skill is
-`skills/screenshot-inbox`.
+browser overlay for pinning feedback on a running app and a page for
+reviewing an agent's plan; its skills are `skills/screenshot-inbox` and
+`skills/inbox-plan`.
 
 Skills that a tool installs and updates itself (Omarchy, hunk, workmux) are
 not kept here.

@@ -50,7 +50,8 @@ still clears everything.
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
 dependencies either. The agent side is the
-[`screenshot-inbox` skill](../skills/screenshot-inbox/SKILL.md).
+[`screenshot-inbox` skill](../skills/screenshot-inbox/SKILL.md), and the
+[`inbox-plan` skill](../skills/inbox-plan/SKILL.md) for plans.
 
 ## Run
 
@@ -167,12 +168,15 @@ another commit, they leave the page, and the next review moves them to
 An agent writes its plan to a markdown file and runs `screenshot-inbox plan
 plans/prune.md`; the plan shows up in the Plans tab as P7, and the agent ends
 its turn. It works the same for Claude Code and pi, in or out of plan mode.
+The agent does this through the `inbox-plan` skill, which runs only when you
+name the inbox or a plan (P7); ordinary planning and Claude Code plan mode keep
+their own approval, unless the plan-mode hook below is installed.
 
 1. Open P7. Select text and choose **Comment** (say what should change) or
    **Remove**; `↵` saves the note. Items under an `Open questions` heading get
    an answer box. A note on the whole plan goes under the notes.
 2. Press **Request changes**. The inbox stores the numbered notes and types
-   `Use the screenshot-inbox skill and address the notes on plan P7 (…)` into
+   `Use the inbox-plan skill and address the notes on plan P7 (…)` into
    the workmux agent of the checkout the plan came from, the way it hands over
    [feedback](#annotate-a-running-app); without one it copies the prompt and
    the toast says why. The agent reads them with `screenshot-inbox plan P7`.
@@ -192,7 +196,7 @@ itself.
 ### A picture of the plan
 
 A plan whose markdown ends in a ```` ```whiteboard ```` block (see the
-screenshot-inbox skill for its shape) gets a picture, in the style of a
+inbox-plan skill for its shape) gets a picture, in the style of a
 whiteboard report: **30 s** shows the goal, a Today and an After diagram with
 the top risks and up to three open questions pinned on their nodes, the
 questions as cards to answer, and a footprint of the files the plan touches,

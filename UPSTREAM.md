@@ -13,7 +13,7 @@ Skills in `skills/` copied from other repos. Diff against upstream by hand to pu
 ## Local changes
 
 - `to-spec`: no issue tracker. Saves the spec to `docs/specs/<feature-slug>.md` instead of publishing an issue; dropped the triage label and the `/setup-matt-pocock-skills` pointer; glossary and ADRs are used only if the project has them.
-- `whiteboard` and `screenshot-inbox` are my own; they have no upstream.
+- `whiteboard`, `screenshot-inbox` and `inbox-plan` are my own; they have no upstream.
 
 ## Licences
 
