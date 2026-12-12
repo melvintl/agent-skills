@@ -469,6 +469,7 @@ class ServerTest(unittest.TestCase):
         r, body = self.request("GET", "/")
         self.assertEqual(r.status, 200)
         self.assertIn(b'"label":"A"', body)
+        self.assertIn(b'data-tab="feedback"', body)
         self.assertNotIn(b"__BOOT__*/;", body.split(b"window.__SI__ = ")[1][:20])
 
     def test_paste_list_poll_and_fetch(self):
