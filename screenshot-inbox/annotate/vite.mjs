@@ -137,7 +137,8 @@ export default function annotate(options = {}) {
     },
 
     resolveId(source, importer, opts) {
-      if (off || opts?.ssr || !RUNTIME.test(source) || !importer) return null;
+      // Another plugin's virtual module (\0...) is not ours to wrap.
+      if (off || opts?.ssr || !RUNTIME.test(source) || !importer || source.startsWith('\0')) return null;
       // The shim itself and dependencies import the real runtime.
       if (importer.startsWith(PREFIX) || importer.includes('/node_modules/')) return null;
       return PREFIX + source;

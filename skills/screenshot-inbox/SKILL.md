@@ -32,7 +32,7 @@ If the inbox looks empty but the user says they pasted something, the viewer pro
 
 ## Acting on feedback from the browser
 
-The page copies a prompt like `Use the screenshot-inbox skill and address feedback F3 (/tmp/screenshot-inbox/feedback/F3)`. Like letters, F numbers restart when the user clears their feedback, so resolve them each time; when the prompt has the folder, pass that instead of the label.
+The prompt, `Use the screenshot-inbox skill and address feedback F3 (/tmp/screenshot-inbox/feedback/F3)`, reaches you either typed into your session by the inbox (through workmux, when you run in the checkout the app is served from) or pasted by the user. Like letters, F numbers restart when the user clears their feedback, so resolve them each time; when the prompt has the folder, pass that instead of the label.
 
 ```sh
 screenshot-inbox feedback F3        # the batch as Markdown (or the folder path from the prompt)
@@ -62,6 +62,8 @@ Work through it:
    ```
 
    Use `question` when the note is ambiguous instead of guessing, and keep replies to one or two sentences.
+
+   The user can answer you from the page: reply to a question, or say a done pin is not fixed. That opens the pin again, and you get `Use the screenshot-inbox skill: I answered you on pin 2 of feedback F3 (…)`. Run `feedback F3`: the pin's `Conversation` ends with their answer. Act on it and record the pin again the same way.
 4. If the header has a "Heads up" line, the batch came from another checkout than the one you are in. Edit the files in the checkout it names, or ask the user before making the change in yours; never quietly edit your own copy of the same path.
 5. When you are done, summarise per pin. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
 

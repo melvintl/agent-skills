@@ -36,6 +36,7 @@
   };
   const CAPTURES = [['auto', 'Auto: tab capture, else page render'], ['tab', 'Tab capture only'], ['dom', 'Page render only'], ['none', 'No screenshot']];
   const DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
+  const SENT_KEY = 'inbox-annotate:sent';
 
   const prefs = {
     get(k, d) { try { const v = localStorage.getItem('inbox-annotate:' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -55,9 +56,12 @@
     busy: false,
     menu: false,
     batches: [],         // what this origin sent before, with the agent's replies
+    sent: {},            // batch id -> {pin n: status last seen}, for batches sent from this tab
+    stream: null,        // the tab capture, kept while the toolbar is open
     showReplies: prefs.get('replies', true),
     capture: CAPTURES.some(c => c[0] === prefs.get('capture')) ? prefs.get('capture') : 'auto',
     fab: prefs.get('fab', true),
+    deliver: prefs.get('deliver', true),   // hand each batch to the agent (workmux)
   };
 
   /* ------------------------------------------------------------ the DOM */
@@ -146,7 +150,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 .pop .row{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--faint);font-size:12px}
 .pop .row .grow{flex:1}
 .pop p{margin:4px 0;white-space:pre-wrap;color:var(--text)}
-.pop .reply{margin-top:6px;padding:6px 8px;border-radius:7px;background:var(--bg2);color:var(--dim)}
+.pop .reply{margin-top:6px;padding:6px 8px;border-radius:7px;background:var(--bg2);color:var(--dim);white-space:pre-wrap}
+.pop .reply.user{margin-left:24px;background:color-mix(in srgb,var(--accent) 14%,var(--bg2));color:var(--text)}
+.pop .reply small{display:block;font-size:11px;color:var(--faint)}
+.pop .answer{margin-top:8px;min-height:44px}
 .btn{height:26px;padding:0 10px;border-radius:7px;color:var(--dim)}
 .btn:hover{background:var(--bg2);color:var(--text)}
 .btn.primary{background:var(--accent);color:#fff}
@@ -871,6 +878,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       E.menu.hidden = true;
       E.toast.hidden = true;
       clearInterval(setOpen.timer);
+      stopStream();
       return;
     }
     if (!S.tool) setTool('inspect');
@@ -921,6 +929,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   function renderMenu() {
     E.menu.innerHTML = `<h5>Screenshot</h5>`
       + CAPTURES.map(([k, label]) => `<button data-capture="${k}"><i>${S.capture === k ? '✓' : ''}</i>${esc(label)}</button>`).join('')
+      + `<h5>Send</h5><button data-pref="deliver"><i>${S.deliver ? '✓' : ''}</i>Straight to the agent (workmux), else copy the prompt</button>`
       + `<h5>Show</h5><button data-pref="replies"><i>${S.showReplies ? '✓' : ''}</i>The agent's replies on this page</button>`
       + `<button data-pref="fab"><i>${S.fab ? '✓' : ''}</i>The corner button (Alt+A always works)</button>`
       + `<h5>Inbox</h5><button data-pref="inbox"><i></i>Open ${esc(INBOX.replace(/^https?:\/\//, ''))}</button>`;
@@ -931,6 +940,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     if (b.dataset.capture) { S.capture = b.dataset.capture; prefs.set('capture', S.capture); }
     else if (b.dataset.pref === 'replies') { S.showReplies = !S.showReplies; prefs.set('replies', S.showReplies); renderGhosts(); }
     else if (b.dataset.pref === 'fab') { S.fab = !S.fab; prefs.set('fab', S.fab); }
+    else if (b.dataset.pref === 'deliver') { S.deliver = !S.deliver; prefs.set('deliver', S.deliver); }
     else if (b.dataset.pref === 'inbox') window.open(INBOX + '/#f', '_blank', 'noopener');
     renderMenu();
   });
@@ -951,6 +961,12 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   });
   E.fab.addEventListener('click', () => setOpen(true));
   E.toast.addEventListener('click', async e => {
+    if (e.target.closest('[data-act="show-replies"]')) {
+      E.toast.hidden = true;
+      if (!S.showReplies) { S.showReplies = true; prefs.set('replies', true); }
+      if (S.open) renderGhosts(); else setOpen(true);
+      return;
+    }
     const b = e.target.closest('[data-copy]');
     if (b) b.textContent = (await copyText(b.dataset.copy)) ? 'Copied' : 'Could not copy';
   });
@@ -1017,7 +1033,12 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 
   /* ----------------------------------------------------------- capture */
 
-  async function captureTab() {
+  // The browser asks before every getDisplayMedia, so the first Send asks and
+  // later ones reuse the stream until the toolbar closes or the user stops
+  // sharing. The browser shows that the tab is shared meanwhile.
+  async function tabStream() {
+    const kept = S.stream;
+    if (kept && kept.track.readyState === 'live') return {...kept, fresh: false};
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) throw new Error('getDisplayMedia is not available');
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {displaySurface: 'browser', frameRate: 30},
@@ -1027,23 +1048,38 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       surfaceSwitching: 'exclude',
       monitorTypeSurfaces: 'exclude',
     });
+    const track = stream.getVideoTracks()[0];
+    const video = document.createElement('video');
+    video.muted = true; video.playsInline = true; video.srcObject = stream;
     try {
-      const track = stream.getVideoTracks()[0];
-      const surface = (track.getSettings && track.getSettings().displaySurface) || '';
-      const video = document.createElement('video');
-      video.muted = true; video.playsInline = true; video.srcObject = stream;
       await video.play();
-      // Let the permission prompt go and our toolbar disappear from the frame.
-      await sleep(350);
-      await frames(2);
-      const c = document.createElement('canvas');
-      c.width = video.videoWidth; c.height = video.videoHeight;
-      c.getContext('2d').drawImage(video, 0, 0);
-      video.srcObject = null;
-      return {method: 'display-media', dataUrl: c.toDataURL('image/png'), ...(surface && surface !== 'browser' ? {surface} : {})};
-    } finally {
+    } catch (e) {
       stream.getTracks().forEach(t => t.stop());
+      throw e;
     }
+    S.stream = {stream, track, video};
+    track.addEventListener('ended', () => { if (S.stream && S.stream.track === track) stopStream(); });
+    return {...S.stream, fresh: true};
+  }
+
+  function stopStream() {
+    if (!S.stream) return;
+    S.stream.video.srcObject = null;
+    S.stream.stream.getTracks().forEach(t => t.stop());
+    S.stream = null;
+  }
+
+  async function captureTab() {
+    const {track, video, fresh} = await tabStream();
+    const surface = (track.getSettings && track.getSettings().displaySurface) || '';
+    // Let the permission prompt go (first time) and the frame without our
+    // toolbar reach the video.
+    await sleep(fresh ? 350 : 250);
+    await frames(2);
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+    return {method: 'display-media', dataUrl: c.toDataURL('image/png'), ...(surface && surface !== 'browser' ? {surface} : {})};
   }
 
   const loaded = {};
@@ -1178,7 +1214,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       host.classList.remove('capturing');
     }
     try {
-      const r = await fetch(INBOX + '/api/feedback', {
+      const r = await fetch(INBOX + '/api/feedback' + (S.deliver ? '' : '?deliver=0'), {
         method: 'POST',
         headers: {...WRITE, 'Content-Type': 'application/json'},
         body: JSON.stringify(batchOf(shot)),
@@ -1187,12 +1223,21 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       if (!r.ok) throw new Error(res.error || r.statusText);
       S.pins = []; S.shapes = []; S.undo = []; S.note = '';
       save(); render();
-      const copied = await copyText(res.prompt);
+      if (res.id) { S.sent[res.id] = {}; saveSent(); }
       const how = METHOD_WORDS[shot.method] || shot.method;
-      toast(`<span class="msg"><b>Sent as ${esc(res.label)}</b> · ${copied ? 'prompt copied, paste it to your agent' : 'copy the prompt for your agent'}`
-        + `<small>Screenshot: ${esc(how)}${shot.error || shot.fallback ? ' — ' + esc(shot.error || shot.fallback) : ''}</small></span>`
-        + (copied ? '' : `<button class="btn primary" data-copy="${esc(res.prompt)}">Copy prompt</button>`), copied ? 6000 : 0);
-      loadReplies();
+      const shotLine = `<small>Screenshot: ${esc(how)}${shot.error || shot.fallback ? ' — ' + esc(shot.error || shot.fallback) : ''}</small>`;
+      const d = res.delivery;
+      if (d && d.sent) {
+        // The agent has it: leave the clipboard alone.
+        toast(`<span class="msg"><b>Sent ${esc(res.label)} to the agent in ${esc(d.worktree)}</b>${shotLine}</span>`, 6000);
+      } else {
+        const copied = await copyText(res.prompt);
+        const why = d && d.reason ? `<small>Not handed to an agent: ${esc(d.reason)}</small>` : '';
+        toast(`<span class="msg"><b>Sent as ${esc(res.label)}</b> · ${copied ? 'prompt copied, paste it to your agent' : 'copy the prompt for your agent'}`
+          + why + shotLine + '</span>'
+          + (copied ? '' : `<button class="btn primary" data-copy="${esc(res.prompt)}">Copy prompt</button>`), copied ? (why ? 9000 : 6000) : 0);
+      }
+      loadReplies(true);
     } catch (e) {
       toast(`<span class="msg"><b>Could not send</b>: ${esc(e.message || e)}<small>Is screenshot-inbox running and reachable at ${esc(INBOX)}? Your pins are kept.</small></span>`, 8000);
     } finally {
@@ -1205,16 +1250,65 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   /* ----------------------------------------------- the agent's replies */
 
   let repliesAt = 0;
-  async function loadReplies() {
-    if (Date.now() - repliesAt < 1500) return;
+  async function loadReplies(force) {
+    if (!force && Date.now() - repliesAt < 1500) return;
     repliesAt = Date.now();
     try {
-      const r = await fetch(INBOX + '/api/feedback/status', {cache: 'no-store'});
+      // Only this app's batches: another app may have used this port before.
+      const q = CTX && CTX.root ? '?root=' + encodeURIComponent(CTX.root) : '';
+      const r = await fetch(INBOX + '/api/feedback/status' + q, {cache: 'no-store'});
       if (!r.ok) return;
       S.batches = (await r.json()).batches || [];
     } catch { return; }
+    announce();
     renderGhosts();
   }
+
+  function saveSent() {
+    try { sessionStorage.setItem(SENT_KEY, JSON.stringify(S.sent)); } catch {}
+  }
+
+  // Tell the user when the agent answers a pin they sent from this tab,
+  // whether the toolbar is open or not.
+  function announce() {
+    const fresh = [];
+    const present = new Set(S.batches.map(b => b.id));
+    for (const b of S.batches) {
+      const seen = S.sent[b.id];
+      if (!seen) continue;
+      for (const p of b.pins) {
+        const before = seen[p.n] || 'open';
+        if (p.status === before) continue;
+        seen[p.n] = p.status;
+        if (p.status !== 'open') fresh.push({...p, label: b.label});
+      }
+    }
+    // Batches deleted from the inbox, or too old to be listed, are done.
+    for (const id of Object.keys(S.sent)) if (!present.has(id)) delete S.sent[id];
+    saveSent();
+    if (!fresh.length) return;
+    const mark = g => (g.status === 'done' ? '✓' : g.status === 'question' ? '?' : '');
+    const head = fresh.length === 1
+      ? `${esc(fresh[0].label)}.${fresh[0].n} ${mark(fresh[0])} ${fresh[0].status === 'question' ? 'the agent has a question' : 'done'}`
+      : `The agent answered ${fresh.length} pins`;
+    const cut = s => (s.length > 140 ? s.slice(0, 139) + '…' : s);
+    const lines = fresh.slice(0, 3).map(g => `<small>${fresh.length > 1 ? `<b>${esc(g.label)}.${g.n} ${mark(g)}</b> ` : ''}${esc(cut(g.reply || g.note || ''))}</small>`).join('');
+    const show = S.open && S.showReplies ? '' : '<button class="btn primary" data-act="show-replies">Show</button>';
+    toast(`<span class="msg"><b>${head}</b>${lines}</span>${show}`, fresh.some(g => g.status === 'question') ? 12000 : 6000);
+  }
+
+  // While the agent works, look for its answers: every few seconds while a
+  // batch sent from this tab has open pins, or while the toolbar shows pins
+  // of this page that are still open.
+  function waiting() {
+    for (const id of Object.keys(S.sent)) {
+      const b = S.batches.find(x => x.id === id);
+      if (!b || b.pins.some(p => p.status === 'open')) return true;
+    }
+    return S.open && ghostPins().some(g => g.status === 'open');
+  }
+  setInterval(() => { if (!document.hidden && waiting()) loadReplies(true); }, 2500);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && waiting()) loadReplies(true); });
 
   // Sent pins on this page, coloured by the status the agent gave them.
   function ghostPins() {
@@ -1223,7 +1317,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       let path = '';
       try { path = new URL(b.url).pathname; } catch {}
       if (path !== location.pathname) continue;
-      for (const p of b.pins) out.push({...p, label: b.label});
+      for (const p of b.pins) out.push({...p, label: b.label, id: b.id});
     }
     return out;
   }
@@ -1270,15 +1364,62 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       E.ghosts.append(n);
     }
   }
+  // A sent pin: the note, the conversation with the agent, and a box to
+  // answer its question or say a done pin is not fixed.
   function showGhost(g, v) {
     closeEditor(true);
     const word = {done: 'Done', question: 'Question', open: 'Open'}[g.status];
+    const thread = g.thread && g.thread.length ? g.thread : (g.reply ? [{from: 'agent', text: g.reply}] : []);
+    const verb = {question: 'Answer', done: 'Not fixed', open: 'Add'}[g.status];
+    const hint = {question: 'Your answer', done: 'What is still wrong? (optional)', open: 'Add to this pin'}[g.status];
     E.pop.innerHTML = `<h4><b>${esc(g.label)} · pin ${g.n}</b><span>${word}</span><span class="src">${esc(g.source || '')}</span></h4>`
       + `<p>${esc(g.note || '(no note)')}</p>`
-      + (g.reply ? `<div class="reply">${esc(g.reply)}</div>` : '<div class="reply">No reply yet.</div>')
-      + `<div class="row"><span class="grow"></span><button class="btn" data-act="close-ghost">Close</button></div>`;
+      + (thread.length
+        ? thread.map(m => `<div class="reply ${m.from}"><small>${m.from === 'user' ? 'You' : 'Agent'}</small>${esc(m.text)}</div>`).join('')
+        : '<div class="reply">No reply yet.</div>')
+      + `<textarea class="answer" placeholder="${hint}" spellcheck="true"></textarea>`
+      + `<div class="row"><button class="btn" data-act="close-ghost">Close</button><span class="grow"></span><span>⇧↵ new line</span><button class="btn primary" data-act="answer">${verb} ↵</button></div>`;
     E.pop.hidden = false;
     placePop(v.x, v.y);
+    const ta = E.pop.querySelector('textarea');
+    ta.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); answer(g, ta.value); }
+      else if (e.key === 'Escape') { e.preventDefault(); E.pop.hidden = true; E.pop.innerHTML = ''; }
+    });
+    E.pop.querySelector('[data-act="answer"]').addEventListener('click', () => answer(g, ta.value));
+    setTimeout(() => ta.focus(), 0);
+  }
+
+  async function answer(g, text) {
+    text = text.trim() || (g.status === 'done' ? 'Not fixed.' : '');
+    if (!text) { toast('Write your answer first'); return; }
+    const btn = E.pop.querySelector('[data-act="answer"]');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch(INBOX + '/api/feedback/answer' + (S.deliver ? '' : '?deliver=0'), {
+        method: 'POST',
+        headers: {...WRITE, 'Content-Type': 'application/json'},
+        body: JSON.stringify({id: g.id, pin: g.n, text}),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res.error || r.statusText);
+      E.pop.hidden = true; E.pop.innerHTML = '';
+      // Watch for the agent's next answer on this pin.
+      (S.sent[g.id] = S.sent[g.id] || {})[g.n] = 'open';
+      saveSent();
+      const d = res.delivery, name = `${esc(g.label)}.${g.n}`;
+      if (d && d.sent) toast(`<span class="msg"><b>Sent your answer on ${name} to the agent in ${esc(d.worktree)}</b></span>`, 6000);
+      else {
+        const copied = await copyText(res.prompt);
+        toast(`<span class="msg"><b>Answer saved on ${name}</b> · ${copied ? 'prompt copied, paste it to your agent' : 'copy the prompt for your agent'}`
+          + (d && d.reason ? `<small>Not handed to an agent: ${esc(d.reason)}</small>` : '') + '</span>'
+          + (copied ? '' : `<button class="btn primary" data-copy="${esc(res.prompt)}">Copy prompt</button>`), copied ? 9000 : 0);
+      }
+      loadReplies(true);
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      toast(`<span class="msg"><b>Could not send your answer</b>: ${esc(e.message || e)}</span>`, 8000);
+    }
   }
 
   /* -------------------------------------------------------------- boot */
@@ -1287,7 +1428,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   document.documentElement.append(host);
   sizeInk();
   const restored = restore();
+  try { S.sent = JSON.parse(sessionStorage.getItem(SENT_KEY) || '{}') || {}; } catch {}
   setOpen(false);
+  // A reload while the agent works (an edit Vite cannot hot-swap) keeps watching.
+  if (Object.keys(S.sent).length) loadReplies(true);
   // Opened from a bookmarklet, or work came back after a reload: show it.
   if (!CTX || restored) {
     setOpen(true);

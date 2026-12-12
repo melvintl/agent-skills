@@ -21,7 +21,8 @@ Layout of the data directory:
   archive/<stamp>/                        cleared inboxes (and cleared feedback)
   agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
   feedback/F<n>/batch.json + screenshot.png   annotations sent by annotate.js
-  feedback/F<n>/status.json               the agent's status and reply per pin
+  feedback/F<n>/status.json               the agent's status and reply per pin, and
+                                          the conversation with the user about it
   feedback/.next                          the next batch's number
   .thumbs/<id>                            thumbnails, made by the browser
 """
@@ -49,7 +50,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 DEFAULT_DIR = "/tmp/screenshot-inbox"
 DEFAULT_PORT = 8877
@@ -73,7 +74,7 @@ PIN_STATUSES = ("open", "done", "question")
 # The browser overlay, served at /annotate.js for apps on other localhost ports.
 ANNOTATE_JS = Path(__file__).resolve().parent / "annotate" / "annotate.js"
 # Paths a page on another localhost port may call (see Handler._cors_origin).
-CORS_PATHS = ("/api/feedback", "/api/feedback/status")
+CORS_PATHS = ("/api/feedback", "/api/feedback/status", "/api/feedback/answer")
 
 
 class UserError(Exception):
@@ -718,6 +719,7 @@ class Store:
                 "rect": pin.get("rect") if isinstance(pin.get("rect"), dict) else None,
                 "status": st.get("status") if st.get("status") in PIN_STATUSES else "open",
                 "reply": str(st.get("reply") or ""),
+                "thread": pin_thread(st),
             })
         ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
         capture = meta.get("capture") if isinstance(meta.get("capture"), dict) else {}
@@ -790,11 +792,36 @@ class Store:
             if status:
                 entry["status"] = status
             if reply is not None:
-                entry["reply"] = reply.strip()[:MAX_REPLY]
+                reply = reply.strip()[:MAX_REPLY]
+                if reply:
+                    entry["thread"] = [*pin_thread(entry), {"from": "agent", "text": reply, "at": now_iso()}]
+                entry["reply"] = reply
             entry["updated_at"] = now_iso()
             current["pins"][str(n)] = entry
             write_json(folder / "status.json", current)
             return entry
+
+    def answer_pin(self, folder: Path, n: int, text: str) -> dict:
+        """Record the user's answer to the agent about pin n (to a question,
+        or "not fixed" on a done pin) and open the pin again."""
+        text = text.strip()[:MAX_REPLY]
+        if not text:
+            raise UserError("the answer is empty")
+        meta, current = self.read_feedback(folder)
+        numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
+        if n not in numbers:
+            raise UserError(f"{meta['label']} has no pin {n}")
+        with self.lock:
+            entry = dict(current["pins"].get(str(n)) or {})
+            entry["thread"] = [*pin_thread(entry), {"from": "user", "text": text, "at": now_iso()}]
+            entry["status"] = "open"
+            entry["updated_at"] = now_iso()
+            current["pins"][str(n)] = entry
+            write_json(folder / "status.json", current)
+            return entry
+
+    def feedback_by_id(self, item_id: str) -> dict | None:
+        return next((i for i in self.snapshot()[0]["feedback"] if i["id"] == item_id), None)
 
     def clear_feedback(self) -> int:
         """Move every batch to archive/<stamp>/feedback/ and start again at F1."""
@@ -876,7 +903,9 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_handler(store: Store, bind_host: str, port: int):
+def make_handler(store: Store, bind_host: str, port: int, deliver=None):
+    """deliver(item) hands a new feedback batch to its agent (see
+    deliver_feedback); None leaves it to the user to paste the prompt."""
     check_host = bind_host in LOOPBACK or bind_host.startswith("127.")
     hostname = socket.gethostname()
 
@@ -1047,9 +1076,18 @@ def make_handler(store: Store, bind_host: str, port: int):
 
         def _feedback_status(self):
             """The batches this page's origin sent, newest first, with the
-            agent's status and reply per pin, for the overlay to show."""
+            agent's status and reply per pin, for the overlay to show. Two
+            apps run on one port at different times share an origin, so with
+            ?root= (the page's absolute Vite root) a batch that has a root
+            must match it; names such as the worktree collide ("main"). When
+            either side has no root, the origin alone decides (the overlay
+            then matches the path)."""
             origin = self.headers.get("Origin") or ""
-            items = [i for i in store.snapshot()[0]["feedback"] if i["origin"] == origin][:20]
+            root = parse_qs(urlsplit(self.path).query).get("root", [None])[0]
+            items = [
+                i for i in store.snapshot()[0]["feedback"]
+                if i["origin"] == origin and (not root or not i["root"] or i["root"] == root)
+            ][:20]
             keep = ("label", "id", "created_at", "url", "pins")
             self._json(200, {"batches": [{k: i[k] for k in keep} for i in items]})
 
@@ -1088,7 +1126,31 @@ def make_handler(store: Store, bind_host: str, port: int):
                 except ValueError:
                     raise _HTTPError(400, "expected a JSON body")
                 item = store.add_feedback(batch, self.headers.get("Origin") or "")
-                return self._json(201, {**item, "prompt": feedback_prompt(item)})
+                out = {**item, "prompt": feedback_prompt(item)}
+                # The overlay sends ?deliver=0 when the user turned it off.
+                if deliver and parse_qs(urlsplit(self.path).query).get("deliver") != ["0"]:
+                    out["delivery"] = d = deliver(item)
+                    print(f"  {item['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+                return self._json(201, out)
+            if path == "/api/feedback/answer":
+                try:
+                    body = json.loads(self._body(64 * 1024))
+                    item_id, n, text = str(body["id"]), int(body["pin"]), str(body["text"])
+                except (ValueError, KeyError, TypeError):
+                    raise _HTTPError(400, 'expected JSON {"id": ..., "pin": N, "text": ...}')
+                item = store.feedback_by_id(item_id)
+                if not item:
+                    raise _HTTPError(404, "no such feedback batch")
+                # A page answers only for its own batches.
+                origin = self.headers.get("Origin")
+                if origin and origin != item["origin"]:
+                    raise _HTTPError(403, "that batch came from another page")
+                entry = store.answer_pin(Path(item["path"]), n, text)
+                out = {"label": item["label"], "pin": n, "entry": entry, "prompt": answer_prompt(item, n)}
+                if deliver and parse_qs(urlsplit(self.path).query).get("deliver") != ["0"]:
+                    out["delivery"] = d = deliver(item, prompt=out["prompt"])
+                    print(f"  {item['label']}.{n} answer " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+                return self._json(200, out)
             if path == "/api/feedback/clear":
                 return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
@@ -1142,7 +1204,7 @@ def cmd_serve(args) -> None:
     port = args.port if args.port is not None else default_port()
     Server.address_family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
     try:
-        server = Server((args.host, port), make_handler(store, args.host, port))
+        server = Server((args.host, port), make_handler(store, args.host, port, None if args.no_deliver else deliver_feedback))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             if server_running(port):
@@ -1284,6 +1346,79 @@ def cmd_list(args) -> None:
 def feedback_prompt(item: dict) -> str:
     """What the overlay and the page copy for the user to paste to the agent."""
     return f"Use the screenshot-inbox skill and address feedback {item['label']} ({item['path']})"
+
+
+def answer_prompt(item: dict, n: int) -> str:
+    """What reaches the agent when the user answers it about a pin."""
+    return f"Use the screenshot-inbox skill: I answered you on pin {n} of feedback {item['label']} ({item['path']})"
+
+
+def pin_thread(entry: dict) -> list[dict]:
+    """The conversation about a pin, oldest first: {"from": "agent" | "user",
+    "text", "at"}. Entries written before there were threads have only the
+    agent's reply, which stands in as the thread."""
+    thread = entry.get("thread")
+    if isinstance(thread, list):
+        return [
+            {"from": m["from"], "text": str(m.get("text") or ""), "at": str(m.get("at") or "")}
+            for m in thread if isinstance(m, dict) and m.get("from") in ("agent", "user")
+        ]
+    reply = str(entry.get("reply") or "")
+    return [{"from": "agent", "text": reply, "at": str(entry.get("updated_at") or "")}] if reply else []
+
+
+def deliver_feedback(item: dict, run=subprocess.run, prompt: str | None = None) -> dict:
+    """Hand a batch to the coding agent working in the checkout its app is
+    served from, through workmux, so the user does not paste the prompt.
+
+    {"sent": True, "worktree": handle} when workmux took it; otherwise
+    {"sent": False, "reason": ...} and the user pastes the prompt as before.
+    """
+    home = item.get("toplevel") or item.get("root") or ""
+    if not home or not os.path.isabs(home) or not os.path.isdir(home):
+        return {"sent": False, "reason": "the batch does not say which checkout it came from"}
+    if not shutil.which("workmux"):
+        return {"sent": False, "reason": "workmux is not installed"}
+
+    def workmux(*args: str, timeout: float) -> subprocess.CompletedProcess:
+        return run(["workmux", *args], cwd=home, capture_output=True, text=True, timeout=timeout)
+
+    try:
+        r = workmux("list", "--json", timeout=10)
+        entries = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        entries = None
+    if not isinstance(entries, list):
+        return {"sent": False, "reason": "workmux list failed"}
+    # The worktree that holds the app: the deepest one around its folder.
+    here, entry, depth = Path(home).resolve(), None, -1
+    for e in entries:
+        if not (isinstance(e, dict) and e.get("path")):
+            continue
+        p = Path(str(e["path"])).resolve()
+        if (here == p or here.is_relative_to(p)) and len(p.parts) > depth:
+            entry, depth = e, len(p.parts)
+    if not entry:
+        return {"sent": False, "reason": f"workmux has no worktree at {home}"}
+    handle = str(entry.get("handle") or "")
+    # Let workmux decide whether there is one agent to send to: the statuses
+    # `list` reports are cleared (to "-") while the agent still runs.
+    try:
+        r = workmux("send", handle, prompt or feedback_prompt(item), timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return {"sent": False, "worktree": handle, "reason": "workmux send did not answer"}
+    if r.returncode == 0:
+        return {"sent": True, "worktree": handle}
+    why = {
+        3: f"the agent in {handle} is waiting on a dialog",
+        4: f"several agents run in {handle}, so it is not clear which one to hand it to",
+        5: f"no agent is running in {handle}",
+        7: f"the agent in {handle} has exited",
+    }.get(r.returncode)
+    if not why:
+        err = (r.stderr or r.stdout or "").strip().splitlines()
+        why = err[0].removeprefix("Error: ") if err else f"workmux send failed ({r.returncode})"
+    return {"sent": False, "worktree": handle, "reason": why}
 
 
 def browser_name(ua: str) -> str:
@@ -1445,8 +1580,14 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
         state = st.get("status") if st.get("status") in PIN_STATUSES else "open"
         open_pins += state != "done"
         out += ["", f"## Pin {n} · {state}", "", *_quote(str(pin.get("note") or "")), ""]
-        if st.get("reply"):
-            out.append(f"- Your reply: {st['reply']}")
+        thread = pin_thread(st)
+        if len(thread) == 1 and thread[0]["from"] == "agent":
+            out.append(f"- Your reply: {thread[0]['text']}")
+        elif thread:
+            out.append("- Conversation:")
+            out += [f"  - {'You' if m['from'] == 'agent' else 'User'}: {m['text']}" for m in thread]
+            if thread[-1]["from"] == "user":
+                out.append("- The user answered you: act on their answer, then record the pin again")
         source = pin.get("source") if isinstance(pin.get("source"), dict) else {}
         line = _source_line(source, _source_what(source))
         out.append(f"- Source: {line}" if line else "- Source: not found (no data-src and no React debug info); use the selector and HTML")
@@ -1582,6 +1723,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="serve the web page (the default)")
     p.add_argument("--host", default="127.0.0.1", help="address to bind (default 127.0.0.1)")
     p.add_argument("--port", type=int, help=f"port (default $SCREENSHOT_INBOX_PORT or {DEFAULT_PORT})")
+    p.add_argument("--no-deliver", action="store_true", help="do not hand feedback batches to the agent through workmux; the user pastes the prompt")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("push", help="publish agent screenshots")
