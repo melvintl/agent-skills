@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import screenshot_inbox as si  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "screenshot_inbox.py"
+WEB = Path(__file__).resolve().parent / "web"
 
 
 def png(w=4, h=3):
@@ -642,6 +643,39 @@ class ServerTest(unittest.TestCase):
         self.assertIn(b"__inboxAnnotate", data)
         r, data = self.request("GET", "/annotate.js", headers={"If-None-Match": r.getheader("ETag")}, write=False)
         self.assertEqual((r.status, data), (304, b""))
+
+    def test_serves_only_the_pages_css_and_js(self):
+        for name, ctype in (("inbox.css", "text/css"), ("inbox.js", "text/javascript"), ("plan.css", "text/css"), ("plan.js", "text/javascript")):
+            r, data = self.request("GET", f"/web/{name}", write=False)
+            self.assertEqual(r.status, 200, name)
+            self.assertTrue(r.getheader("Content-Type").startswith(ctype), name)
+            self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+            self.assertEqual(data, (WEB / name).read_bytes())
+            r, data = self.request("GET", f"/web/{name}", headers={"If-None-Match": r.getheader("ETag")}, write=False)
+            self.assertEqual((r.status, data), (304, b""))
+        for name in ("inbox.html", "nope.js", "../screenshot_inbox.py", "%2e%2e/screenshot_inbox.py", "", "inbox.js/x"):
+            r, _ = self.request("GET", f"/web/{name}", write=False)
+            self.assertEqual(r.status, 404, name)
+
+    def test_edited_page_files_show_without_a_restart(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        web = Path(tmp.name) / "web"
+        shutil.copytree(WEB, web)
+        with unittest.mock.patch.object(si, "WEB", web):
+            r, first = self.request("GET", "/web/inbox.css", write=False)
+            etag = r.getheader("ETag")
+            (web / "inbox.css").write_text("body{color:red}\n")
+            (web / "inbox.html").write_text((WEB / "inbox.html").read_text().replace("<title>Screenshot Inbox", "<title>Edited"))
+            r, data = self.request("GET", "/web/inbox.css", headers={"If-None-Match": etag}, write=False)
+            self.assertEqual((r.status, data), (200, b"body{color:red}\n"))
+            r, body = self.request("GET", "/")
+            self.assertIn(b"<title>Edited</title>", body)
+            # A missing file stops the viewer when it starts, naming the file.
+            (web / "plan.js").unlink()
+            with self.assertRaisesRegex(si.UserError, "plan.js is missing"):
+                si.check_pages()
+        si.check_pages()
 
     def test_rejects_cross_site_writes_bad_hosts_traversal_and_non_images(self):
         r, _ = self.request("POST", "/api/inbox", png(), {"Content-Type": "image/png"}, write=False)
@@ -1838,29 +1872,34 @@ class PlanHookTest(unittest.TestCase):
 class PageScriptTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node not found")
     def test_page_scripts_parse(self):
-        import re
-        for name in ("PAGE", "PLAN_PAGE"):
-            js = re.findall(r"<script>\n'use strict';(.*?)</script>", getattr(si, name), re.S)[0]
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-                f.write(js)
-            self.addCleanup(os.unlink, f.name)
-            r = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+        for name in ("inbox.js", "plan.js"):
+            r = subprocess.run(["node", "--check", str(WEB / name)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
 
+    def test_each_page_loads_its_files_after_one_boot_marker(self):
+        for page, marker in (("inbox", "window.__SI__ = null/*__BOOT__*/;"), ("plan", "window.__PLAN__ = null/*__PLAN__*/;")):
+            html = si.read_page(page)
+            self.assertEqual(html.count(marker.split(" = ")[1]), 1, page)
+            # The script runs after the boot data, so it reads the same global.
+            self.assertIn(f'<script>{marker}</script>\n<script src="/web/{page}.js"></script>', html)
+            self.assertIn(f'<link rel="stylesheet" href="/web/{page}.css">', html)
+            self.assertNotIn("<style>", html)
+
     def test_each_tab_but_the_inbox_has_the_filter_rows(self):
+        html, js = si.read_page("inbox"), (WEB / "inbox.js").read_text()
         for tab in ("agent", "feedback", "whiteboard", "plans"):
-            self.assertIn(f"filterBar('{tab}', {{", si.PAGE)
+            self.assertIn(f"filterBar('{tab}', {{", js)
         # Each has a panel for when the filters hide everything, besides its "none yet" one.
         for panel in ("a-empty", "f-nomatch", "wb-nomatch", "pl-nomatch"):
-            self.assertIn(f'id="{panel}" hidden', si.PAGE)
+            self.assertIn(f'id="{panel}" hidden', html)
         # Agent Screenshots keeps the localStorage keys it always used.
-        self.assertIn("const pre = tab === 'agent' ? '' : tab + '.'", si.PAGE)
+        self.assertIn("const pre = tab === 'agent' ? '' : tab + '.'", js)
 
     def test_tab_key_follows_the_tab_bar(self):
         import re
         order = ["inbox", "agent", "plans", "feedback", "whiteboard"]
-        self.assertEqual(re.findall(r'role="tab" data-tab="(\w+)"', si.PAGE), order)
-        self.assertIn("const TABS = " + str(order).replace('"', "'") + ";", si.PAGE)
+        self.assertEqual(re.findall(r'role="tab" data-tab="(\w+)"', si.read_page("inbox")), order)
+        self.assertIn("const TABS = " + str(order).replace('"', "'") + ";", (WEB / "inbox.js").read_text())
 
 
 if __name__ == "__main__":

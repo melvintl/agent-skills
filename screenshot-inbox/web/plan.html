@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plan review · Screenshot Inbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='4' width='20' height='24' rx='4' fill='none' stroke='%2361afef' stroke-width='2.5'/%3E%3Cpath d='M11 12h10M11 17h10M11 22h6' stroke='%2361afef' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/web/plan.css">
+</head>
+<body>
+<header class="bar">
+  <a class="back" href="/#p">← Plans</a>
+  <span class="lbl" id="lbl"></span><span class="ptitle" id="ptitle"></span>
+  <div class="seg" id="tabs" hidden></div>
+  <div class="seg" id="vers"></div>
+  <span class="srcb" id="srcb"></span>
+  <span class="wpill" id="wpill"></span>
+  <span class="state" id="state"><i></i><span id="state-t"></span></span>
+  <button class="sidet" id="sidet" title="Show or hide the notes panel (n)"></button>
+</header>
+<main class="layout">
+  <div class="docw" id="docw">
+    <div class="dbar" id="dbar"></div>
+    <div id="twarn"></div>
+    <div id="vis" class="vis" hidden></div>
+    <article class="md" id="doc"></article>
+    <div class="pop" id="pop" hidden>
+      <div class="pinfo" id="pinfo"></div>
+      <div class="tools"><button id="pk-comment" aria-pressed="true">✎ Comment</button><button class="rm" id="pk-remove" aria-pressed="false">⌫ Remove</button></div>
+      <textarea id="ptext" placeholder="What should change?" aria-label="Your note"></textarea>
+      <div class="prow"><span id="pquote"></span><button class="btn line" id="pcancel" style="flex:none;height:26px">Cancel <kbd>esc</kbd></button><button class="btn good" id="psave" style="flex:none;height:26px;background:var(--accent);color:var(--on-accent)">Save <kbd>↵</kbd></button></div>
+    </div>
+  </div>
+  <aside class="side">
+    <div class="notes" id="notes"></div>
+    <div class="decide" id="decide"></div>
+  </aside>
+</main>
+<div class="toast" id="toast" role="status"></div>
+<script>window.__PLAN__ = null/*__PLAN__*/;</script>
+<script src="/web/plan.js"></script>
+</body>
+</html>
