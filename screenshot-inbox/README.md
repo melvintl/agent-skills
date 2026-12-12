@@ -101,6 +101,13 @@ press Send (⌘↵):
    or as a toast when the panel is closed, and the Ask button gets a dot
    until you read it. **Follow up** continues the same question.
 
+Questions belong to the commit the report was made from. When the agent makes
+the report again for a new commit (same branch, same folder), the old ones
+leave the page, and the next question moves them to
+`questions-<commit>.json` next to it. Made again from the same commit, a
+question stays on its pin only while the pin keeps its label; otherwise it is
+listed under Questions as gone.
+
 ## Annotate a running app
 
 Instead of screenshotting the app and describing what is wrong, point at it:
@@ -239,8 +246,11 @@ origins cannot send.
 `POST /api/wb/ask` answers only the inbox's own pages (the reports it
 serves), and only names reports in the whiteboard directory. A report's page
 is served from the inbox's origin, so the libraries it loads from CDNs
-(marked, DOMPurify, Mermaid, diff2html) run with the inbox's API in reach,
-as they already ran with your files when the page was opened from disk.
+(marked, DOMPurify, Mermaid, diff2html, highlight.js styles) run with the
+inbox's API in reach. The template pins each to an exact version with an
+integrity hash, so the browser refuses a file that changed on the CDN.
+Reports made before that pinning load floating versions; make them again
+before asking about them on a machine you share.
 
 Handing batches to agents means a page on a localhost port can start an
 agent turn: the prompt is fixed, but the notes it points the agent at are

@@ -4,13 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/diff2html@3/bundles/css/diff2html.min.css">
-<link id="hl-light" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
-<link id="hl-dark" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" media="not all">
-<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/diff2html@3/bundles/js/diff2html-ui.min.js"></script>
+<!-- Exact versions with integrity hashes: served by the Screenshot Inbox, these
+     scripts run with its API in reach, so a changed file must not load. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/diff2html@3.8.16/bundles/css/diff2html.min.css" integrity="sha384-auOCTR7JEOGk/iI/WK2O9uq5Roadfl+UKfz/FD4ESCHYX7wdVzjewjYV1J7P3ycj" crossorigin="anonymous">
+<link id="hl-light" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" integrity="sha512-0aPQyyeZrWj9sCA46UlmWgKOP0mUipLQ6OZXu8l4IcAmD2u31EPEy9VcIMvl7SoAaKe8bLXZhYoMaE/in+gcgA==" crossorigin="anonymous">
+<link id="hl-dark" rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" integrity="sha512-rO+olRTkcf304DQBxSWxln8JXCzTHlKnIdnMUwYvQa9/Jd4cQaNkItIUj6Z4nvW1dqK0SKXLbn9h4KwZTNtAyw==" crossorigin="anonymous" media="not all">
+<script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js" integrity="sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js" integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/diff2html@3.8.16/bundles/js/diff2html-ui.min.js" integrity="sha384-SHU4ggrymvNN0z9GyNTv53uSZpQc9QwCFUB1sCfYpYwMF1V6AEAgsq0kvhtB2wQ6" crossorigin="anonymous"></script>
 <style>
 :root {
   --bg: #fbfbfa; --panel: #ffffff; --panel-2: #f3f3f1; --border: #e3e3df; --border-strong: #cfcfc9;
@@ -983,7 +985,9 @@ const QA = { on: false, report: "", list: [], stamp: "", scope: null, follow: nu
 const askBtn = (target, label = "Ask") => `<button class="ask" data-ask="${esc(target)}" title="Ask the agent about this">${label}<span class="n"></span></button>`;
 const agentCount = q => q.thread.filter(m => m.from === "agent").length;
 const stampOf = qs => qs.map(q => q.n + ":" + q.thread.length).join(",");
-const unseen = q => agentCount(q) > ((store.get("qa:seen") || {})[q.n] || 0);
+// Read marks per report: two reports of one commit share the store.
+const seenKey = () => "qa:seen:" + QA.report;
+const unseen = q => agentCount(q) > ((store.get(seenKey()) || {})[q.n] || 0);
 const hhmm = at => { const d = new Date(at); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
 // What the agent is told the question is about.
 function qaTarget(t) {
@@ -994,6 +998,14 @@ function qaTarget(t) {
   if (i >= 0) return { title: `Chapter ${i + 1} · ${plain(chapters[i].title)}`, context: plain(chapters[i].caption || "") };
   return { title: "The whole change", context: plain(S.title) };
 }
+// A report made again from the same commit may number its pins differently:
+// a question stays on its pin only while the pin has the same label.
+function onPage(q) {
+  if (q.target.startsWith("pin:")) return !!PINS.find(p => p.n === +q.target.slice(4)) && (!q.title || q.title === qaTarget(q.target).title);
+  if (q.target.startsWith("ch:")) return chapters.some(c => c.id === q.target.slice(3));
+  return true;
+}
+const about = t => QA.list.filter(q => q.target === t && onPage(q));
 async function qaFetch() {
   const r = await fetch(`/api/wb/questions?report=${encodeURIComponent(QA.report)}`, { cache: "no-store" });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1020,26 +1032,28 @@ async function qaPoll() {
   if (open) renderQA();
   updateAsk();
   const missed = fresh.filter(q => !open || (QA.scope && QA.scope !== q.target));
-  if (missed.length) toast(`The agent answered ${missed.map(q => q.label).join(", ")}`, "Show", () => openQA(missed[0].target, missed[0].n));
+  if (missed.length) toast(`The agent answered ${missed.map(q => q.label).join(", ")}`, "Show", () => onPage(missed[0]) ? openQA(missed[0].target, missed[0].n) : openQA("*"));
 }
 // Each Ask button counts its questions; a dot marks an answer not yet read.
 function updateAsk() {
   for (const b of $$("[data-ask]")) {
-    const t = b.dataset.ask, qs = t === "*" ? QA.list : QA.list.filter(q => q.target === t);
+    const t = b.dataset.ask, qs = t === "*" ? QA.list : about(t);
     $(".n", b).textContent = qs.length ? (t === "*" ? "" : "· ") + qs.length : "";
     b.classList.toggle("has", qs.length > 0); b.classList.toggle("new", qs.some(unseen));
   }
 }
 function openQA(target, n) {
   QA.scope = target && target !== "*" ? target : null;
-  const mine = QA.scope ? QA.list.filter(q => q.target === QA.scope) : [];
+  const mine = QA.scope ? about(QA.scope) : [];
   QA.follow = n || (mine.length ? mine[mine.length - 1].n : null);
   renderQA(true); $("#qa").classList.add("open");
   $("#qa-text")?.focus({ preventScroll: true });
 }
 function closeQA() { $("#qa").classList.remove("open"); }
 function qaCard(q) {
-  return `<article class="qa-q${q.waiting ? " waiting" : ""}" data-qn="${q.n}"><header><b>${q.label}</b>${QA.scope ? "" : `<a href="#" data-qa-scope="${esc(q.target)}" title="Only the questions about this">${esc(q.title || q.target)}</a>`}
+  const here = onPage(q), what = esc(q.title || q.target);
+  return `<article class="qa-q${q.waiting ? " waiting" : ""}" data-qn="${q.n}"><header><b>${q.label}</b>${QA.scope ? ""
+    : here ? `<a href="#" data-qa-scope="${esc(q.target)}" title="Only the questions about this">${what}</a>` : `<span title="The report was made again and this is no longer on it">${what} · gone</span>`}
     <span class="sp"></span><button class="ib" data-qa-follow="${q.n}">Follow up</button></header>
     ${q.thread.map(m => `<div class="qa-msg ${m.from === "agent" ? "agent" : "user"}"><div class="who">${m.from === "agent" ? "Agent" : "You"} · ${esc(hhmm(m.at))}</div>
       <div class="body">${m.from === "agent" ? md(m.text) : esc(m.text)}</div></div>`).join("")}
@@ -1047,7 +1061,7 @@ function qaCard(q) {
 }
 function renderQA(bottom) {
   const p = $("#qa"), sc = QA.scope, info = qaTarget(sc || "report");
-  const qs = sc ? QA.list.filter(q => q.target === sc) : QA.list;
+  const qs = sc ? about(sc) : QA.list;
   const ta = $("#qa-text"), draft = ta ? ta.value : "", focused = document.activeElement === ta;
   const list = $(".qa-list", p), keep = list && !bottom ? list.scrollTop : null;
   p.innerHTML = `<div class="qa-head"><h4 title="${esc(sc ? info.title : "")}">${esc(sc ? info.title : "Questions to the agent")}</h4>
@@ -1062,7 +1076,7 @@ function renderQA(bottom) {
   const nt = $("#qa-text"); nt.value = draft; if (focused) nt.focus({ preventScroll: true });
   const nl = $(".qa-list", p); linkInline(nl); nl.scrollTop = keep ?? nl.scrollHeight;
   // What the panel shows is read.
-  const seen = { ...(store.get("qa:seen") || {}) }; for (const q of qs) seen[q.n] = agentCount(q); store.set("qa:seen", seen);
+  const seen = { ...(store.get(seenKey()) || {}) }; for (const q of qs) seen[q.n] = agentCount(q); store.set(seenKey(), seen);
   updateAsk();
 }
 async function qaSend() {

@@ -906,6 +906,27 @@ class WhiteboardTest(unittest.TestCase):
         self.assertIn("> high risk: X", md)
         self.assertIn("Waiting for your answer: Q1, Q2.", md)
 
+    def test_questions_belong_to_the_commit_the_report_was_made_from(self):
+        si.add_message(self.folder, "user", "Why X?", target="pin:2")
+        self.assertEqual(json.loads((self.folder / "questions.json").read_text())["version"], "abc1234def")
+        # The report is made again, in the same folder, from a new commit.
+        meta = json.loads((self.folder / "hunks.json").read_text())
+        meta["meta"]["head_sha"] = "fff0000aaa"
+        si.write_json(self.folder / "hunks.json", meta)
+        self.assertEqual(si.read_questions(self.folder), [])
+        self.assertEqual(self.store.snapshot()[0]["whiteboard"][0]["questions"], 0)
+        with self.assertRaisesRegex(si.UserError, "no question Q1"):
+            si.add_message(self.folder, "agent", "Because Y", n=1)
+        q = si.add_message(self.folder, "user", "Still X?", target="pin:2")
+        self.assertEqual((q["label"], len(q["thread"])), ("Q1", 1))
+        old = json.loads((self.folder / "questions-abc1234def.json").read_text())
+        self.assertEqual(old["questions"][0]["thread"][0]["text"], "Why X?")
+        # Uncommitted work has no head: its diff tells versions apart.
+        meta["meta"]["head_sha"] = None
+        si.write_json(self.folder / "hunks.json", meta)
+        self.assertTrue(si.report_version(self.folder).startswith("diff-"))
+        self.assertEqual(si.read_questions(self.folder), [])
+
     def test_serves_the_report_and_only_its_page_files(self):
         r, _ = self.request("GET", "/wb/myrepo/feat-x")
         self.assertEqual((r.status, r.getheader("Location")), (301, "/wb/myrepo/feat-x/"))

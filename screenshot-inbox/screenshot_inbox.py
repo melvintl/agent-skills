@@ -29,7 +29,9 @@ Layout of the data directory:
   .thumbs/<id>                            thumbnails, made by the browser
 
 A whiteboard report keeps the user's questions about it, and the agent's
-answers, next to it: <whiteboard dir>/<repo>/<report>/questions.json.
+answers, next to it: <whiteboard dir>/<repo>/<report>/questions.json. They
+belong to the commit the report was made from; when the report is made again
+from another, the next question moves them to questions-<commit>.json.
 """
 
 from __future__ import annotations
@@ -406,6 +408,18 @@ def report_meta(folder: Path) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def report_version(folder: Path) -> str:
+    """The change a report describes: its head commit, or for uncommitted
+    work (no head_sha) a hash of its diff."""
+    sha = report_meta(folder).get("head_sha")
+    if sha:
+        return str(sha)
+    try:
+        return "diff-" + hashlib.sha1((folder / "hunks.json").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
 def report_summary(folder: Path, report_id: str) -> dict:
     """A report as the Whiteboard tab lists it."""
     spec, meta = _load_json(folder / "spec.json"), report_meta(folder)
@@ -450,11 +464,21 @@ def _question(raw: dict) -> dict:
     }
 
 
+def _stale(data: dict, folder: Path) -> bool:
+    """Whether questions.json was written for another version of the report:
+    its pins and chapters, and so the questions' targets, may differ. Files
+    from before versions were recorded count as current."""
+    return bool(data.get("version")) and data["version"] != report_version(folder)
+
+
 def read_questions(folder: Path) -> list[dict]:
-    """The user's questions about a report, oldest first. A question is
-    waiting while the user spoke last."""
-    qs = _load_json(folder / "questions.json").get("questions")
-    return [_question(q) for q in qs if isinstance(q, dict) and type(q.get("n")) is int] if isinstance(qs, list) else []
+    """The user's questions about the report as it is now, oldest first. A
+    question is waiting while the user spoke last."""
+    data = _load_json(folder / "questions.json")
+    qs = data.get("questions")
+    if not isinstance(qs, list) or _stale(data, folder):
+        return []
+    return [_question(q) for q in qs if isinstance(q, dict) and type(q.get("n")) is int]
 
 
 @contextlib.contextmanager
@@ -478,6 +502,11 @@ def add_message(folder: Path, who: str, text: str, n: int | None = None, target:
     if not text:
         raise UserError("the message is empty")
     with questions_lock(folder):
+        path = folder / "questions.json"
+        old = _load_json(path)
+        if _stale(old, folder):
+            # Keep the old conversation, out of the way of the new report.
+            path.rename(folder / f"questions-{str(old['version'])[:12]}.json")
         qs = read_questions(folder)
         if n is None:
             if who != "user":
@@ -495,7 +524,7 @@ def add_message(folder: Path, who: str, text: str, n: int | None = None, target:
         q["thread"] = [*q["thread"], {"from": who, "text": text, "at": now_iso()}]
         q["updated_at"] = now_iso()
         keep = ("n", "target", "title", "context", "thread", "created_at", "updated_at")
-        write_json(folder / "questions.json", {"questions": [{k: x[k] for k in keep} for x in qs]})
+        write_json(path, {"version": report_version(folder), "questions": [{k: x[k] for k in keep} for x in qs]})
         return _question(q)
 
 

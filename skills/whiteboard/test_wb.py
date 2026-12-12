@@ -636,6 +636,17 @@ def page_html(restored):
 
 
 class PageTests(unittest.TestCase):
+    def test_page_libraries_are_pinned_with_integrity_hashes(self):
+        # Served by the Screenshot Inbox, they run on its origin.
+        template = (HERE / "template.html").read_text()
+        tags = re.findall(r"<(?:script|link)\b[^>]*\bhttps://[^>]*>", template)
+        self.assertEqual(len(tags), 7)
+        for tag in tags:
+            url = re.search(r'(?:src|href)="([^"]+)"', tag)[1]
+            self.assertRegex(url, r"(@|/)\d+\.\d+\.\d+/", tag)
+            self.assertRegex(tag, r'integrity="sha(384|512)-[A-Za-z0-9+/=]+"', tag)
+            self.assertIn('crossorigin="anonymous"', tag)
+
     def test_page_script_syntax(self):
         template = (HERE / "template.html").read_text()
         script = template.split("<script>\n", 1)[1].split("</script>", 1)[0]

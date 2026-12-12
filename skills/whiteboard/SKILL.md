@@ -229,7 +229,7 @@ screenshot-inbox questions <folder>                      # every question, its c
 screenshot-inbox questions <folder> --q 2 --reply "..."  # your answer; the page shows it under the question
 ```
 
-1. Read the question, its `About` line (`pin:3`, `verdict`, `ch:<id>` or `report`) and the quoted context. For a follow-up, read the whole conversation.
+1. Read the question, its `About` line (`pin:3`, `verdict`, `ch:<id>` or `report`) and the quoted context. The context is what the user saw when they asked: if `pin:3` in `spec.json` is now a different pin, answer about the context. For a follow-up, read the whole conversation.
 2. Answer from evidence: the pin, chapter or verdict in `<folder>/spec.json`, the hunks it cites in `hunks.json`, and the code in the checkout the header names. Keep the report's rules: say what is observed, what is inferred and what is unknown; never present a guess as the author's intent. If you would need to run something to know, say so, or run it when it is cheap and read-only.
 3. Reply in a few sentences of markdown; `code` names that match a symbol or file become links to the code on the page. Answer every question marked waiting.
 4. Don't change code or the report because of a question. If the answer shows the report is wrong, or a change is needed, say so in the reply and leave the decision to the user.
