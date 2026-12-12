@@ -1710,6 +1710,29 @@ class PlanServerTest(unittest.TestCase):
         self.assertEqual((out["via"], out["delivery"]["sent"]), ("hook", True))
         self.assertIn("Read my notes on it first.", self.handed[-1][1])
 
+    def test_the_plan_page_saves_a_thumbnail_for_the_card(self):
+        def post(v, body, write=True):
+            h = {"Content-Type": "image/png", **({"X-Screenshot-Inbox": "1"} if write else {})}
+            r, data = self.request("POST", f"/api/plans/P1/thumb?v={v}", body, h)
+            return r.status, json.loads(data)
+        # A plan with a picture: the card has no thumbnail until the page saves one.
+        self.store.plans.publish(with_block(picture()), {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "")
+        self.assertEqual(post(2, png(), write=False)[0], 403)
+        self.assertEqual(post(2, b"<svg/>"), (400, {"error": "a plan's thumbnail is a PNG"}))
+        self.assertEqual(post(2, png() + b"x" * si.MAX_PLAN_THUMB)[1], {"error": "a plan's thumbnail is at most 200 KB"})
+        self.assertEqual(post(3, png()), (400, {"error": "P1 has no v3"}))
+        self.assertEqual(self.request("POST", "/api/plans/P1/thumb", png(), {"X-Screenshot-Inbox": "1"})[0].status, 400)
+        self.assertEqual(post(2, png()), (200, {"thumb": "/api/plans/P1/thumb/2"}))
+        r, body = self.request("GET", "/api/plans/P1/thumb/2")
+        self.assertEqual((r.status, r.getheader("Content-Type"), body), (200, "image/png", png()))
+        self.assertEqual(self.request("GET", "/api/plans/P1/thumb/1")[0].status, 404)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "/api/plans/P1/thumb/2")
+        self.assertEqual([v["thumb"] for v in self.store.plans.full(self.folder)["versions"]], [False, True])
+        # A new version has no thumbnail until the page draws it.
+        self.store.plans.publish(with_block(picture(goal="Another goal.")), {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "")
+
     def test_clear_plans_from_the_page(self):
         r, _ = self.request("POST", "/api/plans/clear", "", {"Content-Length": "0"})
         self.assertEqual(r.status, 403)

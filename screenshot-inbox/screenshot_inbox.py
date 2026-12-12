@@ -30,6 +30,7 @@ Layout of the data directory:
   feedback/.next                          the next batch's number
   plans/P<n>/plan.json + v<k>.md          a plan under review: its source, versions,
                                           and the user's decision and notes per version
+  plans/P<n>/thumb-v<k>.png               a picture's thumbnail for its card, drawn by the plan page
   plans/.next                             the next plan's number
   .thumbs/<id>                            thumbnails, made by the browser
 
@@ -730,6 +731,8 @@ def post_review(folder: Path, body: dict) -> tuple[int, dict]:
 PLAN_RE = re.compile(r"P([1-9][0-9]{0,5})")
 MAX_PLAN = 1024 * 1024
 MAX_PLAN_NOTES = 200
+MAX_PLAN_THUMB = 200 * 1024  # a plan picture's thumbnail for its card, drawn by the plan page
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PLAN_SOURCES = ("file", "message", "plan-mode")
 NOTE_KINDS = ("comment", "remove", "answer", "general")
 PLAN_DECISIONS = ("changes", "approved")
@@ -1331,6 +1334,22 @@ class Plans:
                     shutil.rmtree(folder, ignore_errors=True)
         return gone
 
+    def save_thumb(self, folder: Path, v: int, data: bytes) -> dict:
+        """Version v's picture as a PNG, drawn by the plan page, for the card
+        in the Plans tab. Listed in plan.json, so the tab sees it arrive."""
+        if not data.startswith(PNG_MAGIC):
+            raise UserError("a plan's thumbnail is a PNG")
+        if len(data) > MAX_PLAN_THUMB:
+            raise UserError(f"a plan's thumbnail is at most {MAX_PLAN_THUMB // 1024} KB")
+        with _plan_lock(folder / ".lock"):
+            plan = self.read(folder)
+            if not 1 <= v <= len(plan["versions"]):
+                raise UserError(f"{plan['label']} has no v{v}")
+            write_atomic(folder / f"thumb-v{v}.png", data)
+            plan["thumbs"] = sorted({*(plan.get("thumbs") or []), v})
+            write_json(folder / "plan.json", plan)
+            return plan
+
     def update(self, folder: Path, **fields) -> dict:
         """Set top-level fields of plan.json (gate, hook) under the lock."""
         with _plan_lock(folder / ".lock"):
@@ -1366,6 +1385,7 @@ class Plans:
             "excerpt": re.sub(r"`|\*\*", "", re.sub(r"^([-*+]|\d+\.)\s+", "", excerpt))[:240],
             "created_at": plan.get("created_at", ""), "t": epoch_ms(plan.get("updated_at") or plan["created_at"]),
             "path": str(folder), "url": f"/plan/{plan['label']}", "picture": _card_picture(spec),
+            "thumb": f"/api/plans/{plan['label']}/thumb/{n}" if spec and n in (plan.get("thumbs") or []) else "",
         }
 
     def summaries(self):
@@ -1389,6 +1409,7 @@ class Plans:
                 **{k: v for k, v in ver.items() if k not in ("checks",)}, "text": body, "spec": spec,
                 "warnings": warnings + (ver.get("checks") or [] if spec else []), "has_block": src is not None,
                 "footprint": plan_footprint(spec) if spec else [], "diff": plan_spec_diff(prev, spec) if prev and spec else None,
+                "thumb": ver["v"] in (plan.get("thumbs") or []),
             })
             prev = spec
         return out
@@ -3161,6 +3182,12 @@ def cmd_review(args) -> None:
 
 def plans_get(handler, path: str, plans: Plans) -> None:
     """/plan/P<n> is the review page; /api/plans/P<n> its data."""
+    t = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/thumb/([1-9][0-9]{0,4})", path)
+    if t:
+        f = plans.dir / t[1] / f"thumb-v{t[2]}.png"
+        if not f.is_file():
+            raise _HTTPError(404, "no such thumbnail")
+        return handler._send(200, f.read_bytes(), "image/png", {"Cache-Control": "no-cache"})
     m = re.fullmatch(r"/(plan|api/plans)/(P[1-9][0-9]{0,5})", path)
     if path in ("/plan", "/plan/"):
         handler.send_response(302)
@@ -3187,10 +3214,16 @@ def plans_post(handler, path: str, plans: Plans, deliver) -> None:
     if path == "/api/plans/clear":
         cleared, n = plans.clear()
         return handler._json(200, {"cleared": cleared, "next": f"P{n}"})
-    m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate)", path)
+    m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate|thumb)", path)
     if not m or not (plans.dir / m[1] / "plan.json").is_file():
         raise _HTTPError(404, "no such plan")
     folder = plans.dir / m[1]
+    if m[2] == "thumb":
+        v = parse_qs(urlsplit(handler.path).query).get("v", [""])[0]
+        if not v.isdigit():
+            raise _HTTPError(400, "expected ?v=N, the version the thumbnail shows")
+        plans.save_thumb(folder, int(v), handler._body(1024 * 1024))
+        return handler._json(200, {"thumb": f"/api/plans/{m[1]}/thumb/{int(v)}"})
     try:
         body = json.loads(handler._body(MAX_PLAN))
         if not isinstance(body, dict):
@@ -3741,6 +3774,8 @@ body.keys a.plcard.sel{box-shadow:0 0 0 2px var(--accent),0 0 0 5px var(--accent
 .plfoot .go{margin-left:auto;color:var(--accent);font-weight:600;white-space:nowrap}
 .plvers{display:flex;gap:4px;flex:none}
 .plex.plgoal{color:var(--text);border-left-color:var(--accent)}
+.plthumb{height:150px;padding:8px;border-radius:9px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);display:flex;align-items:center;justify-content:center;overflow:hidden}
+.plthumb img{max-width:100%;max-height:100%;object-fit:contain}
 .plchips{display:flex;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--dim)}
 .plchips span{padding:1px 8px;border-radius:9px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2)}
 .plchips .q{color:#b392f0;box-shadow:inset 0 0 0 1px #b392f0}.plchips .r.high{color:var(--danger)}.plchips .r.medium{color:var(--mock)}
@@ -4972,6 +5007,7 @@ function plCard(it) {
     + `<span class="pltime" data-t="${it.t}">${ago(it.t)}</span></div>`
     + `<div class="pltitle">${esc(it.title)}</div>`
     + `<div class="plsrc"><span class="s${it.source === 'plan-mode' ? ' pm' : ''}">${PL_SOURCE[it.source] || esc(it.source)}</span>${src}</div>`
+    + (it.thumb ? `<div class="plthumb"><img src="${esc(it.thumb)}" alt="" loading="lazy"></div>` : '')
     + (it.picture ? plPicture(it.picture) : `<div class="plex">${esc(it.excerpt)}</div>`)
     + `<div class="plfoot"><span class="plvers">${it.decisions.map(d => `<i class="${d}"></i>`).join('')}</span><span class="ret">${ret}</span>${it.status === 'waiting' ? '<span class="go">Review ↵</span>' : ''}</div></a>`;
 }
@@ -6646,6 +6682,44 @@ function shareArch() {
   const f = Math.min(.65, Math.max(.35, ws[0] / (ws[0] + ws[1])));
   arch.style.gridTemplateColumns = `minmax(0, ${f}fr) minmax(0, ${1 - f}fr)`;
 }
+// The Plans tab shows each plan's After diagram on its card. The tab
+// doesn't load Mermaid, so this page draws it once per version and saves a
+// PNG. Its labels are plain SVG text: a canvas drawn from HTML labels
+// (foreignObject) can't be exported. The grey and the status colours read
+// on the tab's light and dark backgrounds alike.
+const THUMB_H = 300, THUMB_W = 1000;  // pixels; the card shows it 150px tall
+const thumbsTried = new Set();
+async function saveThumb(mm) {
+  const ver = verOf(S.v), after = ver.spec && ver.spec.architecture && ver.spec.architecture.after;
+  if (!after || ver.thumb || thumbsTried.has(S.v)) return;
+  thumbsTried.add(S.v);
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;left:-10000px;top:0;width:2000px';
+  document.body.append(box);
+  try {
+    const grey = '#8a8a84';
+    mm.initialize({startOnLoad: false, securityLevel: 'strict', theme: 'base', htmlLabels: false, fontFamily: 'system-ui, sans-serif',
+      flowchart: {htmlLabels: false, useMaxWidth: false}, sequence: {useMaxWidth: false},
+      themeVariables: {background: 'transparent', primaryColor: grey + '22', primaryBorderColor: grey, primaryTextColor: grey, secondaryColor: grey + '22',
+        tertiaryColor: grey + '11', lineColor: grey, textColor: grey, edgeLabelBackground: 'transparent', fontSize: '16px'}});
+    let src = String(after.mermaid || '');
+    if (/^\s*(flowchart|graph)\b/.test(src)) src += '\n  classDef added fill:#2f9e5a33,stroke:#2f9e5a,stroke-width:2px\n  classDef changed fill:#d4880f33,stroke:#d4880f,stroke-width:2px\n  classDef removed fill:#d6453a22,stroke:#d6453a,stroke-dasharray:4 3';
+    box.innerHTML = (await mm.render(`pthumb-${S.v}-${Date.now()}`, src)).svg;
+    const svg = box.querySelector('svg'), vb = svg.viewBox.baseVal;
+    const k = Math.min(THUMB_H / vb.height, THUMB_W / vb.width), w = Math.max(1, Math.round(vb.width * k)), h = Math.max(1, Math.round(vb.height * k));
+    svg.removeAttribute('style'); svg.setAttribute('width', w); svg.setAttribute('height', h);
+    const img = new Image();
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+    await img.decode();
+    const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+    const png = await new Promise(ok => canvas.toBlob(ok, 'image/png'));
+    const r = await fetch(`/api/plans/${P.label}/thumb?v=${S.v}`, {method: 'POST', headers: {...W, 'Content-Type': 'image/png'}, body: png});
+    if (r.ok) ver.thumb = true;
+  } catch {
+    // No thumbnail: the card keeps its text.
+  } finally { box.remove(); }
+}
 function enlarge(n) {
   const svg = $('pdg-' + n) && $('pdg-' + n).querySelector('svg'); if (!svg) return;
   let box = $('enlarge');
@@ -6693,6 +6767,7 @@ async function drawPic(gen) {
   if (pair.length === 2) sameScale(pair);
   for (const [el, svg, key, d] of drawn) { if (!pair.includes(drawn.find(x => x[0] === el)) || pair.length !== 2) keepReadable(el, svg); attach(svg, key, d); }
   markNotes();
+  saveThumb(mm);
 }
 
 // Notes on the picture: on a node, a pin or a question. The quote is what the
