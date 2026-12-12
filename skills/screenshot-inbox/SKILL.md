@@ -1,6 +1,6 @@
 ---
 name: screenshot-inbox
-description: Read screenshots the user pasted into their Screenshot Inbox, act on UI feedback they annotated in the browser, and publish screenshots or mocks you make so the user can review them. Use when the user refers to a screenshot by letter ("screenshot C", "see screenshot B", "look at D in the inbox"), says "the screenshot I just pasted" or "the latest screenshot", refers to feedback by number ("feedback F3", "address F2", "my latest feedback", "the annotations I sent", "the pins I just sent"), asks for a visual or design mock (an image of a UI, not a test mock), asks you to screenshot or capture a running app, or when you want to show them a visual result.
+description: Read screenshots the user pasted into their Screenshot Inbox, act on UI feedback they annotated in the browser, and publish screenshots or mocks you make so the user can review them. Use when the user refers to a screenshot by letter ("screenshot C", "see screenshot B", "look at D in the inbox"), says "the screenshot I just pasted" or "the latest screenshot", refers to feedback by number ("feedback F3", "address F2", "my latest feedback", "the annotations I sent", "the pins I just sent"), asks for a visual or design mock (an image of a UI, not a test mock), asks you to screenshot or capture a running app, or when you want to show them a visual result. Also use it to put a plan or spec up for the user's review before you start ("let me review the plan first", "put the plan up for review", "plan P3", "address the notes on plan P3", "plan P3 is approved"), in Claude Code or pi, in or out of plan mode.
 ---
 
 # Screenshot Inbox
@@ -10,6 +10,7 @@ The user works on this machine over SSH and sees screenshots in a browser page s
 - **The user to you**: they paste screenshots into their inbox, labelled A, B, C… You read them as files.
 - **The user's feedback on a running app**: they pin elements and draw on the app in their browser, write a note per pin and press Send. Each batch is labelled F1, F2… and says which source file and line each pin is on.
 - **You to the user**: you push images you made or captured, with metadata, and they review them in the Agent Screenshots carousel.
+- **Your plan, reviewed before you start**: you publish a markdown plan as P1, P2…; the user comments on it in their browser, then requests changes or approves. Their decision reaches you as a new turn.
 
 Command: `screenshot-inbox` (on PATH). If it is not found, run the `screenshot-inbox` file next to this SKILL.md.
 
@@ -68,6 +69,44 @@ Work through it:
 5. When you are done, summarise per pin. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
 
 If `feedback` says there is none but the user sent some, the overlay may post to another inbox (see the data directory note above), or the Send failed: ask them what the overlay said.
+
+## Putting a plan up for review
+
+Use this when the user wants to see a plan before you act on it: they ask you to plan something and put it up for review, say not to start until they approve, or ask to review a plan or spec you wrote. It works the same in Claude Code and pi, and needs no plan mode. Do not use it for small changes the user did not ask to review.
+
+1. Write the plan as markdown to a file in the repo, for example `plans/<slug>.md` (or wherever the repo keeps plans or specs). The first heading is its title. Put what you need the user to decide as items under a heading named `Open questions`: the page gives each one an answer box.
+2. Publish it, and end your turn:
+
+   ```sh
+   screenshot-inbox plan plans/<slug>.md           # prints "Plan P7 v1 is up for review: <link>"
+   screenshot-inbox plan plans/<slug>.md --gate    # also hold your edits until the user approves
+   ```
+
+   Tell the user the link, then stop. Do not start on the work while it waits. Use `--gate` when the user asks for it.
+3. The decision reaches you as a new turn, typed in by the inbox (through workmux) or pasted by the user: `Use the screenshot-inbox skill and address the notes on plan P7 (…/plans/P7)`, or `… plan P7 v2 is approved (…). Go ahead.` Pass the folder from the prompt when it has one:
+
+   ```sh
+   screenshot-inbox plan P7          # the plan's state and the user's notes, numbered, each with the text it is about
+   screenshot-inbox plan list        # every plan; --here: only those from this checkout
+   ```
+
+4. **Changes requested**: revise the same file to address every note. A comment asks for a change to the text it quotes; a remove asks you to take that text out; an answer settles an open question, so turn it into a decision; a note on the whole plan applies throughout. Then publish the same file again. It becomes the next version of the same plan (P7 v2), and the user sees what changed and their notes checked against it. Do not publish it unchanged, and keep the title. End your turn again.
+5. **Approved**: go ahead with that version. Notes on an approval are for the implementation: take them into account.
+
+A plan you already wrote in the chat: when the user asks to review it in the inbox, publish the text from stdin, and revise it the same way with `--plan`:
+
+```sh
+screenshot-inbox plan - --title "Prune old whiteboard reports" <<'EOF'
+…the plan…
+EOF
+screenshot-inbox plan - --plan P8 <<'EOF'
+…the revised plan…
+EOF
+```
+
+If an Edit or Write is refused because a plan "is waiting for the user's review", the user turned on its edit guard. Do not get around it (for example with a shell command that writes the file). Keep reading and planning, and tell the user what you would change once they approve. Editing the plan file itself is allowed.
+
+In Claude Code plan mode with the inbox's ExitPlanMode hook installed, there is nothing to run: calling ExitPlanMode puts the plan up for review, and the user's notes come back as the reason it was not approved. Revise and call ExitPlanMode again.
 
 ## Publishing screenshots
 

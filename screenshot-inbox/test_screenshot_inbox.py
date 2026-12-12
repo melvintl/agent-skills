@@ -1127,5 +1127,404 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual([c["status"] for c in data["review"]["comments"]], ["done", "not-a-bug"])
 
 
+PLAN = """# Prune old reports
+
+Reports pile up.
+
+## Approach
+
+1. Add a `--reports` flag.
+2. Delete the report folder and its questions.
+
+## Open questions
+
+- Should the tab list archived reports?
+"""
+
+
+class PlanStoreTest(unittest.TestCase):
+    """Plans: versions per file or session, the user's decisions, the guard."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.plans = si.Plans(self.tmp / "data")
+        self.top = self.tmp / "repo"
+        (self.top / "plans").mkdir(parents=True)
+        self.ctx = {"project": "repo", "worktree": "feat", "branch": "feat", "toplevel": str(self.top)}
+        self.src = {"kind": "file", "path": str(self.top / "plans" / "prune.md"), "name": "plans/prune.md"}
+
+    def publish(self, text=PLAN, **kw):
+        return self.plans.publish(text, kw.pop("source", self.src), kw.pop("context", self.ctx), **kw)
+
+    def test_the_same_file_gets_versions_and_another_file_a_new_plan(self):
+        folder, plan = self.publish(agent="claude", gate=True)
+        self.assertEqual((folder.name, plan["title"], len(plan["versions"]), plan["gate"]), ("P1", "Prune old reports", 1, True))
+        self.assertEqual((folder / "v1.md").read_text(), PLAN)
+        with self.assertRaisesRegex(si.UserError, "P1 v1 already has this text"):
+            self.publish()
+        folder2, plan = self.publish(PLAN + "\n- Keep reports with waiting questions?\n")
+        self.assertEqual((folder2, len(plan["versions"]), plan["gate"]), (folder, 2, True))
+        other = {**self.src, "path": str(self.top / "plans" / "other.md"), "name": "plans/other.md"}
+        self.assertEqual(self.publish("Just text", source=other)[0].name, "P2")
+        self.assertEqual(self.plans.read(self.plans.dir / "P2")["title"], "plans/other.md")
+        # The same path in another checkout is another plan.
+        self.assertEqual(self.publish(PLAN, context={**self.ctx, "toplevel": "/elsewhere"})[0].name, "P3")
+        # Numbers continue after a delete.
+        shutil.rmtree(self.plans.dir / "P3")
+        self.assertEqual(self.publish("x", source={**self.src, "path": "/x.md"})[0].name, "P4")
+        with self.assertRaisesRegex(si.UserError, "empty"):
+            self.publish("  \n")
+        with self.assertRaisesRegex(si.UserError, "larger than"):
+            self.publish("x" * (si.MAX_PLAN + 1), source={**self.src, "path": "/big.md"})
+
+    def test_messages_and_plan_mode_sessions(self):
+        msg = {"kind": "message", "path": "", "name": "message"}
+        self.assertEqual(self.publish("# A\n", source=msg)[0].name, "P1")
+        self.assertEqual(self.publish("# B\n", source=msg)[0].name, "P2")
+        self.assertEqual(self.publish("# A v2\n", source=msg, label="P1")[1]["versions"][-1]["v"], 2)
+        pm = {"kind": "plan-mode", "path": "", "name": "ExitPlanMode"}
+        self.assertEqual(self.publish("# C\n", source=pm, session="s1")[0].name, "P3")
+        self.assertEqual(self.publish("# C2\n", source=pm, session="s1")[0].name, "P3")
+        self.assertEqual(self.publish("# D\n", source=pm, session="s2")[0].name, "P4")
+        with self.assertRaisesRegex(si.UserError, "no plan P9"):
+            self.publish("# E\n", source=msg, label="P9")
+
+    def test_decisions_numbered_notes_and_status(self):
+        folder, plan = self.publish()
+        self.assertEqual(si.plan_status(plan), "waiting")
+        with self.assertRaisesRegex(si.UserError, "add a note"):
+            self.plans.decide(folder, 1, "changes", [])
+        for bad, why in [([{"kind": "shout", "quote": "x", "text": "y"}], "kind must be"),
+                         ([{"kind": "comment", "quote": "", "text": "y"}], "needs the text"),
+                         ([{"kind": "comment", "quote": "x", "text": " "}], "empty"),
+                         ("notes", "at most")]:
+            with self.assertRaisesRegex(si.UserError, why):
+                self.plans.decide(folder, 1, "changes", bad)
+        review = self.plans.decide(folder, 1, "changes", [
+            {"kind": "comment", "quote": "Delete the report  folder", "text": "Archive it instead."},
+            {"kind": "remove", "quote": "Add a --reports flag."},
+            {"kind": "answer", "quote": "Should the tab list archived reports?", "text": "No."},
+            {"kind": "general", "text": "Keep it small."},
+        ])
+        self.assertEqual([n["n"] for n in review["notes"]], [1, 2, 3, 4])
+        self.assertEqual(review["notes"][0]["quote"], "Delete the report folder")
+        with self.assertRaisesRegex(si.UserError, "decided already"):
+            self.plans.decide(folder, 1, "approved", [])
+        plan = self.plans.read(folder)
+        self.assertEqual(si.plan_status(plan), "changes")
+        _, plan = self.publish(PLAN.replace("Delete", "Archive"))
+        self.assertEqual(si.plan_status(plan), "waiting")
+        with self.assertRaisesRegex(si.UserError, "newer version, v2"):
+            self.plans.decide(folder, 1, "approved", [])
+        self.plans.decide(folder, 2, "approved", [])
+        summary = self.plans.summary(folder, self.plans.read(folder))
+        self.assertEqual((summary["status"], summary["v"], summary["decisions"], summary["notes_before"]), ("approved", 2, ["changes", "approved"], 4))
+        self.assertEqual((summary["source"], summary["source_name"], summary["url"], summary["excerpt"]), ("file", "plans/prune.md", "/plan/P1", "Reports pile up."))
+
+    def test_markdown_tells_the_agent_what_to_do(self):
+        folder, plan = self.publish(gate=True)
+        md = si.plan_markdown(folder, plan)
+        self.assertIn("# Plan P1: Prune old reports", md)
+        self.assertIn("Source: file plans/prune.md · checkout " + str(self.top) + " (repo › feat)", md)
+        self.assertIn("edits in the checkout are held", md)
+        self.assertIn("Wait for the user's review", md)
+        self.plans.decide(folder, 1, "changes", [{"kind": "comment", "quote": "Delete the report folder", "text": "Archive it.\nNever rm."},
+                                                  {"kind": "general", "text": "Small."}])
+        plan = self.plans.read(folder)
+        md = si.plan_markdown(folder, plan, here=self.tmp)
+        self.assertIn("## Changes requested on v1", md)
+        self.assertIn("1. Comment on “Delete the report folder”\n   > Archive it.\n   > Never rm.\n2. On the whole plan\n   > Small.", md)
+        self.assertIn(f"publish it again with `screenshot-inbox plan {self.src['path']}`", md)
+        self.assertIn("Heads up: this plan belongs to", md)
+        self.assertEqual(si.plan_prompt(plan, folder, "changes"), f"Use the screenshot-inbox skill and address the notes on plan P1 ({folder})")
+        self.publish(PLAN + "\nmore\n")
+        self.plans.decide(folder, 2, "approved", [{"kind": "general", "text": "Mind the tests."}])
+        plan = self.plans.read(folder)
+        md = si.plan_markdown(folder, plan)
+        self.assertIn("## Approved on v2", md)
+        self.assertIn("Earlier: v1 changes requested (2 notes)", md)
+        self.assertIn("take the notes above into account", md)
+        self.assertEqual(si.plan_prompt(plan, folder, "approved"), f"Use the screenshot-inbox skill: plan P1 v2 is approved ({folder}). Go ahead. Read my notes on it first.")
+
+    def test_resolving_a_plan(self):
+        f1, _ = self.publish()
+        f2, _ = self.publish("# Other\n", context={**self.ctx, "toplevel": "/elsewhere"})
+        self.assertEqual(self.plans.folder("P1"), f1)
+        self.assertEqual(self.plans.folder("p2"), f2)
+        self.assertEqual(self.plans.folder("1"), f1)
+        self.assertEqual(self.plans.folder(str(f1)), f1)
+        self.assertEqual(self.plans.folder("latest"), f2)
+        self.assertEqual(self.plans.folder("latest", here=self.top), f1)
+        with self.assertRaisesRegex(si.UserError, r"no plan P7 \(current: P1, P2\)"):
+            self.plans.folder("P7")
+
+    def test_the_guard_holds_edits_in_the_checkout_until_approval(self):
+        git(self.top, "init", "-q", "-b", "main")
+        def guard(path, cwd=None):
+            return si.plan_guard({"tool_name": "Edit", "cwd": str(cwd or self.top), "tool_input": {"file_path": str(path)}}, self.plans)
+        folder, _ = self.publish()
+        self.assertIsNone(guard(self.top / "app.py"))  # no gate
+        self.plans.update(folder, gate=True)
+        reason = guard(self.top / "app.py")
+        self.assertIn("Plan P1 (Prune old reports) is waiting for the user's review", reason)
+        self.assertIn("screenshot-inbox plan P1 --release", reason)
+        self.assertIsNotNone(guard("app.py"))  # relative to cwd
+        self.assertIsNone(guard(self.top / "plans" / "prune.md"))  # the plan file itself
+        self.assertIsNone(guard(self.tmp / "scratch.txt"))  # outside the checkout
+        other = self.tmp / "other"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        self.assertIsNone(guard(other / "x.py", cwd=other))  # another checkout
+        self.plans.decide(folder, 1, "changes", [{"kind": "general", "text": "x"}])
+        self.assertIn("not approved yet (changes requested)", guard(self.top / "app.py"))
+        self.publish(PLAN + "\n")
+        self.plans.decide(folder, 2, "approved", [])
+        self.assertIsNone(guard(self.top / "app.py"))
+
+    def test_a_hook_waits_only_while_its_process_lives(self):
+        folder, _ = self.publish()
+        plan = self.plans.update(folder, hook={"pid": os.getpid(), "v": 1})
+        self.assertTrue(si.plan_hook_waiting(plan))
+        self.assertFalse(si.plan_hook_waiting({**plan, "hook": {"pid": 2 ** 22 + 12345, "v": 1}}))
+        self.assertFalse(si.plan_hook_waiting({**plan, "hook": {"pid": os.getpid(), "v": 2}}))
+
+
+class PlanCliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.data = self.tmp / "data"
+        self.work = self.tmp / "myrepo"
+        (self.work / "plans").mkdir(parents=True)
+        git(self.work, "init", "-q", "-b", "main")
+        (self.work / "plans" / "prune.md").write_text(PLAN)
+
+    def cli(self, *args, stdin=None, cwd=None):
+        env = {**os.environ, "SCREENSHOT_INBOX_DIR": str(self.data), "SCREENSHOT_INBOX_PORT": "9"}
+        env.pop("CLAUDECODE", None)
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.work, env=env,
+                              input=stdin, capture_output=True, text=True)
+
+    def test_publish_read_list_and_release(self):
+        r = self.cli("plan", "plans/prune.md", "--gate", "--agent", "pi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Plan P1 v1 is up for review: http://localhost:9/plan/P1", r.stdout)
+        self.assertIn("End your turn now", r.stdout)
+        self.assertIn("Edits in this checkout are held until P1 is approved", r.stdout)
+        r = self.cli("plan", "plans/prune.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("P1 v1 already has this text", r.stderr)
+        plan = json.loads((self.data / "plans" / "P1" / "plan.json").read_text())
+        self.assertEqual((plan["source"]["name"], plan["context"]["project"], plan["context"]["worktree"], plan["agent"]), ("plans/prune.md", "myrepo", "main", "pi"))
+        # From another directory of the checkout, the file is the same plan.
+        (self.work / "plans" / "prune.md").write_text(PLAN + "\nv2\n")
+        r = self.cli("plan", "prune.md", cwd=self.work / "plans")
+        self.assertIn("Plan P1 v2 is up for review", r.stdout)
+        r = self.cli("plan", "P1")
+        self.assertIn("Version: v2 · waiting for the user's review", r.stdout)
+        r = self.cli("plan", "list")
+        self.assertRegex(r.stdout, r"P1 +just now +v2 +waiting for review +Prune old reports +\(myrepo › main, this checkout\)")
+        self.assertIn("No plans from this checkout", self.cli("plan", "list", "--here", cwd=self.tmp).stdout)
+        r = self.cli("plan", "P1", "--release")
+        self.assertIn("P1: edits are no longer held", r.stdout)
+        self.assertFalse(json.loads((self.data / "plans" / "P1" / "plan.json").read_text())["gate"])
+        self.assertEqual(json.loads(self.cli("plan", "1", "--json").stdout)["versions"][1]["text"], PLAN + "\nv2\n")
+        self.assertIn("--gate, --title and --plan go with publishing", self.cli("plan", "P1", "--gate").stderr)
+        self.assertIn("no plan P5", self.cli("plan", "P5").stderr)
+        self.assertIn("nope.md: No such file", self.cli("plan", "nope.md").stderr)
+
+    def test_a_message_on_stdin(self):
+        r = self.cli("plan", "-", "--title", "Plan from the chat", stdin="1. Do it.\n")
+        self.assertIn("Plan P1 v1 is up for review", r.stdout)
+        r = self.cli("plan", "-", "--plan", "P1", stdin="1. Do it better.\n")
+        self.assertIn("Plan P1 v2 is up for review", r.stdout)
+        plan = json.loads(self.cli("plan", "P1", "--json").stdout)
+        self.assertEqual((plan["source"], plan["title"]), ("message", "Plan from the chat"))
+        plans = si.Plans(self.data)
+        plans.decide(plans.dir / "P1", 2, "changes", [{"kind": "general", "text": "Shorter."}])
+        md = self.cli("plan", "P1").stdout
+        self.assertIn("Source: the agent's message · checkout", md)
+        self.assertIn("`screenshot-inbox plan - --plan P1` with the revised text on stdin", md)
+
+    def test_the_guard_hook(self):
+        self.cli("plan", "plans/prune.md", "--gate")
+        event = {"tool_name": "Write", "cwd": str(self.work), "tool_input": {"file_path": str(self.work / "app.py"), "content": "x"}}
+        out = json.loads(self.cli("plan-guard", stdin=json.dumps(event)).stdout)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        for stdin in ("not json", json.dumps({**event, "tool_name": "Read"}), json.dumps({**event, "tool_input": {"file_path": str(self.work / "plans" / "prune.md")}})):
+            r = self.cli("plan-guard", stdin=stdin)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), stdin)
+
+
+class PlanServerTest(unittest.TestCase):
+    """The Plans tab's data, the review page and the user's decision."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.store = si.Store(self.tmp / "data")
+        self.handed = []
+        def deliver(item, prompt=None):
+            self.handed.append((item, prompt))
+            return {"sent": True, "worktree": "feat"}
+        self.server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0, deliver))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.ctx = {"project": "repo", "worktree": "feat", "branch": "feat", "toplevel": str(self.tmp)}
+        self.folder, _ = self.store.plans.publish(PLAN, {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx, agent="claude")
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r, data
+
+    def decide(self, body, headers=None):
+        r, data = self.request("POST", "/api/plans/P1/decide", json.dumps(body),
+                               {"X-Screenshot-Inbox": "1", "Content-Type": "application/json", **(headers or {})})
+        return r, json.loads(data)
+
+    def test_lists_plans_and_serves_the_review_page(self):
+        [item] = self.store.snapshot()[0]["plans"]
+        self.assertEqual((item["label"], item["status"], item["source"], item["agent"]), ("P1", "waiting", "file", "claude"))
+        r, body = self.request("GET", "/")
+        self.assertIn(b'data-tab="plans"', body)
+        self.assertIn(b'"label":"P1"', body)
+        r, body = self.request("GET", "/plan/P1")
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"Delete the report folder", body)
+        self.assertNotIn(b"null/*__PLAN__*/", body)
+        r, body = self.request("GET", "/api/plans/P1")
+        self.assertEqual(json.loads(body)["versions"][0]["text"], PLAN)
+        self.assertEqual(self.request("GET", "/plan/P2")[0].status, 404)
+        self.assertEqual(self.request("GET", "/plan/../etc")[0].status, 404)
+        r, _ = self.request("GET", "/plan/")
+        self.assertEqual((r.status, r.getheader("Location")), (302, "/#p"))
+
+    def test_request_changes_then_approve_reach_the_agent(self):
+        r, out = self.decide({"v": 1, "decision": "changes", "notes": [{"kind": "comment", "quote": "Delete the report folder", "text": "Archive it."}]})
+        self.assertEqual(r.status, 200, out)
+        self.assertEqual((out["via"], out["delivery"]["sent"], out["plan"]["status"]), ("turn", True, "changes"))
+        item, prompt = self.handed[-1]
+        self.assertEqual(item, {"toplevel": str(self.tmp)})
+        self.assertEqual(prompt, f"Use the screenshot-inbox skill and address the notes on plan P1 ({self.folder})")
+        self.assertEqual(self.decide({"v": 1, "decision": "approved", "notes": []})[0].status, 400)
+        self.store.plans.publish(PLAN + "\n", {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
+        r, out = self.decide({"v": 2, "decision": "approved", "notes": []})
+        self.assertEqual(self.handed[-1][1], f"Use the screenshot-inbox skill: plan P1 v2 is approved ({self.folder}). Go ahead.")
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["decisions"], ["changes", "approved"])
+
+    def test_a_waiting_plan_mode_hook_gets_the_decision_instead(self):
+        self.store.plans.update(self.folder, hook={"pid": os.getpid(), "v": 1})
+        r, out = self.decide({"v": 1, "decision": "changes", "notes": [{"kind": "general", "text": "No."}]})
+        self.assertEqual((out["via"], "delivery" in out, self.handed), ("hook", False, []))
+
+    def test_approval_notes_still_reach_a_plan_mode_agent_as_a_turn(self):
+        self.store.plans.update(self.folder, hook={"pid": os.getpid(), "v": 1})
+        r, out = self.decide({"v": 1, "decision": "approved", "notes": [{"kind": "general", "text": "Mind the tests."}]})
+        self.assertEqual((out["via"], out["delivery"]["sent"]), ("hook", True))
+        self.assertIn("Read my notes on it first.", self.handed[-1][1])
+
+    def test_the_gate_and_what_is_refused(self):
+        r, data = self.request("POST", "/api/plans/P1/gate", json.dumps({"gate": True}), {"X-Screenshot-Inbox": "1"})
+        self.assertEqual((r.status, json.loads(data)["gate"]), (200, True))
+        r, _ = self.request("POST", "/api/plans/P1/decide", json.dumps({"v": 1, "decision": "approved"}), {"Content-Type": "application/json"})
+        self.assertEqual(r.status, 403)
+        r, _ = self.request("OPTIONS", "/api/plans/P1/decide", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
+        self.assertEqual(r.status, 403)
+        self.assertEqual(self.decide({"v": "1", "decision": "approved"})[0].status, 400)
+        self.assertEqual(self.decide({"v": 1, "decision": "maybe"})[0].status, 400)
+        r, _ = self.request("POST", "/api/plans/P9/decide", "{}", {"X-Screenshot-Inbox": "1"})
+        self.assertEqual(r.status, 404)
+        self.assertEqual(self.handed, [])
+
+
+class PlanHookTest(unittest.TestCase):
+    """The ExitPlanMode hook, run as Claude Code would, against a live inbox."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.store = si.Store(self.tmp / "data")
+        self.server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = str(self.server.server_address[1])
+
+    def hook(self, plan, port=None):
+        env = {**os.environ, "SCREENSHOT_INBOX_DIR": str(self.tmp / "data"), "SCREENSHOT_INBOX_PORT": port or self.port}
+        event = {"session_id": "s1", "cwd": str(self.tmp), "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode",
+                 "tool_input": {"plan": plan}}
+        p = subprocess.Popen([sys.executable, str(SCRIPT), "plan-hook", "--poll", "0.05", "--timeout", "20"], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p.stdin.write(json.dumps(event))
+        p.stdin.close()
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def wait_for_hook(self, label, v):
+        for _ in range(200):
+            try:
+                plan = self.store.plans.read(self.store.plans.dir / label)
+                if (plan.get("hook") or {}).get("v") == v:
+                    return plan
+            except (OSError, ValueError):
+                pass
+            threading.Event().wait(0.05)
+        self.fail(f"the hook never waited on {label} v{v}")
+
+    def test_deny_with_the_notes_then_allow_the_revision(self):
+        p = self.hook(PLAN)
+        self.wait_for_hook("P1", 1)
+        folder = self.store.plans.dir / "P1"
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["source"], "plan-mode")
+        self.assertTrue(self.store.snapshot()[0]["plans"][0]["hook"])
+        self.store.plans.decide(folder, 1, "changes", [{"kind": "remove", "quote": "Add a --reports flag.", "text": "Not needed."}])
+        out, err = p.communicate(timeout=10)
+        decision = json.loads(out)["hookSpecificOutput"]["decision"]
+        self.assertEqual(decision["behavior"], "deny")
+        self.assertIn("Plan P1 v1 was not approved", decision["message"])
+        self.assertIn("1. Remove “Add a --reports flag.”\n   > Not needed.", decision["message"])
+        self.assertIn("is waiting for review: http://localhost:", err)
+        self.assertIsNone(self.store.plans.read(folder).get("hook"))
+        # The revision from the same session is v2 of the same plan.
+        p = self.hook(PLAN.replace("Add a", "Add one"))
+        self.wait_for_hook("P1", 2)
+        self.store.plans.decide(folder, 2, "approved", [])
+        decision = json.loads(p.communicate(timeout=10)[0])["hookSpecificOutput"]["decision"]
+        self.assertEqual(decision, {"behavior": "allow", "updatedInput": {"plan": PLAN.replace("Add a", "Add one")}})
+        # Sent again unchanged, it is answered from the decision at once.
+        decision = json.loads(self.hook(PLAN.replace("Add a", "Add one")).communicate(timeout=10)[0])["hookSpecificOutput"]["decision"]
+        self.assertEqual(decision["behavior"], "allow")
+
+    def test_steps_aside_without_an_inbox(self):
+        out, _ = self.hook(PLAN, port="9").communicate(timeout=10)
+        self.assertEqual(out, "")
+        self.assertFalse((self.tmp / "data" / "plans").exists())
+
+
+class PageScriptTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node not found")
+    def test_page_scripts_parse(self):
+        import re
+        for name in ("PAGE", "PLAN_PAGE"):
+            js = re.findall(r"<script>\n'use strict';(.*?)</script>", getattr(si, name), re.S)[0]
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+                f.write(js)
+            self.addCleanup(os.unlink, f.name)
+            r = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
