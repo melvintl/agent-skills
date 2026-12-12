@@ -3444,9 +3444,9 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <nav class="seg tabs" role="tablist">
       <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox</button>
       <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span></button>
+      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
       <button role="tab" data-tab="feedback" aria-selected="false">Feedback</button>
       <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard</button>
-      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
@@ -3518,7 +3518,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
-const TABS = ['inbox', 'agent', 'feedback', 'whiteboard', 'plans'];
+const TABS = ['inbox', 'agent', 'plans', 'feedback', 'whiteboard'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -5232,6 +5232,12 @@ E.helpCard.innerHTML =
   helpRow(['c', 'y'], 'Copy prompt') +
   helpRow(['n'], 'Edit note') +
   helpRow(['Del'], 'Delete') +
+  `</div><div class="help-col"><h3>Plans</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Review the plan (or click)') +
+  helpRow(['/'], 'Search') +
+  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
+  helpRow(['esc'], 'Clear search, worktree, project') +
   `</div><div class="help-col"><h3>Feedback</h3>` +
   helpRow(['←', '↑', '↓', '→'], 'Move') +
   helpRow(['gg', 'G'], 'First / last') +
@@ -5249,12 +5255,6 @@ E.helpCard.innerHTML =
   helpRow(['/'], 'Search') +
   helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
   helpRow(['esc'], 'Clear search, branch, project') +
-  `</div><div class="help-col"><h3>Plans</h3>` +
-  helpRow(['←', '↑', '↓', '→'], 'Move') +
-  helpRow(['↵'], 'Review the plan (or click)') +
-  helpRow(['/'], 'Search') +
-  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
-  helpRow(['esc'], 'Clear search, worktree, project') +
   `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Next tab</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
 
 /* --------------------------------------------------------------- boot */

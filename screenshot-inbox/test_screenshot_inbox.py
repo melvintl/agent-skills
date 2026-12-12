@@ -1582,6 +1582,12 @@ class PageScriptTest(unittest.TestCase):
         # Agent Screenshots keeps the localStorage keys it always used.
         self.assertIn("const pre = tab === 'agent' ? '' : tab + '.'", si.PAGE)
 
+    def test_tab_key_follows_the_tab_bar(self):
+        import re
+        order = ["inbox", "agent", "plans", "feedback", "whiteboard"]
+        self.assertEqual(re.findall(r'role="tab" data-tab="(\w+)"', si.PAGE), order)
+        self.assertIn("const TABS = " + str(order).replace('"', "'") + ";", si.PAGE)
+
 
 if __name__ == "__main__":
     unittest.main()

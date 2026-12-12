@@ -20,6 +20,10 @@ tunnel.
   zoom in, then step through
   that worktree's screenshots with the ‹ › buttons or ← →; ↑ ↓ move to the
   next worktree.
+- **Plans** tab: plans and docs agents put up for your review, as P1, P2…,
+  one section per worktree, each with where it came from (a file, the
+  agent's message, plan mode), its versions and whether it waits for you.
+  A card opens the plan's [review page](#review-a-plan).
 - **Feedback** tab: what you annotated in a running app with the
   [overlay](#annotate-a-running-app), as batches F1, F2… Each card shows the
   page, the worktree and how many pins the agent has done or asked about; zoom
@@ -33,12 +37,8 @@ tunnel.
   A card opens the report, served by the inbox at `/wb/<repo>/<report>/`,
   where you can [ask the agent about it](#ask-about-a-whiteboard-report) or
   [review it](#review-a-whiteboard-report).
-- **Plans** tab: plans and docs agents put up for your review, as P1, P2…,
-  one section per worktree, each with where it came from (a file, the
-  agent's message, plan mode), its versions and whether it waits for you.
-  A card opens the plan's [review page](#review-a-plan).
 
-The Feedback, Whiteboard and Plans tabs have the same two filter rows as
+The Plans, Feedback and Whiteboard tabs have the same two filter rows as
 Agent Screenshots: search and time (Any by default) with a status beside them,
 then the project and its worktrees as chips (a whiteboard report's branches).
 The status is whether a batch has open pins, questions or every pin done; a
@@ -397,17 +397,19 @@ localhost ports.
 | `Del` | delete | | | | |
 | `esc` | clear search, then worktree, then project | | | | |
 
+In the Plans tab, arrows move and `↵` opens the plan's review page.
+
 The Feedback tab has the inbox's keys for moving (across its worktree
 sections), opening, copying the prompt and deleting; in its zoom view `i`
 lists every pin.
 
-In the Whiteboard tab, arrows move and `↵` opens the report in a new tab; in
-the Plans tab, `↵` opens the plan's review page.
+In the Whiteboard tab, arrows move and `↵` opens the report in a new tab.
 
-Feedback, Whiteboard and Plans also have the filter keys of Agent Screenshots:
-`/`, `1`–`6` and `esc`.
+Plans, Feedback and Whiteboard also have the filter keys of Agent Screenshots:
+`/`, `1`–`6` (time, not tabs) and `esc`.
 
-`Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
+`Tab` cycles the tabs in tab-bar order (Inbox, Agent Screenshots, Plans,
+Feedback, Whiteboard), `?` shows the keys. The page follows the system's light or dark setting.
 
 ## Data
 
