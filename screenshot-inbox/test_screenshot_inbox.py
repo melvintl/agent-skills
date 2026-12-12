@@ -1283,6 +1283,36 @@ class PlanStoreTest(unittest.TestCase):
         self.plans.decide(folder, 2, "approved", [])
         self.assertIsNone(guard(self.top / "app.py"))
 
+    def test_clear_archives_every_plan_and_numbers_keep_counting(self):
+        f1, _ = self.publish()
+        self.publish("# Other\n", source={**self.src, "path": "/other.md"})
+        self.plans.decide(f1, 1, "approved", [])
+        (self.plans.dir / ".next").unlink()  # still counts on from the plans it moves
+        self.assertEqual(self.plans.clear(), (2, 3))
+        self.assertEqual(self.plans.names(), [])
+        [moved] = list(self.plans.archive.glob("*/plans"))
+        self.assertEqual(sorted(p.name for p in moved.iterdir()), ["P1", "P2"])
+        self.assertTrue((moved / "P1" / "v1.md").is_file())
+        self.assertEqual(self.publish()[0].name, "P3")
+        self.assertEqual(self.plans.clear(), (1, 4))
+        self.assertEqual(si.Plans(self.tmp / "empty").clear(), (0, 1))
+
+    def test_prune_deletes_only_approved_plans_unchanged_for_long(self):
+        old = "2020-01-01T00:00:00.000Z"
+        approved_old, _ = self.publish("# A\n", source={**self.src, "path": "/a.md"})
+        approved_new, _ = self.publish("# B\n", source={**self.src, "path": "/b.md"})
+        waiting_old, _ = self.publish("# C\n", source={**self.src, "path": "/c.md"})
+        changes_old, _ = self.publish("# D\n", source={**self.src, "path": "/d.md"})
+        for f in (approved_old, approved_new):
+            self.plans.decide(f, 1, "approved", [])
+        self.plans.decide(changes_old, 1, "changes", [{"kind": "general", "text": "x"}])
+        for f in (approved_old, waiting_old, changes_old):
+            self.plans.update(f, updated_at=old)
+        self.assertEqual([i["label"] for i in self.plans.prune(86400, dry_run=True)], ["P1"])
+        self.assertTrue(approved_old.exists())
+        self.assertEqual([i["label"] for i in self.plans.prune(86400)], ["P1"])
+        self.assertEqual(self.plans.names(), ["P2", "P3", "P4"])
+
     def test_a_hook_waits_only_while_its_process_lives(self):
         folder, _ = self.publish()
         plan = self.plans.update(folder, hook={"pid": os.getpid(), "v": 1})
@@ -1348,6 +1378,15 @@ class PlanCliTest(unittest.TestCase):
         md = self.cli("plan", "P1").stdout
         self.assertIn("Source: the agent's message · checkout", md)
         self.assertIn("`screenshot-inbox plan - --plan P1` with the revised text on stdin", md)
+
+    def test_clear_and_prune(self):
+        self.cli("plan", "plans/prune.md")
+        r = self.cli("prune", "--older-than", "7d")
+        self.assertIn("Deleted 0 agent screenshot(s), 0 archived inbox(es) and 0 approved plan(s) older than 7d.", r.stdout)
+        r = self.cli("plan", "clear")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"Moved 1 plan to .*/archive/<stamp>/plans/; the next plan is P2\.")
+        self.assertIn("No plans yet", self.cli("plan", "list").stdout)
 
     def test_the_guard_hook(self):
         self.cli("plan", "plans/prune.md", "--gate")
@@ -1432,6 +1471,15 @@ class PlanServerTest(unittest.TestCase):
         r, out = self.decide({"v": 1, "decision": "approved", "notes": [{"kind": "general", "text": "Mind the tests."}]})
         self.assertEqual((out["via"], out["delivery"]["sent"]), ("hook", True))
         self.assertIn("Read my notes on it first.", self.handed[-1][1])
+
+    def test_clear_plans_from_the_page(self):
+        r, _ = self.request("POST", "/api/plans/clear", "", {"Content-Length": "0"})
+        self.assertEqual(r.status, 403)
+        r, data = self.request("POST", "/api/plans/clear", "", {"X-Screenshot-Inbox": "1"})
+        self.assertEqual((r.status, json.loads(data)), (200, {"cleared": 1, "next": "P2"}))
+        self.assertEqual(self.store.snapshot()[0]["plans"], [])
+        r, body = self.request("GET", "/")
+        self.assertIn(b'id="plclear"', body)
 
     def test_the_gate_and_what_is_refused(self):
         r, data = self.request("POST", "/api/plans/P1/gate", json.dumps({"gate": True}), {"X-Screenshot-Inbox": "1"})

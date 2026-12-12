@@ -22,7 +22,7 @@ Layout of the data directory:
 
   inbox/<label>.<ext> + <label>.json      what you pasted: A, B, C...
   inbox/.next                             the next label's index
-  archive/<stamp>/                        cleared inboxes (and cleared feedback)
+  archive/<stamp>/                        cleared inboxes (and cleared feedback and plans)
   agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
   feedback/F<n>/batch.json + screenshot.png   annotations sent by annotate.js
   feedback/F<n>/status.json               the agent's status and reply per pin, and
@@ -799,6 +799,7 @@ class Plans:
 
     def __init__(self, root: Path):
         self.dir = root / "plans"
+        self.archive = root / "archive"
         self._cache: dict[Path, tuple[int, dict]] = {}
 
     def names(self) -> list[str]:
@@ -899,10 +900,7 @@ class Plans:
                         plan["agent"] = agent
                     write_json(folder / "plan.json", plan)
                     return folder, plan
-            try:
-                n = int((self.dir / ".next").read_text())
-            except (OSError, ValueError):
-                n = max((int(x[1:]) for x in self.names()), default=0) + 1
+            n = self._next()
             folder = self.dir / f"P{n}"
             if folder.exists():
                 shutil.rmtree(folder)
@@ -939,6 +937,40 @@ class Plans:
             plan["updated_at"] = review["at"]
             write_json(folder / "plan.json", plan)
             return review
+
+    def _next(self) -> int:
+        try:
+            return int((self.dir / ".next").read_text())
+        except (OSError, ValueError):
+            return max((int(x[1:]) for x in self.names()), default=0) + 1
+
+    def clear(self) -> tuple[int, int]:
+        """Move every plan to archive/<stamp>/plans/. Numbers keep counting,
+        so a prompt that names an old plan's folder never reaches a newer one.
+        Returns (plans moved, the next plan's number)."""
+        with _plan_lock(self.dir / ".lock"):
+            names, n = self.names(), self._next()
+            if names:
+                dest = self.archive / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / "plans"
+                dest.mkdir(parents=True)
+                for name in names:
+                    shutil.move(str(self.dir / name), str(dest / name))
+            (self.dir / ".next").write_text(str(n))
+            self._cache.clear()
+            return len(names), n
+
+    def prune(self, older_than: float, dry_run: bool = False) -> list[dict]:
+        """Delete approved plans unchanged for older_than seconds; plans that
+        wait for the user or the agent stay. Returns their summaries."""
+        cutoff = time.time() - older_than
+        old = [(f, p) for f, p in self._plans() if plan_status(p) == "approved"
+               and epoch_ms(p.get("updated_at") or p["created_at"]) / 1000 < cutoff]
+        gone = [self.summary(f, p) for f, p in old]
+        if not dry_run:
+            with _plan_lock(self.dir / ".lock"):
+                for folder, _ in old:
+                    shutil.rmtree(folder, ignore_errors=True)
+        return gone
 
     def update(self, folder: Path, **fields) -> dict:
         """Set top-level fields of plan.json (gate, hook) under the lock."""
@@ -2735,6 +2767,9 @@ def plans_get(handler, path: str, plans: Plans) -> None:
 def plans_post(handler, path: str, plans: Plans, deliver) -> None:
     """The user's decision on a plan, or lifting its edit guard. Same origin
     only: not in CORS_PATHS, so no other page can add the write header."""
+    if path == "/api/plans/clear":
+        cleared, n = plans.clear()
+        return handler._json(200, {"cleared": cleared, "next": f"P{n}"})
     m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate)", path)
     if not m or not (plans.dir / m[1] / "plan.json").is_file():
         raise _HTTPError(404, "no such plan")
@@ -2791,6 +2826,11 @@ def cmd_plan(args) -> None:
             state = {"waiting": "waiting for review", "changes": "changes requested", "approved": "approved"}[i["status"]]
             where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
             print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} v{i['v']:<3} {state:<18} {i['title']}" + (f"  ({where})" if where else ""))
+        return
+    if args.target == "clear":
+        plans = Plans(data_dir())
+        cleared, n = plans.clear()
+        print(f"Moved {cleared} plan{'s' if cleared != 1 else ''} to {plans.archive}/<stamp>/plans/; the next plan is P{n}.")
         return
     if args.target != "-" and _is_plan_ref(args.target):
         if args.gate or args.title or args.plan:
@@ -2919,8 +2959,11 @@ def cmd_plan_hook(args) -> None:
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
+    plans = store.plans.prune(parse_duration(args.older_than), dry_run=args.dry_run)
     verb = "Would delete" if args.dry_run else "Deleted"
-    print(f"{verb} {len(old)} agent screenshot(s) and {len(archives)} archived inbox(es) older than {args.older_than}.")
+    print(f"{verb} {len(old)} agent screenshot(s), {len(archives)} archived inbox(es) and {len(plans)} approved plan(s) older than {args.older_than}.")
+    for i in plans:
+        print(f"  {i['label']}  {i['title']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2989,8 +3032,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_review)
 
     p = sub.add_parser("plan", help="put a plan or doc up for the user's review, or read their notes on it")
-    p.add_argument("target", nargs="?", default="list", metavar="FILE|-|P7|latest|list",
-                   help="a markdown file (or - for stdin) to publish; a plan to print with the user's notes; list shows every plan")
+    p.add_argument("target", nargs="?", default="list", metavar="FILE|-|P7|latest|list|clear",
+                   help="a markdown file (or - for stdin) to publish; a plan to print with the user's notes; list shows every plan; clear archives them all")
     p.add_argument("--gate", action="store_true", help="hold Edit and Write in this checkout until the user approves (needs the plan-guard hook)")
     p.add_argument("--title", help="override the title (default: the doc's first heading)")
     p.add_argument("--plan", metavar="P7", help="publish as the next version of this plan (needed for stdin)")
@@ -3008,7 +3051,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll", type=float, default=1, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_plan_hook)
 
-    p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
+    p = sub.add_parser("prune", help="delete old agent screenshots, archived inboxes and approved plans")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_prune)
@@ -3412,7 +3455,9 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
       <span id="fclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button></span>
     </div>
     <div class="tools" id="t-whiteboard" hidden><span class="wbwait" id="wbwait"></span></div>
-    <div class="tools" id="t-plans" hidden><span class="wbwait" id="plwait"></span></div>
+    <div class="tools" id="t-plans" hidden><span class="wbwait" id="plwait"></span>
+      <span id="plclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="plclear">Clear<span class="lg"> plans</span></button></span>
+    </div>
     <span class="live" id="live"><i></i><span id="live-t">live</span></span>
     <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
   </div>
@@ -3514,6 +3559,7 @@ const S = {
   uploading: 0,
   clearing: false,
   fClearing: false,
+  plClearing: false,
 };
 
 const E = {
@@ -3521,7 +3567,7 @@ const E = {
   live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
   search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
   tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'),
-  tPlans: $('t-plans'), vPlans: $('v-plans'), plgrid: $('plgrid'), plwait: $('plwait'),
+  tPlans: $('t-plans'), vPlans: $('v-plans'), plgrid: $('plgrid'), plwait: $('plwait'), plClearWrap: $('plclear-wrap'),
   tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
   vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
   grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
@@ -4507,12 +4553,37 @@ function renderPlans() {
     + `<span class="wcount">${list.length} plan${list.length === 1 ? '' : 's'}</span><span class="wwhen">latest <span data-t="${list[0].t}">${ago(list[0].t)}</span></span></header>`
     + `<div class="plgrid">${list.map(plCard).join('')}</div></section>`).join('');
   E.vPlans.classList.toggle('is-empty', !items.length);
+  E.plClearWrap.style.visibility = items.length ? '' : 'hidden';
   const waiting = items.filter(i => i.status === 'waiting').length;
   E.plwait.innerHTML = waiting ? `<b>${waiting}</b> plan${waiting === 1 ? '' : 's'} waiting for you` : '';
   const tab = E.tabs.find(b => b.dataset.tab === 'plans');
   if (tab) tab.classList.toggle('dot', waiting > 0);
   if (!items.some(i => i.id === S.plSel)) S.plSel = items[0] ? items[0].id : null;
   markPlCard();
+}
+// Clear plans asks in place, like Clear feedback; numbers keep counting.
+function startPlClear() {
+  const n = S.data.plans.length, w = S.data.plans.filter(i => i.status === 'waiting').length;
+  if (!n) return;
+  S.plClearing = true;
+  E.plClearWrap.innerHTML = `<span class="q">Clear ${n} plan${n > 1 ? 's' : ''}?${w ? ` ${w} still wait${w > 1 ? '' : 's'} for you.` : ''}</span><button class="btn danger" id="plclear-yes">Clear</button><button class="btn" id="plclear-no">Cancel</button>`;
+  $('plclear-yes').onclick = doPlClear;
+  $('plclear-no').onclick = endPlClear;
+  clearTimeout(startPlClear.t); startPlClear.t = setTimeout(endPlClear, 8000);
+}
+function endPlClear() {
+  S.plClearing = false; clearTimeout(startPlClear.t);
+  E.plClearWrap.innerHTML = '<button class="btn" id="plclear">Clear<span class="lg"> plans</span></button>';
+  $('plclear').onclick = startPlClear;
+}
+async function doPlClear() {
+  endPlClear();
+  try {
+    const r = await api('POST', '/api/plans/clear');
+    S.data.plans = [];
+    renderPlans();
+    toast(`Cleared ${r.cleared} — next plan is ${r.next}`);
+  } catch (e) { toast('Could not clear: ' + e.message); }
 }
 function markPlCard(scroll) {
   const cards = [...E.plgrid.querySelectorAll('.plcard')];
@@ -4728,6 +4799,7 @@ function setTab(t) {
   history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w', plans: '#p'}[t]);
   if (S.clearing && t !== 'inbox') endClear();
   if (S.fClearing && t !== 'feedback') endFClear();
+  if (S.plClearing && t !== 'plans') endPlClear();
 }
 
 function fromHash(hash = location.hash) {
@@ -4801,6 +4873,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Tab') { e.preventDefault(); setTab(TABS[(TABS.indexOf(S.tab) + (e.shiftKey ? TABS.length - 1 : 1)) % TABS.length]); return; }
   if (S.clearing && e.key === 'Escape') { e.preventDefault(); endClear(); return; }
   if (S.fClearing && e.key === 'Escape') { e.preventDefault(); endFClear(); return; }
+  if (S.plClearing && e.key === 'Escape') { e.preventDefault(); endPlClear(); return; }
   if (S.tab === 'agent') agentKeys(e, key); else if (S.tab === 'feedback') feedbackKeys(e, key);
   else if (S.tab === 'whiteboard') whiteboardKeys(e, key); else if (S.tab === 'plans') plansKeys(e, key); else inboxKeys(e, key);
 });
@@ -4971,6 +5044,7 @@ E.fgrid.addEventListener('click', e => {
   openViewer('feedback', it.id);
 });
 $('fclear').onclick = startFClear;
+$('plclear').onclick = startPlClear;
 
 E.vprev.addEventListener('click', () => go(viewIndex() - 1, false));
 E.vnext.addEventListener('click', () => go(viewIndex() + 1, false));

@@ -84,7 +84,8 @@ no login; the tunnel is the access control.
 | `screenshot-inbox plan FILE [--gate]` | Put a markdown plan up for review as P7 (say); run it again on the same file for v2. `-` reads stdin (`--plan P7` for its next version) |
 | `screenshot-inbox plan P7` | Print the plan's state and your notes as Markdown for an agent (`latest`, `list`, `list --here`); `--release` stops holding edits |
 | `screenshot-inbox plan-guard` / `plan-hook` | The optional Claude Code hooks, see [Hold edits and plan mode](#hold-edits-and-plan-mode) |
-| `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
+| `screenshot-inbox plan clear` | Move every plan to `archive/<stamp>/plans/`, as **Clear plans** in the Plans tab does; numbers keep counting |
+| `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots, archived inboxes, and approved plans unchanged for that long |
 
 `push` reads the repo and worktree from git: the repo is named after the main
 checkout (through `git rev-parse --git-common-dir`), the worktree after its
@@ -401,6 +402,7 @@ the Plans tab, `↵` opens the plan's review page.
 ```
 inbox/<label>.<ext> + <label>.json      what you pasted
 archive/<stamp>/                        cleared inboxes
+archive/<stamp>/plans/                  cleared plans
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and its conversation with the agent
