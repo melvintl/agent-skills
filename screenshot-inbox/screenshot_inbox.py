@@ -1444,10 +1444,10 @@ def plan_prompt(plan: dict, folder: Path, decision: str) -> str:
     """What reaches the agent when the user decides on a plan."""
     v = len(plan["versions"])
     if decision == "changes":
-        return f"Use the screenshot-inbox skill and address the notes on plan {plan['label']} ({folder})"
+        return f"Use the inbox-plan skill and address the notes on plan {plan['label']} ({folder})"
     review = plan_review(plan, v) or {}
     tail = " Read my notes on it first." if review.get("notes") else ""
-    return f"Use the screenshot-inbox skill: plan {plan['label']} v{v} is approved ({folder}). Go ahead.{tail}"
+    return f"Use the inbox-plan skill: plan {plan['label']} v{v} is approved ({folder}). Go ahead.{tail}"
 
 
 def _note_where(note: dict) -> str:

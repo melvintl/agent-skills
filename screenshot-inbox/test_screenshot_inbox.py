@@ -1238,7 +1238,7 @@ class PlanStoreTest(unittest.TestCase):
         self.assertIn("1. Comment on “Delete the report folder”\n   > Archive it.\n   > Never rm.\n2. On the whole plan\n   > Small.", md)
         self.assertIn(f"publish it again with `screenshot-inbox plan {self.src['path']}`", md)
         self.assertIn("Heads up: this plan belongs to", md)
-        self.assertEqual(si.plan_prompt(plan, folder, "changes"), f"Use the screenshot-inbox skill and address the notes on plan P1 ({folder})")
+        self.assertEqual(si.plan_prompt(plan, folder, "changes"), f"Use the inbox-plan skill and address the notes on plan P1 ({folder})")
         self.publish(PLAN + "\nmore\n")
         self.plans.decide(folder, 2, "approved", [{"kind": "general", "text": "Mind the tests."}])
         plan = self.plans.read(folder)
@@ -1246,7 +1246,7 @@ class PlanStoreTest(unittest.TestCase):
         self.assertIn("## Approved on v2", md)
         self.assertIn("Earlier: v1 changes requested (2 notes)", md)
         self.assertIn("take the notes above into account", md)
-        self.assertEqual(si.plan_prompt(plan, folder, "approved"), f"Use the screenshot-inbox skill: plan P1 v2 is approved ({folder}). Go ahead. Read my notes on it first.")
+        self.assertEqual(si.plan_prompt(plan, folder, "approved"), f"Use the inbox-plan skill: plan P1 v2 is approved ({folder}). Go ahead. Read my notes on it first.")
 
     def test_resolving_a_plan(self):
         f1, _ = self.publish()
@@ -1692,11 +1692,11 @@ class PlanServerTest(unittest.TestCase):
         self.assertEqual((out["via"], out["delivery"]["sent"], out["plan"]["status"]), ("turn", True, "changes"))
         item, prompt = self.handed[-1]
         self.assertEqual(item, {"toplevel": str(self.tmp)})
-        self.assertEqual(prompt, f"Use the screenshot-inbox skill and address the notes on plan P1 ({self.folder})")
+        self.assertEqual(prompt, f"Use the inbox-plan skill and address the notes on plan P1 ({self.folder})")
         self.assertEqual(self.decide({"v": 1, "decision": "approved", "notes": []})[0].status, 400)
         self.store.plans.publish(PLAN + "\n", {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
         r, out = self.decide({"v": 2, "decision": "approved", "notes": []})
-        self.assertEqual(self.handed[-1][1], f"Use the screenshot-inbox skill: plan P1 v2 is approved ({self.folder}). Go ahead.")
+        self.assertEqual(self.handed[-1][1], f"Use the inbox-plan skill: plan P1 v2 is approved ({self.folder}). Go ahead.")
         self.assertEqual(self.store.snapshot()[0]["plans"][0]["decisions"], ["changes", "approved"])
 
     def test_a_waiting_plan_mode_hook_gets_the_decision_instead(self):
