@@ -5790,7 +5790,17 @@ button.rchip{cursor:pointer;color:var(--accent);border-color:var(--accent)}
 .dg>header .tag{font-weight:500;color:var(--ghost);font-size:12px}.dg>header .hint{font-weight:400;color:var(--ghost);font-size:12px;margin-left:auto}
 .dg .canvas{flex:1;padding:12px;display:flex;justify-content:center;align-items:center;overflow-x:auto;min-height:80px}
 .dg .canvas svg{max-width:100%;height:auto;max-height:min(70vh,640px)}
-body[data-view=glance] .arch .canvas svg{max-height:258px}
+body[data-view=glance] .arch .canvas svg{max-height:360px}
+.dg .canvas.wide{justify-content:flex-start;align-items:flex-start;overflow:auto}
+.dg .canvas.wide svg{flex:none}
+.dg>header .enl{margin-left:8px;height:24px;padding:0 9px;border-radius:7px;box-shadow:inset 0 0 0 1px var(--border-strong);font-size:12px;font-weight:500;color:var(--muted)}
+.dg>header .enl:hover{color:var(--text)}
+.dg>header .hint+.enl{margin-left:12px}
+#enlarge{position:fixed;inset:0;z-index:60;background:var(--bg);overflow:auto;padding:52px 24px 24px;display:flex;justify-content:center;align-items:flex-start}
+#enlarge[hidden]{display:none}
+#enlarge svg{max-width:none!important;max-height:none!important;width:auto!important;height:auto!important}
+#enlarge>header{position:fixed;top:0;left:0;right:0;display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);font-weight:600;z-index:1}
+#enlarge>header span{flex:1}#enlarge>header button{height:28px;padding:0 12px;border-radius:7px;box-shadow:inset 0 0 0 1px var(--border-strong)}
 .step .dg .canvas svg{max-height:460px}
 .dg .canvas .err{color:var(--del);background:var(--del-soft);padding:10px;border-radius:8px;font-size:12.5px;white-space:pre-wrap;width:100%}
 .dg .canvas .wait{color:var(--ghost);font-size:12.5px}
@@ -6524,7 +6534,7 @@ function dgCard(key, d, o = {}) {
   const status = /:::(added|changed|removed)\b/.test(String(d.mermaid || ''));
   const r = PIC.diff && PIC.diff.diagrams && PIC.diff.diagrams[key], rev = r && ((r.added || []).length + (r.removed || []).length + (r.changed || []).length);
   const legend = status || rev ? `<div class="legend">${status ? '<span><i class="lsw st-added"></i>new</span><span><i class="lsw st-changed"></i>changed</span><span><i class="lsw st-removed"></i>removed</span>' : ''}${rev ? `<span class="rv"><i>v${S.v}</i>changed since v${S.v - 1}</span><span class="rv"><i class="gone">v${S.v - 1}</i>dropped in v${S.v}</span>` : ''}</div>` : '';
-  return `<div class="pcard dg" data-n="${n}"><header>${esc(diagramTitle(key, d))}${o.tag ? `<span class="tag">${esc(o.tag)}</span>` : ''}${editable() ? '<span class="hint">click a node to comment</span>' : ''}</header>
+  return `<div class="pcard dg" data-n="${n}"><header>${esc(diagramTitle(key, d))}${o.tag ? `<span class="tag">${esc(o.tag)}</span>` : ''}${editable() ? '<span class="hint">click a node to comment</span>' : ''}<button class="enl" data-enlarge="${n}" title="The whole diagram at full size">Enlarge</button></header>
     <div class="canvas" id="pdg-${n}"><span class="wait">Drawing…</span></div>${legend}${o.caption ? `<div class="caption">${inline(o.caption)}</div>` : ''}${o.list ? pinList(o.list) : ''}</div>`;
 }
 // Nodes the new version dropped come back as ghosts, with their old edges dotted.
@@ -6593,6 +6603,59 @@ function attach(svg, key, d) {
   }
   fitViewBox(svg);
 }
+// Mermaid fits a diagram to its panel by shrinking it, labels and all. Below
+// MIN_SCALE the labels get hard to read (Mermaid draws them at 16px), so at 30 s a
+// top-down flowchart that is too tall is tried left to right, and whatever
+// is still too big is drawn at MIN_SCALE in a panel that scrolls. Enlarge
+// shows any diagram at full size.
+const MIN_SCALE = 0.8;
+const drawnScale = svg => { const vb = svg.viewBox.baseVal, r = svg.getBoundingClientRect(); return vb && vb.width && r.width ? Math.min(r.width / vb.width, r.height / vb.height) : 1; };
+async function drawReadable(mm, el, id, src, flip) {
+  el.classList.remove('wide');
+  el.innerHTML = (await mm.render(id, src)).svg;
+  const svg = el.querySelector('svg'), k = drawnScale(svg);
+  const cap = parseFloat(getComputedStyle(svg).maxHeight), TD = /^(\s*(?:flowchart|graph))\s+(TD|TB)\b/i;
+  if (flip && k < MIN_SCALE && cap && svg.getBoundingClientRect().height >= cap - 1 && TD.test(src)) {
+    const first = el.innerHTML;
+    el.innerHTML = (await mm.render(id + '-lr', src.replace(TD, '$1 LR'))).svg;
+    if (drawnScale(el.querySelector('svg')) <= k) el.innerHTML = first;
+  }
+  return el.querySelector('svg');
+}
+// Draw at scale k exactly; the panel scrolls if that is bigger than it.
+function drawAt(el, svg, k) {
+  const vb = svg.viewBox.baseVal;
+  svg.removeAttribute('width');
+  Object.assign(svg.style, {width: vb.width * k + 'px', height: vb.height * k + 'px', maxWidth: 'none', maxHeight: 'none'});
+  el.classList.add('wide');
+}
+// Below MIN_SCALE, draw at MIN_SCALE and let the panel scroll.
+function keepReadable(el, svg) { if (drawnScale(svg) < MIN_SCALE) drawAt(el, svg, MIN_SCALE); }
+// Today and After are read side by side, so they share one scale: the
+// largest at which both fit, but not below ARCH_MIN.
+const ARCH_MIN = 0.7;
+function sameScale(pair) {
+  const k = Math.min(1, ...pair.map(([, svg]) => drawnScale(svg)));
+  for (const [el, svg] of pair) drawAt(el, svg, Math.max(ARCH_MIN, k));
+}
+// Today and After share the row by the width each needs, within 35-65%.
+function shareArch() {
+  const ws = ['before', 'after'].map(k => { const i = PIC.dg.findIndex(x => x.key === k), svg = i >= 0 && $('pdg-' + i) && $('pdg-' + i).querySelector('svg'); return svg ? svg.viewBox.baseVal.width : 0; });
+  const arch = $('vis').querySelector('.arch');
+  if (!arch || !ws[0] || !ws[1]) return;
+  const f = Math.min(.65, Math.max(.35, ws[0] / (ws[0] + ws[1])));
+  arch.style.gridTemplateColumns = `minmax(0, ${f}fr) minmax(0, ${1 - f}fr)`;
+}
+function enlarge(n) {
+  const svg = $('pdg-' + n) && $('pdg-' + n).querySelector('svg'); if (!svg) return;
+  let box = $('enlarge');
+  if (!box) { box = document.createElement('div'); box.id = 'enlarge'; box.hidden = true; document.body.append(box);
+    box.addEventListener('click', e => { if (e.target.closest('[data-close]')) box.hidden = true; }); }
+  const copy = svg.cloneNode(true), vb = svg.viewBox.baseVal;
+  copy.removeAttribute('style'); copy.setAttribute('width', vb.width); copy.setAttribute('height', vb.height);
+  box.innerHTML = `<header><span>${esc(diagramTitle(PIC.dg[n].key, PIC.dg[n].d))}</span><button data-close>Close <kbd>esc</kbd></button></header>`;
+  box.append(copy); box.hidden = false;
+}
 function markNotes() {
   if (!PIC) return;
   $$('#vis .notemark').forEach(m => m.remove());
@@ -6610,19 +6673,25 @@ async function drawPic(gen) {
   if (gen !== picGen) return;
   mm.initialize({startOnLoad: false, securityLevel: 'strict', theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'neutral',
     fontFamily: getComputedStyle(document.body).fontFamily, sequence: {useMaxWidth: true}, flowchart: {useMaxWidth: true, htmlLabels: true}});
+  const drawn = [];
   for (let i = 0; i < PIC.dg.length; i++) {
     const {key, d} = PIC.dg[i], el = $('pdg-' + i);
     if (!el) continue;
     try {
-      const {svg} = await mm.render(`pmmd-${gen}-${i}`, withGhosts(key, d));
+      // Only 30 s is short of height; Deep lets a tall diagram stay tall.
+      const svg = await drawReadable(mm, el, `pmmd-${gen}-${i}`, withGhosts(key, d), S.tab === 'glance' && (key === 'before' || key === 'after'));
       if (gen !== picGen) return;
-      el.innerHTML = svg; attach(el.querySelector('svg'), key, d);
+      drawn.push([el, svg, key, d]);
     } catch (e) {
       if (gen !== picGen) return;
       el.innerHTML = `<div class="err">This diagram did not draw: ${esc(String(e.message || e).split('\n')[0])}</div>`;
       document.getElementById('dpmmd-' + gen + '-' + i)?.remove();
     }
   }
+  shareArch();
+  const pair = drawn.filter(x => x[2] === 'before' || x[2] === 'after');
+  if (pair.length === 2) sameScale(pair);
+  for (const [el, svg, key, d] of drawn) { if (!pair.includes(drawn.find(x => x[0] === el)) || pair.length !== 2) keepReadable(el, svg); attach(svg, key, d); }
   markNotes();
 }
 
@@ -6735,6 +6804,7 @@ $('tabs').addEventListener('click', e => { const b = e.target.closest('button[da
 $('vis').addEventListener('click', async e => {
   const t = e.target;
   const tab = t.closest('button[data-tab]'); if (tab) { setTab(tab.dataset.tab); return; }
+  const enl = t.closest('[data-enlarge]'); if (enl) { enlarge(+enl.dataset.enlarge); return; }
   if (t.closest('#totext')) { S.view = 'diff'; setTab('text'); renderSide(); return; }
   const sec = t.closest('[data-section]');
   if (sec) { S.view = 'doc'; setTab('text'); const h = [...$('doc').querySelectorAll('h1,h2,h3,h4,h5,h6')].find(x => norm(x.textContent) === norm(sec.dataset.section)); if (h) h.scrollIntoView({block: 'start'}); return; }
@@ -6780,7 +6850,8 @@ $('decide').addEventListener('input', e => {
   $('dhint').textContent = n ? `Sends ${n} note${n === 1 ? '' : 's'} ${way}` : 'Request changes needs a note';
 });
 addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !$('pop').hidden) closePop();
+  if (e.key === 'Escape' && $('enlarge') && !$('enlarge').hidden) $('enlarge').hidden = true;
+  else if (e.key === 'Escape' && !$('pop').hidden) closePop();
   else if (e.key === 'z' && hasPic() && !e.target.closest('input, textarea') && !e.metaKey && !e.ctrlKey) setTab(S.tab === 'glance' ? 'deep' : 'glance');
 });
 
