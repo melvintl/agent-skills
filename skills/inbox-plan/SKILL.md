@@ -1,6 +1,7 @@
 ---
 name: inbox-plan
-description: Put a plan or spec up for the user's review in their Screenshot Inbox, and act on their notes or approval from it. Use only when the user names the inbox or a plan label ("put the plan in the inbox", "review it in the inbox", "plan P3", "address the notes on plan P3", "plan P3 is approved"). Not for ordinary planning, and not for Claude Code plan mode: those use Claude Code's own plan approval unless the user names the inbox.
+description: >-
+  Put a plan or spec up for the user's review in their Screenshot Inbox, and act on their notes or approval from it. Use only when the user names the inbox or a plan label ("put the plan in the inbox", "review it in the inbox", "plan P3", "address the notes on plan P3", "plan P3 is approved"). Not for ordinary planning, and not for Claude Code plan mode: those use Claude Code's own plan approval unless the user names the inbox.
 ---
 
 # Inbox plan
