@@ -59,7 +59,7 @@ no login; the tunnel is the access control.
 
 | Command | What it does |
 | --- | --- |
-| `screenshot-inbox` | Serve the page |
+| `screenshot-inbox` | Serve the page; `--no-deliver` stops handing feedback to agents through workmux |
 | `screenshot-inbox push IMG... --kind live\|mock --title "..."` | Publish agent screenshots; also `--desc`, `--url`, `--tags`, `--ref C`, `--project`, `--worktree`, `--agent`, `--json` |
 | `screenshot-inbox path C` | Print the file of inbox screenshot C (`latest` for the newest) |
 | `screenshot-inbox list [--inbox]` | List agent screenshots, or your inbox |
@@ -78,9 +78,14 @@ directory, which is what workmux calls its handle. The main checkout shows as
 Instead of screenshotting the app and describing what is wrong, point at it:
 press `Alt+A` in the app, click elements to drop numbered pins, write a note
 on each, draw boxes, arrows or freehand marks, and press Send. The batch lands
-in the inbox as F3 (say), and the clipboard holds `Use the screenshot-inbox
-skill and address feedback F3 (…/feedback/F3)` for you to paste to the agent.
-The agent gets each pin's note with the source file and line of the element,
+in the inbox as F3 (say) and goes straight to the agent: if a
+[workmux](https://github.com/raine/workmux) agent runs in the checkout the app
+is served from, the inbox types `Use the screenshot-inbox skill and address
+feedback F3 (…/feedback/F3)` into it (`workmux send`), and the toast says
+"Sent F3 to the agent in feat-plans". Otherwise, with no workmux, no agent,
+several agents in that worktree, or one waiting on a dialog, the toast says
+why and the clipboard holds the prompt for you to paste. `⋯` → Send turns
+the hand-off off. The agent gets each pin's note with the source file and line of the element,
 its React components, selector, HTML and key styles, plus the screenshot.
 
 Nothing is installed in the browser: the overlay is a script the app's page
@@ -142,7 +147,13 @@ screenshot is taken and whether to show replies. Pins stay on their elements
 when the page scrolls or Vite hot-reloads; an unsent batch survives a full
 reload of the tab. After the agent answers, the overlay shows the earlier
 pins of that page as `F3.2 ✓` (done) or `F3.4 ?` (question); click one for
-its reply.
+the conversation about it. Answer a question there, or press **Not fixed**
+on a done pin (with a word on what is still wrong, if you like): the pin
+opens again and your answer goes to the agent the same way a batch does
+(workmux, else the clipboard). The agent sees the whole conversation in
+`screenshot-inbox feedback F3`. While a batch you sent from the tab has open pins, the overlay
+checks every few seconds, open or closed, and pops up each answer as it
+comes in, so you can keep using the app while the agent works.
 
 ### Where a pin's source location comes from
 
@@ -163,8 +174,10 @@ its reply.
 ### The screenshot
 
 Send first asks the browser to capture the tab (`getDisplayMedia` with
-`preferCurrentTab`): Chrome asks each time, and the capture is exact, with
-your pins and drawings and without the toolbar. If that is refused or blocked
+`preferCurrentTab`), and the capture is exact, with your pins and drawings
+and without the toolbar. The browser asks on the first Send; later Sends
+reuse the capture until you close the toolbar or stop sharing, and the
+browser shows the tab as shared meanwhile. If that is refused or blocked
 by policy, the overlay renders the page from the DOM with
 [modern-screenshot](https://github.com/qq15725/modern-screenshot), loaded
 from jsDelivr, or else html2canvas, and draws the pins on top. The toast says
@@ -188,18 +201,19 @@ A page with a strict Content-Security-Policy will refuse the script.
 
 ### Security
 
-`POST /api/feedback` and `GET /api/feedback/status` are the only paths that
-answer a cross-origin request, and only from `http://localhost:*`,
+`POST /api/feedback`, `POST /api/feedback/answer` (only for batches the same
+page sent) and `GET /api/feedback/status` are the only paths that answer a
+cross-origin request, and only from `http://localhost:*`,
 `127.0.0.1` or `[::1]` pages, which is where the app runs through the tunnel.
 Every other write still needs the `X-Screenshot-Inbox` header that other
 origins cannot send.
 
-### Follow-up
-
-A Claude Code channel MCP server (like the Telegram channel plugin) that
-pushes each sent batch straight into the running Claude Code session, so you
-do not have to paste the prompt. Not built yet; see the TODO in
-[ROADMAP.md](../ROADMAP.md).
+Handing batches to agents means a page on a localhost port can start an
+agent turn: the prompt is fixed, but the notes it points the agent at are
+whatever the page sent. That is the same trust as before (you pasted the
+prompt without reading the batch), minus your click. Run
+`screenshot-inbox --no-deliver` if other people's pages can reach your
+localhost ports.
 
 ## Keys
 
@@ -229,7 +243,7 @@ inbox/<label>.<ext> + <label>.json      what you pasted
 archive/<stamp>/                        cleared inboxes
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
-feedback/F<n>/status.json               the agent's status and reply per pin
+feedback/F<n>/status.json               each pin's status and its conversation with the agent
 .thumbs/<id>                            thumbnails, made by the browser
 ```
 

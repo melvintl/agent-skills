@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import zlib
 from pathlib import Path
 
@@ -600,6 +601,24 @@ class ServerTest(unittest.TestCase):
         r, data = self.request("POST", "/api/feedback/clear")
         self.assertEqual(json.loads(data)["cleared"], 1)
 
+    def test_feedback_status_matches_the_app_by_its_vite_root(self):
+        # Two apps on one port at different times share an origin. The
+        # absolute Vite root tells them apart, even when their worktree names
+        # collide; a batch without context falls back to the origin.
+        origin = {"Origin": "http://localhost:5173"}
+        other = {"root": "/tmp/app19", "project": "app19", "worktree": "feat-plans", "branch": "feat/plans", "toplevel": "/tmp/app19"}
+        for b in (batch(), batch(context=other), batch(context=None)):
+            r, data = self.request("POST", "/api/feedback", json.dumps(b), {**origin, "Content-Type": "application/json"})
+            self.assertEqual(r.status, 201, data)
+
+        def status(query):
+            _, data = self.request("GET", "/api/feedback/status" + query, headers=origin, write=False)
+            return [b["label"] for b in json.loads(data)["batches"]]
+
+        self.assertEqual(status("?root=%2Fhome%2Fme%2Fapp"), ["F3", "F1"])
+        self.assertEqual(status("?root=%2Ftmp%2Fapp19"), ["F3", "F2"])
+        self.assertEqual(status(""), ["F3", "F2", "F1"])
+
     def test_feedback_is_closed_to_other_sites(self):
         evil = {"Origin": "https://evil.example"}
         r, _ = self.request("OPTIONS", "/api/feedback", headers={**evil, "Access-Control-Request-Method": "POST"}, write=False)
@@ -640,6 +659,173 @@ class ServerTest(unittest.TestCase):
         self.assertIn(b"not a PNG", body)
         r, _ = self.request("POST", "/api/thumb/0123456789ab", png())
         self.assertEqual(r.status, 404)
+
+
+class DeliverTest(unittest.TestCase):
+    """Handing a batch to the agent in its checkout through workmux."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve() / "wt"
+        (self.top / "demo-app").mkdir(parents=True)
+        which = unittest.mock.patch.object(si.shutil, "which", return_value="/usr/bin/workmux")
+        which.start()
+        self.addCleanup(which.stop)
+        self.calls = []
+
+    def fake(self, entries, send_rc=0, stderr=""):
+        def run(cmd, cwd, **kw):
+            self.calls.append((cmd, cwd))
+            if cmd[1] == "list":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(entries), "")
+            return subprocess.CompletedProcess(cmd, send_rc, "", stderr)
+        return run
+
+    def item(self, **kw):
+        return {"label": "F3", "path": "/data/feedback/F3", "toplevel": str(self.top), "root": str(self.top / "demo-app"), **kw}
+
+    def test_sends_the_prompt_to_the_one_agent_in_the_checkout(self):
+        entries = [
+            {"handle": "repo", "path": str(self.top.parent), "agent_statuses": ["done"]},
+            {"handle": "wt", "path": str(self.top), "agent_statuses": ["working"]},
+        ]
+        d = si.deliver_feedback(self.item(), self.fake(entries))
+        self.assertEqual(d, {"sent": True, "worktree": "wt"})
+        cmd, cwd = self.calls[-1]
+        self.assertEqual(cmd[:3], ["workmux", "send", "wt"])
+        self.assertIn("address feedback F3", cmd[3])
+        self.assertEqual(cwd, str(self.top))
+
+    def test_an_app_outside_git_finds_its_worktree_by_the_vite_root(self):
+        entries = [{"handle": "wt", "path": str(self.top), "agent_statuses": ["done"]}]
+        d = si.deliver_feedback(self.item(toplevel=""), self.fake(entries))
+        self.assertEqual(d, {"sent": True, "worktree": "wt"})
+
+    def test_does_not_guess_the_checkout(self):
+        for item, entries, reason in [
+            (self.item(toplevel="", root=""), [], "does not say which checkout"),
+            (self.item(), [], "workmux has no worktree"),
+        ]:
+            d = si.deliver_feedback(item, self.fake(entries))
+            self.assertFalse(d["sent"])
+            self.assertIn(reason, d["reason"])
+        self.assertFalse(any(c[0][1] == "send" for c in self.calls))
+
+    def test_an_agent_whose_status_was_cleared_still_gets_it(self):
+        # `workmux list` shows "-" (no statuses) for an agent you looked at.
+        entries = [{"handle": "wt", "path": str(self.top), "agent_statuses": []}]
+        self.assertEqual(si.deliver_feedback(self.item(), self.fake(entries)), {"sent": True, "worktree": "wt"})
+
+    def test_says_why_workmux_did_not_send(self):
+        entries = [{"handle": "wt", "path": str(self.top), "agent_statuses": ["waiting"]}]
+        for rc, stderr, reason in [
+            (3, "Error: agent_waiting: ...", "the agent in wt is waiting on a dialog"),
+            (4, "Error: ambiguous_target: ...", "several agents run in wt, so it is not clear which one to hand it to"),
+            (5, "Error: agent_not_found: ...", "no agent is running in wt"),
+            (6, "Error: send_stalled: the agent did not react\n", "send_stalled: the agent did not react"),
+        ]:
+            d = si.deliver_feedback(self.item(), self.fake(entries, rc, stderr))
+            self.assertEqual(d, {"sent": False, "worktree": "wt", "reason": reason})
+
+    def test_the_server_reports_the_delivery_unless_the_overlay_turns_it_off(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = si.Store(Path(tmp.name))
+        handed = []
+        def deliver(item, prompt=None):
+            handed.append((item["label"], prompt))
+            return {"sent": True, "worktree": "feat-plans"}
+        server = si.Server(("127.0.0.1", 0), si.make_handler(store, "127.0.0.1", 0, deliver))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def post(path):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("POST", path, json.dumps(batch()), {"X-Screenshot-Inbox": "1", "Content-Type": "application/json"})
+            data = json.loads(conn.getresponse().read())
+            conn.close()
+            return data
+
+        self.assertEqual(post("/api/feedback")["delivery"], {"sent": True, "worktree": "feat-plans"})
+        self.assertNotIn("delivery", post("/api/feedback?deliver=0"))
+        self.assertEqual(handed, [("F1", None)])
+
+    def test_an_answer_reaches_the_agent_with_its_own_prompt(self):
+        item = {"label": "F3", "path": "/data/feedback/F3", "toplevel": str(self.top)}
+        entries = [{"handle": "wt", "path": str(self.top), "agent_statuses": ["done"]}]
+        si.deliver_feedback(item, self.fake(entries), si.answer_prompt(item, 2))
+        self.assertEqual(self.calls[-1][0][3], "Use the screenshot-inbox skill: I answered you on pin 2 of feedback F3 (/data/feedback/F3)")
+
+
+class AnswerTest(unittest.TestCase):
+    """The user answering the agent about a pin, from the overlay."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = si.Store(Path(tmp.name))
+        self.item = self.store.add_feedback(batch(), "http://localhost:5173")
+        self.folder = Path(self.item["path"])
+        self.handed = []
+        def deliver(item, prompt=None):
+            self.handed.append(prompt)
+            return {"sent": False, "reason": "workmux is not installed"}
+        self.server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0, deliver))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def answer(self, body, origin="http://localhost:5173", query=""):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request("POST", "/api/feedback/answer" + query, json.dumps(body),
+                      {"X-Screenshot-Inbox": "1", "Content-Type": "application/json", "Origin": origin})
+        r = conn.getresponse()
+        data = json.loads(r.read())
+        conn.close()
+        return r, data
+
+    def test_the_conversation_reopens_the_pin_and_the_agent_sees_it(self):
+        self.store.set_pin(self.folder, 1, "question", "Primary as in filled blue?")
+        r, data = self.answer({"id": self.item["id"], "pin": 1, "text": "Yes, like Save"})
+        self.assertEqual(r.status, 200, data)
+        self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "http://localhost:5173")
+        self.assertEqual(data["prompt"], f"Use the screenshot-inbox skill: I answered you on pin 1 of feedback F1 ({self.folder})")
+        self.assertEqual(data["delivery"]["reason"], "workmux is not installed")
+        self.assertEqual(self.handed, [data["prompt"]])
+
+        self.store.set_pin(self.folder, 1, "done", "Now filled blue")
+        meta, status = self.store.read_feedback(self.folder)
+        pin = self.store._feedback_summary(self.folder, meta, status)["pins"][0]
+        self.assertEqual([(m["from"], m["text"]) for m in pin["thread"]], [
+            ("agent", "Primary as in filled blue?"), ("user", "Yes, like Save"), ("agent", "Now filled blue")])
+        self.assertEqual((pin["status"], pin["reply"]), ("done", "Now filled blue"))
+
+        self.answer({"id": self.item["id"], "pin": 1, "text": "Not fixed: still grey on hover"}, query="?deliver=0")
+        self.assertEqual(len(self.handed), 1)
+        meta, status = self.store.read_feedback(self.folder)
+        md = si.feedback_markdown(self.folder, meta, status)
+        self.assertIn("## Pin 1 · open", md)
+        self.assertIn("  - You: Primary as in filled blue?\n  - User: Yes, like Save\n  - You: Now filled blue\n  - User: Not fixed: still grey on hover", md)
+        self.assertIn("The user answered you", md)
+
+    def test_a_reply_written_before_threads_is_kept(self):
+        status = {"pins": {"1": {"status": "question", "reply": "Which blue?"}}}
+        si.write_json(self.folder / "status.json", status)
+        self.store.answer_pin(self.folder, 1, "The brand blue")
+        _, status = self.store.read_feedback(self.folder)
+        self.assertEqual([m["text"] for m in si.pin_thread(status["pins"]["1"])], ["Which blue?", "The brand blue"])
+
+    def test_refuses_what_it_cannot_place(self):
+        r, _ = self.answer({"id": self.item["id"], "pin": 1, "text": "x"}, origin="http://localhost:3000")
+        self.assertEqual(r.status, 403)
+        r, _ = self.answer({"id": "0" * 12, "pin": 1, "text": "x"})
+        self.assertEqual(r.status, 404)
+        r, data = self.answer({"id": self.item["id"], "pin": 9, "text": "x"})
+        self.assertEqual(r.status, 400)
+        r, data = self.answer({"id": self.item["id"], "pin": 1, "text": "  "})
+        self.assertIn("empty", data["error"])
 
 
 if __name__ == "__main__":
