@@ -8,11 +8,13 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox path C              print the file of inbox screenshot C
   screenshot-inbox feedback F3         print annotations sent from the browser
   screenshot-inbox feedback list       list them (--here: from this checkout); also `feedback latest`
+  screenshot-inbox questions REPORT    print the user's questions on a whiteboard report
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
 default /tmp/screenshot-inbox; the port comes from $SCREENSHOT_INBOX_PORT,
-default 8877.
+default 8877. Whiteboard reports are read from $WHITEBOARD_DIR, default
+~/.cache/whiteboard (where the whiteboard skill writes them).
 
 Layout of the data directory:
 
@@ -25,6 +27,11 @@ Layout of the data directory:
                                           the conversation with the user about it
   feedback/.next                          the next batch's number
   .thumbs/<id>                            thumbnails, made by the browser
+
+A whiteboard report keeps the user's questions about it, and the agent's
+answers, next to it: <whiteboard dir>/<repo>/<report>/questions.json. They
+belong to the commit the report was made from; when the report is made again
+from another, the next question moves them to questions-<commit>.json.
 """
 
 from __future__ import annotations
@@ -32,7 +39,9 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -75,6 +84,11 @@ PIN_STATUSES = ("open", "done", "question")
 ANNOTATE_JS = Path(__file__).resolve().parent / "annotate" / "annotate.js"
 # Paths a page on another localhost port may call (see Handler._cors_origin).
 CORS_PATHS = ("/api/feedback", "/api/feedback/status", "/api/feedback/answer")
+# Whiteboard reports are served at /wb/<repo>/<report>/; these parts name them.
+REPORT_PART_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,199}")
+# The files of a report the page serves, and their types.
+REPORT_FILES = {"index.html": "text/html; charset=utf-8", "screenshot.png": "image/png", "screenshot-deep.png": "image/png"}
+MAX_QUESTIONS = 500
 
 
 class UserError(Exception):
@@ -93,6 +107,13 @@ def default_port() -> int:
     if not value.isdigit():
         raise UserError(f"SCREENSHOT_INBOX_PORT is not a port number: {value}")
     return int(value)
+
+
+def whiteboard_dir() -> Path:
+    """Where the whiteboard skill writes its reports, as <repo>/<report>/."""
+    if os.environ.get("WHITEBOARD_DIR"):
+        return Path(os.environ["WHITEBOARD_DIR"]).expanduser()
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "whiteboard"
 
 
 def ensure_root(root: Path) -> Path:
@@ -362,6 +383,157 @@ def detect_agent() -> str:
     return "claude" if os.environ.get("CLAUDECODE") else ""
 
 
+# --------------------------------------------------------- whiteboard
+
+
+def _mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def report_meta(folder: Path) -> dict:
+    """What `wb.py collect` recorded about the change: repo (the checkout's
+    path), repo_name, base, head, head_sha."""
+    meta = _load_json(folder / "hunks.json").get("meta")
+    return meta if isinstance(meta, dict) else {}
+
+
+def report_version(folder: Path) -> str:
+    """The change a report describes: its head commit, or for uncommitted
+    work (no head_sha) a hash of its diff."""
+    sha = report_meta(folder).get("head_sha")
+    if sha:
+        return str(sha)
+    try:
+        return "diff-" + hashlib.sha1((folder / "hunks.json").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
+def report_summary(folder: Path, report_id: str) -> dict:
+    """A report as the Whiteboard tab lists it."""
+    spec, meta = _load_json(folder / "spec.json"), report_meta(folder)
+    verdict = spec.get("verdict") if isinstance(spec.get("verdict"), dict) else {}
+    qs = read_questions(folder)
+    shot = _mtime(folder / "screenshot.png")
+    url = "/wb/" + quote(report_id) + "/"
+    return {
+        "id": report_id,
+        "section": "whiteboard",
+        "path": str(folder),
+        "url": url,
+        "project": str(meta.get("repo_name") or folder.parent.name),
+        "checkout": str(meta.get("repo") or ""),
+        "base": str(meta.get("base") or ""),
+        "head": str(meta.get("head") or folder.name),
+        "head_sha": str(meta.get("head_sha") or ""),
+        "title": str(spec.get("title") or folder.name),
+        "tagline": str(spec.get("tagline") or ""),
+        "risk": str(spec.get("risk") or ""),
+        "call": str(verdict.get("call") or ""),
+        "t": _mtime(folder / "index.html") // 1_000_000,
+        "shot": f"{url}screenshot.png?v={shot:x}" if shot else None,
+        "questions": len(qs),
+        "waiting": sum(q["waiting"] for q in qs),
+    }
+
+
+def _question(raw: dict) -> dict:
+    thread = pin_thread(raw)
+    n = raw["n"]
+    return {
+        "n": n,
+        "label": f"Q{n}",
+        "target": str(raw.get("target") or "report"),
+        "title": str(raw.get("title") or ""),
+        "context": str(raw.get("context") or ""),
+        "thread": thread,
+        "waiting": bool(thread) and thread[-1]["from"] == "user",
+        "created_at": str(raw.get("created_at") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def _stale(data: dict, folder: Path) -> bool:
+    """Whether questions.json was written for another version of the report:
+    its pins and chapters, and so the questions' targets, may differ. Files
+    from before versions were recorded count as current."""
+    return bool(data.get("version")) and data["version"] != report_version(folder)
+
+
+def read_questions(folder: Path) -> list[dict]:
+    """The user's questions about the report as it is now, oldest first. A
+    question is waiting while the user spoke last."""
+    data = _load_json(folder / "questions.json")
+    qs = data.get("questions")
+    if not isinstance(qs, list) or _stale(data, folder):
+        return []
+    return [_question(q) for q in qs if isinstance(q, dict) and type(q.get("n")) is int]
+
+
+@contextlib.contextmanager
+def questions_lock(folder: Path):
+    """The server writes the user's questions and the CLI the agent's
+    answers, to one questions.json."""
+    with open(folder / ".questions.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def add_message(folder: Path, who: str, text: str, n: int | None = None, target: str = "",
+                title: str = "", context: str = "") -> dict:
+    """Add the user's (who="user") or the agent's message to question n, or,
+    without n, start question Q<max+1> about target ("pin:3", "verdict",
+    "ch:<id>" or "report"). Returns the question."""
+    text = text.strip()[:MAX_FIELD]
+    if not text:
+        raise UserError("the message is empty")
+    with questions_lock(folder):
+        path = folder / "questions.json"
+        old = _load_json(path)
+        if _stale(old, folder):
+            # Keep the old conversation, out of the way of the new report.
+            path.rename(folder / f"questions-{str(old['version'])[:12]}.json")
+        qs = read_questions(folder)
+        if n is None:
+            if who != "user":
+                raise UserError("only the user starts a question")
+            if len(qs) >= MAX_QUESTIONS:
+                raise UserError(f"this report has {MAX_QUESTIONS} questions already")
+            q = {"n": max((q["n"] for q in qs), default=0) + 1, "target": target.strip()[:200] or "report",
+                 "title": title.strip()[:300], "context": context.strip()[:MAX_FIELD], "thread": [], "created_at": now_iso()}
+            qs.append(q)
+        else:
+            q = next((q for q in qs if q["n"] == n), None)
+            if not q:
+                have = ", ".join(f"Q{q['n']}" for q in qs) or "none"
+                raise UserError(f"the report has no question Q{n} (questions: {have})")
+        q["thread"] = [*q["thread"], {"from": who, "text": text, "at": now_iso()}]
+        q["updated_at"] = now_iso()
+        keep = ("n", "target", "title", "context", "thread", "created_at", "updated_at")
+        write_json(path, {"version": report_version(folder), "questions": [{k: x[k] for k in keep} for x in qs]})
+        return _question(q)
+
+
+def question_prompt(folder: Path, n: int, follow_up: bool = False) -> str:
+    """What reaches the agent when the user asks about a report."""
+    what = f"answer my follow-up on question Q{n}" if follow_up else f"answer question Q{n}"
+    return f"Use the whiteboard skill: {what} on the report in {folder}"
+
+
 # ------------------------------------------------------------------- store
 
 
@@ -369,8 +541,10 @@ class Store:
     """The data directory. Metadata files are the source of truth; reads are
     cached by file mtime so a poll over hundreds of screenshots stays cheap."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, whiteboards: Path | None = None):
         self.root = root
+        # Where whiteboard reports live, <repo>/<report>/; None lists none.
+        self.whiteboards = whiteboards
         self.inbox = root / "inbox"
         self.agent = root / "agent"
         self.archive = root / "archive"
@@ -380,6 +554,8 @@ class Store:
         self._cache: dict[Path, tuple[int, dict]] = {}
         # feedback/F<n>/ -> ((batch.json mtime, status.json mtime), summary)
         self._fcache: dict[Path, tuple[tuple[int, int], dict]] = {}
+        # whiteboard report folder -> (file mtimes, summary)
+        self._wcache: dict[Path, tuple[tuple, dict]] = {}
 
     # reading
 
@@ -411,7 +587,7 @@ class Store:
                 thumbs = set(os.listdir(self.thumbs))
             except OSError:
                 thumbs = set()
-            out: dict[str, list] = {"inbox": [], "agent": [], "feedback": []}
+            out: dict[str, list] = {"inbox": [], "agent": [], "feedback": [], "whiteboard": []}
             sig, seen = [], set()
             for section, path in self._meta_files():
                 try:
@@ -438,6 +614,10 @@ class Store:
                 out["feedback"].append({**item, "thumb": f"/t/{item['id']}" if item["id"] in thumbs else None})
                 sig.append(f"{folder}:{mtimes}")
             out["feedback"].sort(key=lambda i: (i["t"], i["n"]), reverse=True)
+            for folder, mtimes, item in self._report_summaries():
+                out["whiteboard"].append(item)
+                sig.append(f"{folder}:{mtimes}")
+            out["whiteboard"].sort(key=lambda i: i["t"], reverse=True)
             # Ties: later labels first in the inbox, and a group's images in
             # the order they were pushed.
             out["inbox"].sort(key=lambda i: (i["t"], label_index(i.get("label", "A"))), reverse=True)
@@ -842,6 +1022,53 @@ class Store:
             self._fcache.clear()
             return len(names)
 
+    # whiteboard reports
+
+    def _report_ids(self) -> list[str]:
+        if not self.whiteboards:
+            return []
+        return [
+            f"{p.parent.parent.name}/{p.parent.name}" for p in self.whiteboards.glob("*/*/index.html")
+            if REPORT_PART_RE.fullmatch(p.parent.name) and REPORT_PART_RE.fullmatch(p.parent.parent.name)
+        ]
+
+    def _report_summaries(self):
+        """(folder, mtimes, summary) per report, cached by mtime."""
+        seen = set()
+        for rid in self._report_ids():
+            folder = self.whiteboards / rid
+            mtimes = tuple(_mtime(folder / f) for f in ("index.html", "spec.json", "hunks.json", "questions.json", "screenshot.png"))
+            seen.add(folder)
+            cached = self._wcache.get(folder)
+            if not cached or cached[0] != mtimes:
+                cached = self._wcache[folder] = (mtimes, report_summary(folder, rid))
+            yield folder, mtimes, cached[1]
+        for folder in list(self._wcache):
+            if folder not in seen:
+                del self._wcache[folder]
+
+    def report_by_id(self, report_id: str) -> Path | None:
+        """The folder of report "<repo>/<report>" in the whiteboard
+        directory; never a path elsewhere, since the page names it."""
+        parts = report_id.split("/")
+        if not self.whiteboards or len(parts) != 2 or not all(REPORT_PART_RE.fullmatch(x) for x in parts):
+            return None
+        folder = self.whiteboards / parts[0] / parts[1]
+        return folder if (folder / "index.html").is_file() else None
+
+    def report_folder(self, ref: str) -> Path:
+        """A report's folder, for the CLI: "<repo>/<report>", or a path to
+        the folder or to a file in it."""
+        p = Path(ref).expanduser()
+        if p.is_file():
+            p = p.parent
+        if (p / "index.html").is_file() and (p / "hunks.json").is_file():
+            return p.resolve()
+        folder = self.report_by_id(ref.strip("/"))
+        if folder:
+            return folder
+        raise UserError(f"no whiteboard report at {ref}")
+
     # either
 
     def delete(self, item_id: str) -> bool:
@@ -1033,7 +1260,7 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
         def _get(self, path: str):
             if path in ("/", "/index.html"):
                 data, etag = store.snapshot()
-                boot = {"items": data, "etag": etag, "root": str(store.root), "host": hostname, "port": port}
+                boot = {"items": data, "etag": etag, "root": str(store.root), "whiteboards": str(store.whiteboards or ""), "host": hostname, "port": port}
                 body = PAGE.replace("null/*__BOOT__*/", json.dumps(boot, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/"))
                 return self._send(
                     200,
@@ -1059,7 +1286,36 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
                 return self._file(unquote(path[3:]))
             if path.startswith("/t/"):
                 return self._thumb(path[3:])
+            if path.startswith("/wb/"):
+                return self._report_file(path[4:])
+            if path == "/api/wb/questions":
+                folder = self._report(parse_qs(urlsplit(self.path).query).get("report", [""])[0])
+                return self._json(200, {"questions": read_questions(folder)})
             raise _HTTPError(404, "not found")
+
+        def _report(self, report_id: str) -> Path:
+            folder = store.report_by_id(report_id)
+            if not folder:
+                raise _HTTPError(404, "no such whiteboard report")
+            return folder
+
+        def _report_file(self, rest: str):
+            """/wb/<repo>/<report>/ serves the report's page, and a few of
+            its files next to it."""
+            parts = [unquote(x) for x in rest.split("/")]
+            if len(parts) == 2:
+                self.send_response(301)
+                self.send_header("Location", self.path.split("?")[0] + "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if len(parts) != 3 or (parts[2] or "index.html") not in REPORT_FILES:
+                raise _HTTPError(404, "not found")
+            name = parts[2] or "index.html"
+            target = self._report(f"{parts[0]}/{parts[1]}") / name
+            if not target.is_file():
+                raise _HTTPError(404, "not found")
+            self._send(200, target.read_bytes(), REPORT_FILES[name], {"Cache-Control": "no-cache", "Referrer-Policy": "no-referrer"})
 
         def _annotate_js(self):
             try:
@@ -1151,6 +1407,24 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
                     out["delivery"] = d = deliver(item, prompt=out["prompt"])
                     print(f"  {item['label']}.{n} answer " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
                 return self._json(200, out)
+            if path == "/api/wb/ask":
+                # Same origin only: not in CORS_PATHS, so no other page can
+                # add the write header.
+                try:
+                    body = json.loads(self._body(64 * 1024))
+                    report, text, n = str(body["report"]), str(body["text"]), body.get("n")
+                    if n is not None and type(n) is not int:
+                        raise TypeError
+                except (ValueError, KeyError, TypeError):
+                    raise _HTTPError(400, 'expected JSON {"report": ..., "text": ..., "n": N or "target": ...}')
+                folder = self._report(report)
+                q = add_message(folder, "user", text, n, str(body.get("target") or ""),
+                                str(body.get("title") or ""), str(body.get("context") or ""))
+                out = {"question": q, "prompt": question_prompt(folder, q["n"], follow_up=n is not None)}
+                if deliver:
+                    out["delivery"] = d = deliver({"toplevel": report_meta(folder).get("repo") or ""}, prompt=out["prompt"])
+                    print(f"  {report} {q['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+                return self._json(201 if n is None else 200, out)
             if path == "/api/feedback/clear":
                 return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
@@ -1200,7 +1474,7 @@ def server_running(port: int) -> bool:
 
 
 def cmd_serve(args) -> None:
-    store = Store(ensure_root(data_dir()))
+    store = Store(ensure_root(data_dir()), whiteboard_dir())
     port = args.port if args.port is not None else default_port()
     Server.address_family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
     try:
@@ -1376,7 +1650,7 @@ def deliver_feedback(item: dict, run=subprocess.run, prompt: str | None = None) 
     """
     home = item.get("toplevel") or item.get("root") or ""
     if not home or not os.path.isabs(home) or not os.path.isdir(home):
-        return {"sent": False, "reason": "the batch does not say which checkout it came from"}
+        return {"sent": False, "reason": "it does not say which checkout it came from"}
     if not shutil.which("workmux"):
         return {"sent": False, "reason": "workmux is not installed"}
 
@@ -1706,6 +1980,68 @@ def cmd_feedback(args) -> None:
     print(feedback_markdown(folder, meta, status, {"toplevel": str(here)}), end="")
 
 
+def questions_markdown(folder: Path, qs: list[dict]) -> str:
+    """The user's questions on a report, for the agent to answer."""
+    spec, meta = _load_json(folder / "spec.json"), report_meta(folder)
+    out = [f"# Questions on the whiteboard report: {spec.get('title') or folder.name}", ""]
+    out.append(f"Report: {folder} (spec.json holds its pins, chapters and verdict; hunks.json the diff)")
+    if meta:
+        sha = str(meta.get("head_sha") or "")[:9]
+        out.append(f"Change: {meta.get('repo_name', '')} · {meta.get('base', '')} → {meta.get('head', '')}" + (f" ({sha})" if sha else "")
+                   + (f", checkout {meta['repo']}" if meta.get("repo") else ""))
+    if not qs:
+        out += ["", "No questions yet. The user asks them from the report's page, served by the inbox at /wb/."]
+        return "\n".join(out) + "\n"
+    for q in qs:
+        out += ["", f"## {q['label']} · {q['title'] or q['target']}" + (" — waiting for your answer" if q["waiting"] else ""), ""]
+        out.append(f"About: `{q['target']}`")
+        if q["context"]:
+            out += [""] + _quote(q["context"])
+        for m in q["thread"]:
+            out += ["", f"**{'User' if m['from'] == 'user' else 'You'}** · {m['at']}", "", m["text"]]
+    waiting = [q["label"] for q in qs if q["waiting"]]
+    out.append("")
+    if waiting:
+        out.append(
+            f"Waiting for your answer: {', '.join(waiting)}. Answer each with "
+            f"`screenshot-inbox questions {folder} --q N --reply \"your answer\"`. "
+            "The user reads it on the report's page, under the question; markdown works."
+        )
+    else:
+        out.append("Every question is answered.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_questions(args) -> None:
+    store = Store(data_dir(), whiteboard_dir())
+    if args.report == "list":
+        with store.lock:
+            items = sorted((i for _, _, i in store._report_summaries()), key=lambda i: i["t"], reverse=True)
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print(f"No whiteboard reports in {store.whiteboards}.")
+            return
+        now = time.time()
+        for i in items:
+            count = f"{i['questions']} question{'s' if i['questions'] != 1 else ''}" + (f", {i['waiting']} waiting" if i["waiting"] else "")
+            print(f"{i['id']:<40} {ago(now - i['t'] / 1000):<9} {count:<24} {i['title']}")
+        return
+    folder = store.report_folder(args.report)
+    if args.q is not None or args.reply is not None:
+        if args.q is None or not args.reply:
+            raise UserError("answer with both --q N and --reply TEXT")
+        q = add_message(folder, "agent", args.reply, n=args.q)
+        print(f"{q['label']}: answered — the user sees it on the report's page")
+        return
+    qs = read_questions(folder)
+    if args.json:
+        print(json.dumps({"report": str(folder), "questions": qs}, indent=2, ensure_ascii=False))
+        return
+    print(questions_markdown(folder, qs), end="")
+
+
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
@@ -1761,6 +2097,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="print the stored batch as JSON")
     p.add_argument("--here", action="store_true", help="with list: only batches from the checkout you are in")
     p.set_defaults(func=cmd_feedback)
+
+    p = sub.add_parser("questions", help="print the user's questions on a whiteboard report, or answer one")
+    p.add_argument("report", nargs="?", default="list", metavar="REPORT|list", help="the report's folder, or <repo>/<report>; list shows every report")
+    p.add_argument("--q", type=int, metavar="N", help="the question to answer, e.g. 2 for Q2")
+    p.add_argument("--reply", help="your answer; the user reads it on the report's page")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_questions)
 
     p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")
@@ -1991,6 +2334,17 @@ body.keys .card.sel{border-color:rgba(97,175,239,.8);box-shadow:0 0 0 3px var(--
 .inbox-tip{display:none;margin:4px 0 0;text-align:center;color:var(--faint)}
 .is-empty .inbox-tip{display:block}
 
+/* whiteboard reports */
+a.wbcard{display:block;color:inherit;text-decoration:none}
+.wbcard .cimg img{object-fit:cover;object-position:top}
+.wbcard .cfoot{height:auto;min-height:50px;padding:9px 12px 9px 14px;align-items:flex-start;flex-direction:column;gap:3px}
+.wbtitle{font-weight:600;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.wbcall{flex:none;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+.wbcall.ready{color:var(--live)}.wbcall.changes{color:var(--danger)}.wbcall.insufficient{color:var(--mock)}
+.wbcard .fpage{margin-top:0}
+.fst .waiting,.wbwait b{color:var(--accent)}
+.wbwait{color:var(--faint);font-size:12px}
+
 /* feedback from the annotate.js overlay */
 .fcard .cimg{position:relative}
 span.wpill{cursor:default}
@@ -2113,6 +2467,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
       <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox<span class="count" id="c-inbox"></span></button>
       <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span><span class="count" id="c-agent"></span></button>
       <button role="tab" data-tab="feedback" aria-selected="false">Feedback<span class="count" id="c-feedback"></span></button>
+      <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard<span class="count" id="c-whiteboard"></span></button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
@@ -2122,6 +2477,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <div class="tools" id="t-feedback" hidden>
       <span id="fclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button></span>
     </div>
+    <div class="tools" id="t-whiteboard" hidden><span class="wbwait" id="wbwait"></span></div>
     <span class="live" id="live"><i></i><span id="live-t">live</span></span>
     <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
   </div>
@@ -2153,6 +2509,10 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <div class="grid" id="grid"></div>
     <p class="inbox-tip">Screenshots are named A, B, C… so you can tell an agent “see screenshot B”.</p>
   </section>
+  <section class="view off" id="v-whiteboard">
+    <div id="wbgrid"></div>
+    <div class="empty" id="wb-empty"><div><h2>No whiteboard reports yet</h2><p>Ask an agent to <b>whiteboard</b> a branch or PR. Its reports in <code id="wb-dir">~/.cache/whiteboard</code> show up here;<br>open one to ask the agent about a pin, the verdict or a chapter, and read its answers on the page.</p></div></div>
+  </section>
   <section class="view off" id="v-feedback">
     <div id="fgrid"></div>
     <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
@@ -2174,14 +2534,14 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 <script>window.__SI__ = null/*__BOOT__*/;</script>
 <script>
 'use strict';
-const BOOT = window.__SI__ || {items: {inbox: [], agent: [], feedback: []}, etag: null, root: ''};
+const BOOT = window.__SI__ || {items: {inbox: [], agent: [], feedback: [], whiteboard: []}, etag: null, root: ''};
 const $ = id => document.getElementById(id);
 const W = {'X-Screenshot-Inbox': '1'};
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
-const TABS = ['agent', 'inbox', 'feedback'];
+const TABS = ['agent', 'inbox', 'feedback', 'whiteboard'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -2190,8 +2550,8 @@ const saved = {
 };
 
 const S = {
-  tab: ['inbox', 'feedback'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
-  data: {inbox: [], agent: [], feedback: []},
+  tab: ['inbox', 'feedback', 'whiteboard'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
+  data: {inbox: [], agent: [], feedback: [], whiteboard: []},
   etag: BOOT.etag,
   time: TIMES.some(t => t[0] === saved.get('time')) ? saved.get('time') : 'today',
   project: saved.get('project', '') || '',
@@ -2206,6 +2566,7 @@ const S = {
   inSel: null,     // selected inbox screenshot
   fSel: null,      // selected feedback batch
   fList: [],       // feedback in the order shown: grouped by worktree, newest first
+  wbSel: null,     // selected whiteboard report
   viewer: null,    // the zoom view: {tab: 'agent' | 'inbox' | 'feedback', id}
   fit: true,
   expanded: false,
@@ -2219,7 +2580,8 @@ const E = {
   tabs: [...document.querySelectorAll('.tabs button')],
   live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
   search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
-  cInbox: $('c-inbox'), cAgent: $('c-agent'), cFeedback: $('c-feedback'),
+  cInbox: $('c-inbox'), cAgent: $('c-agent'), cFeedback: $('c-feedback'), cWhiteboard: $('c-whiteboard'),
+  tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'),
   tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
   vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
   grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
@@ -2431,6 +2793,7 @@ function prep(data) {
   for (const it of data.inbox) { it.w = it.width || 0; it.h = it.height || 0; }
   data.feedback = data.feedback || [];
   for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || ''); }
+  data.whiteboard = data.whiteboard || [];
   return data;
 }
 
@@ -2453,6 +2816,7 @@ function apply(data, fromPoll) {
   refreshAgent();
   renderInbox();
   renderFeedback();
+  renderWhiteboard();
   if (v) {
     const list = viewList();
     if (follow && list[0]) v.id = list[0].id;
@@ -2464,6 +2828,7 @@ function counts() {
   E.cInbox.textContent = S.data.inbox.length || '';
   E.cAgent.textContent = S.data.agent.length || '';
   E.cFeedback.textContent = S.data.feedback.length || '';
+  E.cWhiteboard.textContent = S.data.whiteboard.length || '';
 }
 
 let polling = false, online = true, lastOk = Date.now();
@@ -3137,6 +3502,49 @@ async function doFClear() {
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
 
+/* ----------------------------------------------------- whiteboard grid */
+
+// Reports the whiteboard skill wrote, one section per repo. A card opens the
+// report, served by this server so its Ask buttons reach the agent.
+const WB_CALL = {'ready to merge': 'ready', 'changes needed': 'changes', 'insufficient evidence': 'insufficient'};
+function wbQuestions(it) {
+  if (!it.questions) return 'no questions';
+  const answered = it.questions - it.waiting;
+  return `${it.questions} question${it.questions === 1 ? '' : 's'}` + (it.waiting ? ` · <span class="waiting">${it.waiting} waiting</span>` : answered ? ' · answered' : '');
+}
+function wbCard(it) {
+  const head = it.head + (it.head_sha && it.head_sha.slice(0, 7) !== it.head ? ' · ' + it.head_sha.slice(0, 7) : '');
+  return `<a class="card wbcard" data-id="${esc(it.id)}" href="${esc(it.url)}" target="_blank" rel="noopener" title="${esc(it.tagline)}">`
+    + `<div class="cimg">${it.shot ? `<img alt="" decoding="async" loading="lazy" draggable="false" src="${esc(it.shot)}">` : '<span class="noshot">No screenshot</span>'}</div>`
+    + `<div class="cfoot"><span class="wbcall ${WB_CALL[it.call] || ''}">${esc(it.call || 'no verdict')}${it.risk ? ` · ${esc(it.risk)} risk` : ''}</span><span class="wbtitle">${esc(it.title)}</span></div>`
+    + `<div class="fpage"><span class="furl" title="${esc(it.path)}">${esc(head)} · <span data-t="${it.t}">${ago(it.t)}</span></span><span class="fst">${wbQuestions(it)}</span></div></a>`;
+}
+function renderWhiteboard() {
+  const items = S.data.whiteboard, groups = new Map();
+  for (const it of items) { if (!groups.has(it.project)) groups.set(it.project, []); groups.get(it.project).push(it); }
+  E.wbgrid.innerHTML = [...groups].map(([project, list]) => `<section class="wsec"><header class="whead"><span class="wpill" style="--h:${hue(project)}" title="${esc(list[0].checkout)}">${esc(project)}</span>`
+    + `<span class="wcount">${list.length} report${list.length === 1 ? '' : 's'}</span><span class="wwhen">latest <span data-t="${list[0].t}">${ago(list[0].t)}</span></span></header>`
+    + `<div class="grid">${list.map(wbCard).join('')}</div></section>`).join('');
+  E.vWhiteboard.classList.toggle('is-empty', !items.length);
+  const waiting = items.reduce((k, it) => k + it.waiting, 0);
+  E.wbwait.innerHTML = waiting ? `<b>${waiting}</b> question${waiting === 1 ? '' : 's'} waiting for the agent` : '';
+  if (!items.some(i => i.id === S.wbSel)) S.wbSel = items[0] ? items[0].id : null;
+  markWbCard();
+}
+function markWbCard(scroll) {
+  for (const n of E.wbgrid.querySelectorAll('.wbcard')) n.classList.toggle('sel', n.dataset.id === S.wbSel);
+  const n = [...E.wbgrid.querySelectorAll('.wbcard')].find(n => n.dataset.id === S.wbSel);
+  if (n && scroll) n.scrollIntoView({block: 'nearest'});
+}
+function whiteboardKeys(e, key) {
+  const cur = [...E.wbgrid.querySelectorAll('.wbcard')].find(n => n.dataset.id === S.wbSel);
+  const dir = {ArrowRight: 'right', ArrowLeft: 'left', ArrowDown: 'down', ArrowUp: 'up'}[key];
+  if (dir) { const n = spatial(E.wbgrid, cur, dir, '.wbcard'); if (n) { S.wbSel = n.dataset.id; markWbCard(true); } }
+  else if ((key === 'Enter' || key === ' ') && cur) cur.click();
+  else return;
+  e.preventDefault();
+}
+
 /* ----------------------------------------------------------- zoom view */
 
 // Previous / next stay inside the worktree the zoom view is showing.
@@ -3326,10 +3734,12 @@ function setTab(t) {
   E.vAgent.classList.toggle('off', t !== 'agent');
   E.vInbox.classList.toggle('off', t !== 'inbox');
   E.vFeedback.classList.toggle('off', t !== 'feedback');
+  E.vWhiteboard.classList.toggle('off', t !== 'whiteboard');
+  E.tWhiteboard.hidden = t !== 'whiteboard';
   E.tAgent.hidden = E.tAgent2.hidden = t !== 'agent';
   E.tInbox.hidden = t !== 'inbox';
   E.tFeedback.hidden = t !== 'feedback';
-  history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f'}[t]);
+  history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w'}[t]);
   if (S.clearing && t !== 'inbox') endClear();
   if (S.fClearing && t !== 'feedback') endFClear();
 }
@@ -3353,6 +3763,7 @@ function fromHash(hash = location.hash) {
   }
   if (hash === '#i') { if (S.viewer) closeViewer(); setTab('inbox'); return true; }
   if (hash === '#f') { if (S.viewer) closeViewer(); setTab('feedback'); return true; }
+  if (hash === '#w') { if (S.viewer) closeViewer(); setTab('whiteboard'); return true; }
   if (hash.startsWith('#a')) { if (S.viewer) closeViewer(); setTab('agent'); return true; }
   return false;
 }
@@ -3400,10 +3811,11 @@ document.addEventListener('keydown', e => {
   if (e.key === '?') { e.preventDefault(); toggleHelp(true); return; }
   const key = vimKey(e);
   if (S.viewer) { viewerKeys(e, key); return; }
-  if (e.key === 'Tab') { e.preventDefault(); setTab(TABS[(TABS.indexOf(S.tab) + (e.shiftKey ? 2 : 1)) % 3]); return; }
+  if (e.key === 'Tab') { e.preventDefault(); setTab(TABS[(TABS.indexOf(S.tab) + (e.shiftKey ? TABS.length - 1 : 1)) % TABS.length]); return; }
   if (S.clearing && e.key === 'Escape') { e.preventDefault(); endClear(); return; }
   if (S.fClearing && e.key === 'Escape') { e.preventDefault(); endFClear(); return; }
-  if (S.tab === 'agent') agentKeys(e, key); else if (S.tab === 'feedback') feedbackKeys(e, key); else inboxKeys(e, key);
+  if (S.tab === 'agent') agentKeys(e, key); else if (S.tab === 'feedback') feedbackKeys(e, key);
+  else if (S.tab === 'whiteboard') whiteboardKeys(e, key); else inboxKeys(e, key);
 });
 
 function agentKeys(e, key) {
@@ -3662,12 +4074,16 @@ E.helpCard.innerHTML =
   helpRow(['i'], 'Zoom view: every pin and reply') +
   helpRow(['c', 'y'], 'Copy prompt') +
   helpRow(['Del'], 'Delete') +
+  `</div><div class="help-col"><h3>Whiteboard</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Open the report in a new tab (or click)') +
   `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Next tab</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
 
 /* --------------------------------------------------------------- boot */
 
 renderPasteBox();
 renderTimes();
+if (BOOT.whiteboards) $('wb-dir').textContent = BOOT.whiteboards;
 S.cutoff = computeCutoff();
 // The first render rewrites the hash, so read the link the page was opened with first.
 const openedWith = location.hash;

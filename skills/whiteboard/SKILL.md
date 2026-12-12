@@ -215,6 +215,21 @@ Tell the user, briefly:
 - The word count per level (`30s N · deep +M`).
 - The coverage line (chapters / bulk / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and the visible word count.
 - The top pins, one line each, by number.
+- If the Screenshot Inbox runs, its Whiteboard tab lists the report; opened from there (`http://localhost:8877/wb/<repo>/<report>/`), the page has Ask buttons that put questions to you. Say so on first use.
 - On first use, mention the page's keys: `z` switches between 30 s and Deep, `j`/`k` move between chapters, `←`/`→` open a chapter's key spots and step through them, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
 
 Don't paste the walkthrough into the terminal; the page is the deliverable.
+
+## Answering questions about a report
+
+The user can ask about a pin, the verdict, a chapter or the whole change from the report's page when the Screenshot Inbox serves it. You get `Use the whiteboard skill: answer question Q2 on the report in <folder>` (or `answer my follow-up on question Q2 …`), typed in by the inbox or pasted by the user. You are not writing a report now; don't re-run `collect` or `render`.
+
+```sh
+screenshot-inbox questions <folder>                      # every question, its context and conversation
+screenshot-inbox questions <folder> --q 2 --reply "..."  # your answer; the page shows it under the question
+```
+
+1. Read the question, its `About` line (`pin:3`, `verdict`, `ch:<id>` or `report`) and the quoted context. The context is what the user saw when they asked: if `pin:3` in `spec.json` is now a different pin, answer about the context. For a follow-up, read the whole conversation.
+2. Answer from evidence: the pin, chapter or verdict in `<folder>/spec.json`, the hunks it cites in `hunks.json`, and the code in the checkout the header names. Keep the report's rules: say what is observed, what is inferred and what is unknown; never present a guess as the author's intent. If you would need to run something to know, say so, or run it when it is cheap and read-only.
+3. Reply in a few sentences of markdown; `code` names that match a symbol or file become links to the code on the page. Answer every question marked waiting.
+4. Don't change code or the report because of a question. If the answer shows the report is wrong, or a change is needed, say so in the reply and leave the decision to the user.
