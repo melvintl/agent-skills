@@ -32,6 +32,7 @@ test('dev only, and the JSX dev runtime of app code goes through the shim', () =
   assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/node_modules/lib/index.js`, {}), null);
   assert.equal(p.resolveId('react/jsx-dev-runtime', '\0inbox-annotate:react/jsx-dev-runtime', {}), null);
   assert.equal(p.resolveId('react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, { ssr: true }), null);
+  assert.equal(p.resolveId('\0other:react/jsx-dev-runtime', `${ROOT}/src/App.tsx`, {}), null);
   assert.equal(p.resolveId('react/jsx-runtime', `${ROOT}/src/App.tsx`, {}), null);
   assert.equal(p.resolveId('react', `${ROOT}/src/App.tsx`, {}), null);
   assert.match(p.load('\0inbox-annotate:react/jsx-dev-runtime'), /from "react\/jsx-dev-runtime"/);
