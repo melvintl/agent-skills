@@ -3595,6 +3595,8 @@ img{-webkit-user-drag:none;user-select:none}
 .bar2{display:flex;align-items:center;gap:12px;height:56px;padding:10px 24px 0;min-width:0}
 .bar2 .search{width:440px;flex:0 1 440px;height:36px}
 .bar2 .seg button{height:28px}
+/* A status segment as well: it wraps under the search before the search gets cramped. */
+.bar2.wrap{flex-wrap:wrap;height:auto;min-height:56px;row-gap:8px}
 .bar3{display:flex;align-items:center;gap:16px;height:64px;padding:0 24px;min-width:0}
 select.ptitle{flex:none;height:42px;max-width:340px;margin-left:-10px;padding:0 32px 0 10px;border-radius:10px;font-size:21px;font-weight:700;letter-spacing:-.01em;color:var(--text);background-color:transparent;background-position:right 11px center}
 select.ptitle:hover,select.ptitle.on{color:var(--text)}
@@ -3629,7 +3631,7 @@ select.ptitle:hover{background-color:var(--bg2)}
 .search input::-webkit-search-cancel-button{display:none}
 .search kbd{transition:opacity .12s}
 .search:focus-within kbd,.search.has kbd{opacity:0}
-.times button{padding:0 9px;font-variant-numeric:tabular-nums}
+.times button,.status button{padding:0 9px;font-variant-numeric:tabular-nums}
 select{appearance:none;-webkit-appearance:none;height:32px;max-width:190px;min-width:0;padding:0 28px 0 11px;border-radius:9px;border:1px solid transparent;color:var(--dim);font:inherit;cursor:pointer;text-overflow:ellipsis;transition:background-color .12s,color .12s;
   background:var(--raise) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237f848e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center}
 select:hover{background-color:var(--raise2);color:var(--text)}
@@ -3878,7 +3880,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 .help-foot{grid-column:1/-1;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);color:var(--faint);font-size:12px;display:flex;gap:18px}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-@media (max-width:1100px){.times button{padding:0 7px}.search{flex-basis:180px}}
+@media (max-width:1100px){.times button,.status button{padding:0 7px}.search{flex-basis:180px}}
 @media (max-width:1100px){.summary{display:none}.help-card{grid-template-columns:repeat(2,1fr)}}
 @media (max-width:640px){
   .bar{gap:6px;padding:0 8px}
@@ -3906,9 +3908,9 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <nav class="seg tabs" role="tablist">
       <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox</button>
       <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span></button>
+      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
       <button role="tab" data-tab="feedback" aria-selected="false">Feedback</button>
       <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard</button>
-      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
@@ -3925,25 +3927,13 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <span class="live" id="live"><i></i><span id="live-t">live</span></span>
     <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
   </div>
-  <div class="bar2" id="t-agent" hidden>
-    <label class="search" id="search">
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5L14 14"/></svg>
-      <input id="q" type="search" placeholder="Search titles, descriptions, worktrees…" spellcheck="false" autocomplete="off">
-      <kbd>/</kbd>
-    </label>
-    <div class="seg times" id="times"></div>
-  </div>
-  <div class="bar3" id="t-agent2" hidden>
-    <select id="proj" class="ptitle" aria-label="Project"></select>
-    <span class="vsep"></span>
-    <div class="chips" id="chips"></div>
-    <span class="summary" id="summary"></span>
-  </div>
+  <!-- The filter rows of each tab that has them, made by filterBar(). -->
 </header>
 <main>
   <section class="view off" id="v-agent">
     <div id="sections"></div>
-    <div class="empty" id="a-empty"></div>
+    <div class="empty" id="a-none"><div><h2>No agent screenshots yet</h2><p>Agents publish them with <code>screenshot-inbox push shot.png --kind live --title "…"</code></p></div></div>
+    <div class="empty" id="a-empty" hidden></div>
   </section>
   <section class="view off" id="v-inbox">
     <div class="paste" id="paste" role="button" tabindex="0" aria-label="Paste a screenshot from the clipboard">
@@ -3956,14 +3946,17 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
   <section class="view off" id="v-whiteboard">
     <div id="wbgrid"></div>
     <div class="empty" id="wb-empty"><div><h2>No whiteboard reports yet</h2><p>Ask an agent to <b>whiteboard</b> a branch or PR. Its reports in <code id="wb-dir">~/.cache/whiteboard</code> show up here;<br>open one to ask the agent about a pin, the verdict or a chapter, and read its answers on the page.</p></div></div>
+    <div class="empty" id="wb-nomatch" hidden></div>
   </section>
   <section class="view off" id="v-plans">
     <div id="plgrid"></div>
     <div class="empty" id="pl-empty"><div><h2>No plans yet</h2><p>Ask an agent to write its plan to a file and put it up for review: <code>screenshot-inbox plan plans/x.md</code>.<br>Comment on or remove what you select, answer its questions, then request changes or approve. Your decision reaches the agent as a new turn.</p></div></div>
+    <div class="empty" id="pl-nomatch" hidden></div>
   </section>
   <section class="view off" id="v-feedback">
     <div id="fgrid"></div>
     <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
+    <div class="empty" id="f-nomatch" hidden></div>
   </section>
 </main>
 <div class="viewer off" id="viewer">
@@ -3989,7 +3982,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
-const TABS = ['inbox', 'agent', 'feedback', 'whiteboard', 'plans'];
+const TABS = ['inbox', 'agent', 'plans', 'feedback', 'whiteboard'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -4001,11 +3994,6 @@ const S = {
   tab: ['inbox', 'feedback', 'whiteboard', 'plans'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
   data: {inbox: [], agent: [], feedback: [], whiteboard: []},
   etag: BOOT.etag,
-  time: TIMES.some(t => t[0] === saved.get('time')) ? saved.get('time') : 'today',
-  project: saved.get('project', '') || '',
-  worktree: saved.get('worktree', '') || '',
-  q: '',
-  cutoff: 0,
   list: [],        // agent screenshots after filters, newest first
   groups: [],      // the same, per worktree: [{key, items}], latest activity first
   groupOf: new Map(),
@@ -4016,6 +4004,7 @@ const S = {
   fList: [],       // feedback in the order shown: grouped by worktree, newest first
   wbSel: null,     // selected whiteboard report
   plSel: null,     // selected plan
+  plList: [],      // plans after filters
   viewer: null,    // the zoom view: {tab: 'agent' | 'inbox' | 'feedback', id}
   fit: true,
   expanded: false,
@@ -4028,12 +4017,11 @@ const S = {
 
 const E = {
   tabs: [...document.querySelectorAll('.tabs button')],
-  live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
-  search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
-  tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'),
-  tPlans: $('t-plans'), vPlans: $('v-plans'), plgrid: $('plgrid'), plwait: $('plwait'), plClearWrap: $('plclear-wrap'),
-  tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
-  vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
+  live: $('live'), liveT: $('live-t'), tInbox: $('t-inbox'),
+  tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'), wbEmpty: $('wb-empty'), wbNomatch: $('wb-nomatch'),
+  tPlans: $('t-plans'), vPlans: $('v-plans'), plgrid: $('plgrid'), plwait: $('plwait'), plClearWrap: $('plclear-wrap'), plEmpty: $('pl-empty'), plNomatch: $('pl-nomatch'),
+  tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), fEmpty: $('f-empty'), fNomatch: $('f-nomatch'), vnone: $('vnone'),
+  vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aNone: $('a-none'), aEmpty: $('a-empty'),
   grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
   file: $('file'), clearWrap: $('clear-wrap'),
   viewer: $('viewer'), vstage: $('vstage'), vframe: $('vframe'), vimg: $('vimg'), vph: $('vph'), descx: $('descx'),
@@ -4058,7 +4046,7 @@ const full = t => new Date(t).toLocaleString([], {weekday: 'short', year: 'numer
 const kbd = k => `<kbd>${esc(k)}</kbd>`;
 const kindLabel = it => it.kind === 'live' ? 'LIVE' : 'MOCK';
 // "repo / worktree", or just the worktree once a project is picked.
-const pillText = it => S.project ? (it.worktree || it.project) : it.project + (it.worktree ? ' / ' + it.worktree : '');
+const pillText = it => FA.project ? (it.worktree || it.project) : it.project + (it.worktree ? ' / ' + it.worktree : '');
 // A stable, muted colour per worktree, outside the greens and ambers of LIVE and MOCK.
 function hue(key) {
   let h = 2166136261;
@@ -4242,9 +4230,21 @@ function prep(data) {
   }
   for (const it of data.inbox) { it.w = it.width || 0; it.h = it.height || 0; }
   data.feedback = data.feedback || [];
-  for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || ''); }
+  for (const it of data.feedback) {
+    it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || '');
+    it.hay = [it.label, it.title, it.url, it.note, ...it.pins.map(p => p.note + ' ' + p.source), it.project, it.worktree, it.branch].join(' ').toLowerCase();
+  }
   data.whiteboard = data.whiteboard || [];
+  // A report's branch is what a worktree is to the other tabs.
+  for (const it of data.whiteboard) {
+    it.key = it.project + '/' + it.head;
+    it.hay = [it.title, it.tagline, it.project, it.head, it.head_sha, it.base, it.call, it.risk].join(' ').toLowerCase();
+  }
   data.plans = data.plans || [];
+  for (const it of data.plans) {
+    it.key = it.project + '/' + (it.worktree || '');
+    it.hay = [it.label, it.title, it.excerpt, it.source_name, it.project, it.worktree, it.branch, it.agent].join(' ').toLowerCase();
+  }
   return data;
 }
 
@@ -4262,7 +4262,7 @@ function apply(data, fromPoll) {
   S.data = data;
   byId = new Map([...data.agent, ...data.inbox, ...data.feedback].map(i => [i.id, i]));
   if (fromPoll) for (const it of data.agent) if (!known.has(it.id)) S.fresh.add(it.id);
-  buildFilters();
+  for (const f of BARS) buildFilters(f);
   refreshAgent();
   renderInbox();
   renderFeedback();
@@ -4295,92 +4295,223 @@ function renderLive() {
 
 /* ------------------------------------------------------------ filters */
 
-function computeCutoff() {
-  if (S.time === 'any') return 0;
-  if (S.time === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return +d; }
-  return Date.now() - TIMES.find(t => t[0] === S.time)[2];
+// The two filter rows under the tab bar, a pair per tab that has them: search,
+// time and, outside Agent Screenshots, status; then the project as the title
+// and its worktrees (a whiteboard report's branches) as chips. Each tab keeps
+// its own choices, Agent Screenshots under the keys it always used.
+const BARS = [];
+const NO_GIT = 'No git checkout';
+const projOf = it => it.project || NO_GIT;
+const SINCE = {'5m': ' · last 5 min', '15m': ' · last 15 min', '1h': ' · last hour', '4h': ' · last 4 hours', today: ' · today', any: ''};
+const SEARCH_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5L14 14"/></svg>';
+
+// o: items(), render({top}), view, none and nomatch (the empty panels), the
+// default time, placeholder, noun, group (what a section is), sub (what the chips
+// below a project are) and subOf(it), and statuses: [key, label, "no …" words, test].
+function filterBar(tab, o) {
+  const pre = tab === 'agent' ? '' : tab + '.', statuses = o.statuses || [];
+  const time = saved.get(pre + 'time'), status = saved.get(pre + 'status');
+  const row1 = document.createElement('div'), row2 = document.createElement('div');
+  row1.className = 'bar2' + (statuses.length ? ' wrap' : ''); row2.className = 'bar3';
+  row1.hidden = row2.hidden = true;
+  row1.innerHTML = `<label class="search">${SEARCH_SVG}<input type="search" placeholder="${esc(o.placeholder)}" spellcheck="false" autocomplete="off"><kbd>/</kbd></label><div class="seg times"></div>`
+    + (statuses.length ? '<div class="seg status" aria-label="Status"></div>' : '');
+  row2.innerHTML = '<select class="ptitle" aria-label="Project"></select><span class="vsep"></span><div class="chips"></div><span class="summary"></span>';
+  document.querySelector('.top').append(row1, row2);
+  const f = {
+    tab, o, row1, row2, statuses,
+    search: row1.querySelector('.search'), input: row1.querySelector('input'), times: row1.querySelector('.times'), seg: row1.querySelector('.status'),
+    proj: row2.querySelector('select'), chips: row2.querySelector('.chips'), summary: row2.querySelector('.summary'),
+    time: TIMES.some(t => t[0] === time) ? time : o.time,
+    status: statuses.some(st => st[0] === status) ? status : '',
+    project: saved.get(pre + 'project', '') || '',
+    worktree: saved.get(pre + 'worktree', '') || '',
+    q: '', cutoff: 0, chipsHtml: '', sig: '',
+    keep: (k, v) => saved.set(pre + k, v),
+  };
+  f.times.innerHTML = TIMES.map(([k, label]) => `<button data-time="${k}" aria-selected="${k === f.time}">${label}</button>`).join('');
+  if (f.seg) f.seg.innerHTML = [['', 'All'], ...statuses].map(([k, label]) => `<button data-status="${k}" aria-selected="${k === f.status}">${label}</button>`).join('');
+  f.cutoff = computeCutoff(f);
+
+  f.input.addEventListener('input', () => onSearch(f));
+  for (const n of [f.times, f.seg, f.chips, o.nomatch]) if (n) n.addEventListener('mousedown', e => e.preventDefault());
+  f.times.addEventListener('click', e => { const b = e.target.closest('[data-time]'); if (b) setTime(f, b.dataset.time); });
+  if (f.seg) f.seg.addEventListener('click', e => { const b = e.target.closest('[data-status]'); if (b) setStatus(f, b.dataset.status); });
+  f.proj.addEventListener('change', () => { f.proj.blur(); setProject(f, f.proj.value); });
+  f.chips.addEventListener('click', e => {
+    const c = e.target.closest('.chip'); if (!c) return;
+    if (c.dataset.project !== undefined) { setProject(f, c.dataset.project); return; }
+    f.worktree = c.dataset.wt && c.dataset.wt !== f.worktree ? c.dataset.wt : '';
+    f.keep('worktree', f.worktree);
+    o.render({top: true});
+  });
+  f.chips.addEventListener('scroll', () => fadeChips(f), {passive: true});
+  f.chips.addEventListener('wheel', e => {
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { f.chips.scrollLeft += e.deltaY; e.preventDefault(); }
+  }, {passive: false});
+  o.nomatch.addEventListener('click', e => {
+    const a = e.target.closest('[data-act]'); if (!a) return;
+    if (a.dataset.act === 'any') setTime(f, 'any');
+    else if (a.dataset.act === 'search') { f.input.value = ''; onSearch(f); }
+    else if (a.dataset.act === 'status') setStatus(f, '');
+    else clearProject(f);
+  });
+  BARS.push(f);
+  return f;
+}
+const barOf = tab => BARS.find(f => f.tab === tab);
+
+function computeCutoff(f) {
+  if (f.time === 'any') return 0;
+  if (f.time === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return +d; }
+  return Date.now() - TIMES.find(t => t[0] === f.time)[2];
 }
 
-// Time and search: what the chips count.
-function matchBase() {
-  const terms = S.q.toLowerCase().split(/\s+/).filter(Boolean);
-  return it => it.t >= S.cutoff && terms.every(w => it.hay.includes(w));
+// Time, search and status: what the chips count.
+function matchBase(f) {
+  const terms = f.q.toLowerCase().split(/\s+/).filter(Boolean), st = f.statuses.find(x => x[0] === f.status);
+  return it => it.t >= f.cutoff && terms.every(w => it.hay.includes(w)) && (!st || st[3](it));
 }
-function filterAgent() {
-  const base = matchBase();
-  return S.data.agent.filter(it => base(it)
-    && (!S.project || it.project === S.project)
-    && (!S.worktree || it.key === S.worktree));
+function applyFilters(f) {
+  const base = matchBase(f);
+  return f.o.items().filter(it => base(it)
+    && (!f.project || projOf(it) === f.project)
+    && (!f.worktree || it.key === f.worktree));
 }
 
-// The third level: projects as chips, or a project's worktrees as chips.
-let chipsHtml = '';
-function renderChips() {
-  const base = S.data.agent.filter(matchBase());
+// The third level: projects as chips, or a project's worktrees as chips. `n`
+// items are shown, in `w` sections.
+function renderChips(f, n, w) {
+  const all = f.o.items(), base = all.filter(matchBase(f));
   let html;
-  if (!S.project) {
+  if (!f.project) {
     const counts = new Map();
-    for (const it of base) counts.set(it.project, (counts.get(it.project) || 0) + 1);
+    for (const it of base) counts.set(projOf(it), (counts.get(projOf(it)) || 0) + 1);
     html = [...counts].map(([p, n]) => `<button class="chip neutral" data-project="${esc(p)}">${esc(p)} <b>${n}</b></button>`).join('');
   } else {
-    const inProject = base.filter(i => i.project === S.project), counts = new Map();
+    const inProject = base.filter(i => projOf(i) === f.project), counts = new Map();
     for (const it of inProject) { const c = counts.get(it.key); if (c) c.n++; else counts.set(it.key, {it, n: 1}); }
-    if (S.worktree && !counts.has(S.worktree)) { const it = byId.get(S.sel) || S.data.agent.find(i => i.key === S.worktree); if (it) counts.set(S.worktree, {it, n: 0}); }
-    html = `<button class="chip neutral${S.worktree ? '' : ' on'}" data-wt="">All worktrees <b>${inProject.length}</b></button>`
-      + [...counts].map(([k, {it, n}]) => `<button class="chip${k === S.worktree ? ' on' : ''}" data-wt="${esc(k)}" style="--h:${hue(k)}">${esc(it.worktree || '(no worktree)')} <b>${n}</b></button>`).join('');
+    if (f.worktree && !counts.has(f.worktree)) { const it = all.find(i => i.key === f.worktree); if (it) counts.set(f.worktree, {it, n: 0}); }
+    html = `<button class="chip neutral${f.worktree ? '' : ' on'}" data-wt="">All ${f.o.sub} <b>${inProject.length}</b></button>`
+      + [...counts].map(([k, {it, n}]) => `<button class="chip${k === f.worktree ? ' on' : ''}" data-wt="${esc(k)}" style="--h:${hue(k)}">${esc(f.o.subOf(it))} <b>${n}</b></button>`).join('');
   }
-  if (!base.length) html = `<span class="chips-none">${S.data.agent.length ? 'No matches' : 'Nothing yet'}</span>`;
-  if (html !== chipsHtml) { E.chips.innerHTML = html; chipsHtml = html; }
-  fadeChips();
-  const n = S.list.length, w = S.groups.length;
+  if (!base.length) html = `<span class="chips-none">${all.length ? 'No matches' : 'Nothing yet'}</span>`;
+  if (html !== f.chipsHtml) { f.chips.innerHTML = html; f.chipsHtml = html; }
+  fadeChips(f);
   // One section already says how many it holds.
-  E.summary.hidden = w < 2;
-  E.summary.textContent = `${n} screenshot${n === 1 ? '' : 's'} · ${w} worktree${w === 1 ? '' : 's'}`
-    + ({'5m': ' · last 5 min', '15m': ' · last 15 min', '1h': ' · last hour', '4h': ' · last 4 hours', today: ' · today', any: ''}[S.time]);
+  f.summary.hidden = w < 2;
+  f.summary.textContent = `${n} ${f.o.noun[n === 1 ? 0 : 1]} · ${w} ${f.o.group}${w === 1 ? '' : 's'}` + SINCE[f.time];
 }
 
 // Fade the chips' right edge only while more of them are scrolled out of sight.
-function fadeChips() {
-  const c = E.chips;
+function fadeChips(f) {
+  const c = f.chips;
   c.classList.toggle('over', c.scrollLeft + c.clientWidth < c.scrollWidth - 1);
 }
 
-let filterSig = '';
-function buildFilters() {
-  const projects = [], wts = [], seenP = new Set(), seenW = new Set();
-  for (const it of S.data.agent) {
-    if (!seenP.has(it.project)) { seenP.add(it.project); projects.push(it.project); }
-    if ((!S.project || it.project === S.project) && !seenW.has(it.key)) { seenW.add(it.key); wts.push(it); }
+function buildFilters(f) {
+  const projects = [], seenP = new Set(), seenW = new Set();
+  for (const it of f.o.items()) {
+    const p = projOf(it);
+    if (!seenP.has(p)) { seenP.add(p); projects.push(p); }
+    if (!f.project || p === f.project) seenW.add(it.key);
   }
-  if (S.project && !seenP.has(S.project)) S.project = '';
-  if (S.worktree && !seenW.has(S.worktree)) S.worktree = '';
-  const sig = projects.join('\n') + '|' + S.project;
-  if (sig === filterSig) return;
-  filterSig = sig;
-  E.proj.innerHTML = '<option value="">All projects</option>' + projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
-  E.proj.value = S.project;
-  E.proj.classList.toggle('on', !!S.project);
-  fitTitle();
+  if (f.project && !seenP.has(f.project)) f.project = '';
+  if (f.worktree && !seenW.has(f.worktree)) f.worktree = '';
+  const sig = projects.join('\n') + '|' + f.project;
+  if (sig === f.sig) return;
+  f.sig = sig;
+  f.proj.innerHTML = '<option value="">All projects</option>' + projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
+  f.proj.value = f.project;
+  f.proj.classList.toggle('on', !!f.project);
+  fitTitle(f);
 }
 // A <select> is as wide as its longest option; size the title to the one shown.
-function fitTitle() {
+function fitTitle(f) {
   const m = document.createElement('span');
   m.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:700 21px var(--font);letter-spacing:-.01em';
-  m.textContent = E.proj.selectedOptions[0] ? E.proj.selectedOptions[0].textContent : '';
+  m.textContent = f.proj.selectedOptions[0] ? f.proj.selectedOptions[0].textContent : '';
   document.body.append(m);
-  E.proj.style.width = Math.ceil(m.getBoundingClientRect().width) + 46 + 'px';
+  f.proj.style.width = Math.ceil(m.getBoundingClientRect().width) + 46 + 'px';
   m.remove();
 }
 
-function renderTimes() {
-  E.times.innerHTML = TIMES.map(([k, label]) => `<button data-time="${k}" aria-selected="${k === S.time}">${label}</button>`).join('');
+function setTime(f, k) {
+  f.time = k; f.keep('time', k);
+  f.cutoff = computeCutoff(f);
+  for (const b of f.times.children) b.setAttribute('aria-selected', String(b.dataset.time === k));
+  f.o.render({top: true});
 }
-function setTime(k) {
-  S.time = k; saved.set('time', k);
-  S.cutoff = computeCutoff();
-  for (const b of E.times.children) b.setAttribute('aria-selected', String(b.dataset.time === k));
-  refreshAgent({top: true});
+function setStatus(f, k) {
+  f.status = k; f.keep('status', k);
+  for (const b of f.seg.children) b.setAttribute('aria-selected', String(b.dataset.status === k));
+  f.o.render({top: true});
 }
+function onSearch(f) {
+  f.q = f.input.value.trim();
+  f.search.classList.toggle('has', !!f.input.value);
+  f.o.render({top: true});
+}
+function setProject(f, p) {
+  f.project = p; f.worktree = '';
+  f.keep('project', p); f.keep('worktree', '');
+  buildFilters(f); f.o.render({top: true});
+}
+function filterToWorktree(f, key) {
+  const it = f.o.items().find(x => x.key === key); if (!it) return;
+  f.project = projOf(it); f.worktree = key;
+  f.keep('project', f.project); f.keep('worktree', key);
+  buildFilters(f); f.o.render({top: true});
+}
+function clearWorktree(f) {
+  f.worktree = ''; f.keep('worktree', '');
+  buildFilters(f); f.o.render({top: true});
+}
+function clearProject(f) {
+  f.project = f.worktree = ''; f.keep('project', ''); f.keep('worktree', '');
+  buildFilters(f); f.o.render({top: true});
+}
+
+// Nothing to show: the tab's "none yet" panel, or what the filters hide and
+// how to show it again.
+function renderEmpty(f, shown) {
+  const any = f.o.items().length > 0;
+  f.o.view.classList.toggle('is-empty', !shown);
+  f.o.none.hidden = any; f.o.nomatch.hidden = !any;
+  if (!shown && any) f.o.nomatch.innerHTML = emptyHtml(f);
+}
+function emptyHtml(f) {
+  const st = f.statuses.find(x => x[0] === f.status), bits = [];
+  if (f.q) bits.push(`matching “${esc(f.q)}”`);
+  if (f.project) bits.push('in ' + esc(f.project));
+  if (TIME_WORDS[f.time]) bits.push(TIME_WORDS[f.time]);
+  const hints = [];
+  if (f.time !== 'any') hints.push(`<button class="link" data-act="any">${kbd('6')} any time</button>`);
+  if (f.q) hints.push(`<button class="link" data-act="search">${kbd('esc')} clear search</button>`);
+  if (f.project || f.worktree) hints.push('<button class="link" data-act="all">All projects</button>');
+  if (st) hints.push('<button class="link" data-act="status">Any status</button>');
+  return `<div><h2>${[st ? 'No ' + st[2] : 'Nothing', ...bits].join(' ')}</h2><p>${hints.join('&nbsp;&nbsp;·&nbsp;&nbsp;')}</p></div>`;
+}
+
+// The filter rows' keys, on every tab that has them.
+function filterKeys(f, key) {
+  if (key === '/') { f.input.focus(); f.input.select(); }
+  else if (/^[1-6]$/.test(key)) setTime(f, TIMES[+key - 1][0]);
+  else if (key === 'Escape') {
+    if (f.q) { f.input.value = ''; onSearch(f); }
+    else if (f.worktree) clearWorktree(f);
+    else if (f.project) clearProject(f);
+    else return false;
+  } else return false;
+  return true;
+}
+
+const FA = filterBar('agent', {
+  items: () => S.data.agent, render: o => refreshAgent(o),
+  view: E.vAgent, none: E.aNone, nomatch: E.aEmpty,
+  time: 'today', placeholder: 'Search titles, descriptions, worktrees…',
+  noun: ['screenshot', 'screenshots'], group: 'worktree', sub: 'worktrees', subOf: it => it.worktree || '(no worktree)',
+});
 
 /* ---------------------------------------------------------- agent grid */
 
@@ -4433,24 +4564,9 @@ function secNode(g) {
   return n;
 }
 
-function emptyAgentHtml() {
-  if (!S.data.agent.length) {
-    return `<div><h2>No agent screenshots yet</h2><p>Agents publish them with <code>screenshot-inbox push shot.png --kind live --title "…"</code></p></div>`;
-  }
-  const bits = [];
-  if (S.q) bits.push(`matching “${esc(S.q)}”`);
-  if (S.project) bits.push('in ' + esc(S.project));
-  if (TIME_WORDS[S.time]) bits.push(TIME_WORDS[S.time]);
-  const hints = [];
-  if (S.time !== 'any') hints.push(`<button class="link" data-act="any">${kbd('6')} any time</button>`);
-  if (S.q) hints.push(`<button class="link" data-act="search">${kbd('esc')} clear search</button>`);
-  if (S.project || S.worktree) hints.push('<button class="link" data-act="all">All projects</button>');
-  return `<div><h2>Nothing ${bits.join(' ')}</h2><p>${hints.join('&nbsp;&nbsp;·&nbsp;&nbsp;')}</p></div>`;
-}
-
 function refreshAgent({top = false} = {}) {
   const prev = byId.get(S.sel);
-  S.list = filterAgent();
+  S.list = applyFilters(FA);
   S.groups = []; S.groupOf = new Map();
   for (const it of S.list) {
     let g = S.groupOf.get(it.key);
@@ -4463,18 +4579,17 @@ function refreshAgent({top = false} = {}) {
     const next = S.list.find(it => it.t <= t) || S.list[S.list.length - 1];
     S.sel = next ? next.id : null;
   }
-  E.vAgent.classList.toggle('one-wt', !!S.worktree);
+  E.vAgent.classList.toggle('one-wt', !!FA.worktree);
   renderSections();
-  renderChips();
-  E.vAgent.classList.toggle('is-empty', !S.list.length);
-  if (!S.list.length) E.aEmpty.innerHTML = emptyAgentHtml();
+  renderChips(FA, S.list.length, S.groups.length);
+  renderEmpty(FA, S.list.length);
   if (top) E.vAgent.scrollTop = 0;
 }
 
 // Each worktree shows two rows until its "Show all" is clicked.
 function renderSections() {
   cols = computeCols();
-  const cap = S.worktree ? Infinity : cols * 2;
+  const cap = FA.worktree ? Infinity : cols * 2;
   E.sections.replaceChildren(...S.groups.map(g => {
     const n = secNode(g), open = S.open.has(g.key);
     n._grid.replaceChildren(...(open ? g.items : g.items.slice(0, cap)).map(acardNode));
@@ -4560,21 +4675,6 @@ function rowEdge(card, last) {
   return all[Math.min(i - i % c + (last ? c - 1 : 0), all.length - 1)];
 }
 
-function filterToWorktree(key) {
-  const it = S.data.agent.find(x => x.key === key); if (!it) return;
-  S.project = it.project; S.worktree = key;
-  saved.set('project', S.project); saved.set('worktree', key);
-  buildFilters(); refreshAgent({top: true});
-}
-function clearWorktree() {
-  S.worktree = ''; saved.set('worktree', '');
-  buildFilters(); refreshAgent({top: true});
-}
-function clearProject() {
-  S.project = S.worktree = ''; saved.set('project', ''); saved.set('worktree', '');
-  buildFilters(); refreshAgent({top: true});
-}
-
 async function deleteAgent(it) {
   if (!it) return;
   if (!await ask(`Delete “${it.title}”?`, 'Delete')) return;
@@ -4582,7 +4682,7 @@ async function deleteAgent(it) {
     await api('DELETE', '/api/item/' + it.id);
     const vi = S.viewer ? viewList().indexOf(it) : -1;
     S.data.agent = S.data.agent.filter(x => x.id !== it.id);
-    byId.delete(it.id); buildFilters(); refreshAgent();
+    byId.delete(it.id); buildFilters(FA); refreshAgent();
     if (S.viewer && S.viewer.tab === 'agent') {
       const g = S.groupOf.get(it.key), next = g && g.items[Math.min(vi, g.items.length - 1)];
       if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer();
@@ -4859,21 +4959,22 @@ function fCardNode(it) {
 const fWhere = it => it.project ? it.project + (it.worktree ? ' / ' + it.worktree : '') : 'No git checkout';
 const fHome = it => it.toplevel || it.root || '';
 const fPillHtml = it => `<span class="wpill" style="--h:${hue(it.key)}" title="${esc(fHome(it))}">${esc(fWhere(it))}</span>`;
-// One section per worktree, the one with the newest batch first.
+// One section per worktree, the one with the newest batch first; its pill
+// filters the tab to that worktree.
 function fSection(items) {
   const first = items[0], n = document.createElement('section');
   const open = items.reduce((k, it) => k + it.pins.filter(p => p.status !== 'done').length, 0);
   n.className = 'wsec'; n.dataset.key = first.key;
-  n.innerHTML = `<header class="whead">${fPillHtml(first)}`
+  n.innerHTML = `<header class="whead"><button class="wpill" data-key="${esc(first.key)}" style="--h:${hue(first.key)}" title="${esc(fHome(first))}">${esc(fWhere(first))}</button>`
     + (first.branch && first.branch !== first.worktree ? `<span class="wbranch">${esc(first.branch)}</span>` : '')
     + `<span class="wcount">${items.length} batch${items.length === 1 ? '' : 'es'}${open ? ` · ${open} open pin${open === 1 ? '' : 's'}` : ''}</span>`
     + `<span class="wwhen">latest <span data-t="${first.t}">${ago(first.t)}</span></span></header><div class="grid"></div>`;
   n.querySelector('.grid').replaceChildren(...items.map(fCardNode));
   return n;
 }
-function renderFeedback() {
+function renderFeedback({top = false} = {}) {
   const groups = new Map();
-  for (const it of S.data.feedback) {
+  for (const it of applyFilters(FF)) {
     if (!groups.has(it.key)) groups.set(it.key, []);
     groups.get(it.key).push(it);
   }
@@ -4881,11 +4982,13 @@ function renderFeedback() {
   const items = S.fList;
   E.fgrid.replaceChildren(...[...groups.values()].map(fSection));
   for (const [id, n] of fNodes) if (!items.some(i => i.id === id)) { io.unobserve(n); fNodes.delete(id); }
-  E.vFeedback.classList.toggle('is-empty', !items.length);
-  if (!items.some(i => i.id === S.fSel)) S.fSel = items[0] ? items[0].id : null;
+  renderChips(FF, items.length, groups.size);
+  renderEmpty(FF, items.length);
+  if (top || !items.some(i => i.id === S.fSel)) S.fSel = items[0] ? items[0].id : null;
   selFCard = null;
   markFCard();
-  E.fClearWrap.style.visibility = items.length ? '' : 'hidden';
+  if (top) E.vFeedback.scrollTop = 0;
+  E.fClearWrap.style.visibility = S.data.feedback.length ? '' : 'hidden';
 }
 let selFCard = null;
 function markFCard(scroll) {
@@ -4917,7 +5020,7 @@ async function deleteFeedback(it) {
     byId.delete(it.id);
     const next = rest[Math.min(i, rest.length - 1)];
     S.fSel = next ? next.id : null;
-    renderFeedback();
+    buildFilters(FF); renderFeedback();
     if (S.viewer && S.viewer.tab === 'feedback') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
     toast(`Deleted ${it.label}`);
   } catch (e) { toast('Could not delete: ' + e.message); }
@@ -4926,7 +5029,7 @@ function startFClear() {
   const n = S.data.feedback.length;
   if (!n) return;
   S.fClearing = true;
-  E.fClearWrap.innerHTML = `<span class="q">Clear ${n} batch${n > 1 ? 'es' : ''}? Labels restart at F1.</span><button class="btn danger" id="fclear-yes">Clear</button><button class="btn" id="fclear-no">Cancel</button>`;
+  E.fClearWrap.innerHTML = `<span class="q">Clear ${n > S.fList.length ? 'all ' : ''}${n} batch${n > 1 ? 'es' : ''}? Labels restart at F1.</span><button class="btn danger" id="fclear-yes">Clear</button><button class="btn" id="fclear-no">Cancel</button>`;
   $('fclear-yes').onclick = doFClear;
   $('fclear-no').onclick = endFClear;
   clearTimeout(startFClear.t); startFClear.t = setTimeout(endFClear, 8000);
@@ -4941,10 +5044,24 @@ async function doFClear() {
   try {
     const r = await api('POST', '/api/feedback/clear');
     S.data.feedback = [];
-    renderFeedback();
+    buildFilters(FF); renderFeedback();
     toast(`Cleared ${r.cleared} — next batch is F1`);
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
+
+const FF = filterBar('feedback', {
+  items: () => S.data.feedback, render: renderFeedback,
+  view: E.vFeedback, none: E.fEmpty, nomatch: E.fNomatch,
+  time: 'any', placeholder: 'Search notes, pages, worktrees…',
+  noun: ['batch', 'batches'], group: 'worktree', sub: 'worktrees', subOf: it => it.worktree || '(no worktree)',
+  // Open: a pin not done yet, or only drawings. A batch can be both open and
+  // have questions.
+  statuses: [
+    ['open', 'Open', 'open batches', it => !it.pins.length || it.pins.some(p => p.status === 'open')],
+    ['question', 'Questions', 'batches with questions', it => it.pins.some(p => p.status === 'question')],
+    ['done', 'Done', 'batches with every pin done', it => it.pins.length > 0 && it.pins.every(p => p.status === 'done')],
+  ],
+});
 
 /* ----------------------------------------------------- whiteboard grid */
 
@@ -4963,17 +5080,20 @@ function wbCard(it) {
     + `<div class="cfoot"><span class="wbcall ${WB_CALL[it.call] || ''}">${esc(it.call || 'no verdict')}${it.risk ? ` · ${esc(it.risk)} risk` : ''}</span><span class="wbtitle">${esc(it.title)}</span></div>`
     + `<div class="fpage"><span class="furl" title="${esc(it.path)}">${esc(head)} · <span data-t="${it.t}">${ago(it.t)}</span></span><span class="fst">${wbQuestions(it)}</span></div></a>`;
 }
-function renderWhiteboard() {
-  const items = S.data.whiteboard, groups = new Map();
+function renderWhiteboard({top = false} = {}) {
+  const items = applyFilters(FW), groups = new Map();
   for (const it of items) { if (!groups.has(it.project)) groups.set(it.project, []); groups.get(it.project).push(it); }
-  E.wbgrid.innerHTML = [...groups].map(([project, list]) => `<section class="wsec"><header class="whead"><span class="wpill" style="--h:${hue(project)}" title="${esc(list[0].checkout)}">${esc(project)}</span>`
+  E.wbgrid.innerHTML = [...groups].map(([project, list]) => `<section class="wsec"><header class="whead"><button class="wpill" data-project="${esc(project)}" style="--h:${hue(project)}" title="${esc(list[0].checkout)}">${esc(project)}</button>`
     + `<span class="wcount">${list.length} report${list.length === 1 ? '' : 's'}</span><span class="wwhen">latest <span data-t="${list[0].t}">${ago(list[0].t)}</span></span></header>`
     + `<div class="grid">${list.map(wbCard).join('')}</div></section>`).join('');
-  E.vWhiteboard.classList.toggle('is-empty', !items.length);
-  const waiting = items.reduce((k, it) => k + it.waiting, 0);
+  renderChips(FW, items.length, groups.size);
+  renderEmpty(FW, items.length);
+  // Waiting questions count whatever the filters hide.
+  const waiting = S.data.whiteboard.reduce((k, it) => k + it.waiting, 0);
   E.wbwait.innerHTML = waiting ? `<b>${waiting}</b> question${waiting === 1 ? '' : 's'} waiting for the agent` : '';
-  if (!items.some(i => i.id === S.wbSel)) S.wbSel = items[0] ? items[0].id : null;
+  if (top || !items.some(i => i.id === S.wbSel)) S.wbSel = items[0] ? items[0].id : null;
   markWbCard();
+  if (top) E.vWhiteboard.scrollTop = 0;
 }
 function markWbCard(scroll) {
   for (const n of E.wbgrid.querySelectorAll('.wbcard')) n.classList.toggle('sel', n.dataset.id === S.wbSel);
@@ -4985,9 +5105,21 @@ function whiteboardKeys(e, key) {
   const dir = {ArrowRight: 'right', ArrowLeft: 'left', ArrowDown: 'down', ArrowUp: 'up'}[key];
   if (dir) { const n = spatial(E.wbgrid, cur, dir, '.wbcard'); if (n) { S.wbSel = n.dataset.id; markWbCard(true); } }
   else if ((key === 'Enter' || key === ' ') && cur) cur.click();
-  else return;
+  else if (!filterKeys(FW, key)) return;
   e.preventDefault();
 }
+const FW = filterBar('whiteboard', {
+  items: () => S.data.whiteboard, render: renderWhiteboard,
+  view: E.vWhiteboard, none: E.wbEmpty, nomatch: E.wbNomatch,
+  time: 'any', placeholder: 'Search titles, branches, verdicts…',
+  noun: ['report', 'reports'], group: 'repo', sub: 'branches', subOf: it => it.head || '(no branch)',
+  // The verdict on each card.
+  statuses: [
+    ['ready', 'Ready', 'reports ready to merge', it => WB_CALL[it.call] === 'ready'],
+    ['changes', 'Changes', 'reports needing changes', it => WB_CALL[it.call] === 'changes'],
+    ['insufficient', 'Insufficient', 'reports with insufficient evidence', it => WB_CALL[it.call] === 'insufficient'],
+  ],
+});
 
 /* --------------------------------------------------------------- plans */
 
@@ -5020,27 +5152,30 @@ function plPicture(p) {
     + (p.steps ? `<span>${n(p.steps, 'step', 'steps')}</span>` : '') + (p.files ? `<span>${n(p.files, 'file', 'files')}</span>` : '')
     + '<span class="pic">picture</span></div>';
 }
-function renderPlans() {
-  const items = S.data.plans, groups = new Map();
-  for (const it of items) { const k = it.project + '/' + (it.worktree || ''); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(it); }
-  E.plgrid.innerHTML = [...groups].map(([key, list]) => `<section class="wsec"><header class="whead"><span class="wpill" style="--h:${hue(key)}" title="${esc(list[0].toplevel)}">${esc(list[0].project + (list[0].worktree ? ' / ' + list[0].worktree : ''))}</span>`
+function renderPlans({top = false} = {}) {
+  const items = S.plList = applyFilters(FP), groups = new Map();
+  for (const it of items) { if (!groups.has(it.key)) groups.set(it.key, []); groups.get(it.key).push(it); }
+  E.plgrid.innerHTML = [...groups].map(([key, list]) => `<section class="wsec"><header class="whead"><button class="wpill" data-key="${esc(key)}" style="--h:${hue(key)}" title="${esc(list[0].toplevel)}">${esc(list[0].project ? list[0].project + (list[0].worktree ? ' / ' + list[0].worktree : '') : NO_GIT)}</button>`
     + `<span class="wcount">${list.length} plan${list.length === 1 ? '' : 's'}</span><span class="wwhen">latest <span data-t="${list[0].t}">${ago(list[0].t)}</span></span></header>`
     + `<div class="plgrid">${list.map(plCard).join('')}</div></section>`).join('');
-  E.vPlans.classList.toggle('is-empty', !items.length);
-  E.plClearWrap.style.visibility = items.length ? '' : 'hidden';
-  const waiting = items.filter(i => i.status === 'waiting').length;
+  renderChips(FP, items.length, groups.size);
+  renderEmpty(FP, items.length);
+  E.plClearWrap.style.visibility = S.data.plans.length ? '' : 'hidden';
+  // The tab's dot and the count of waiting plans ignore the filters.
+  const waiting = S.data.plans.filter(i => i.status === 'waiting').length;
   E.plwait.innerHTML = waiting ? `<b>${waiting}</b> plan${waiting === 1 ? '' : 's'} waiting for you` : '';
   const tab = E.tabs.find(b => b.dataset.tab === 'plans');
   if (tab) tab.classList.toggle('dot', waiting > 0);
-  if (!items.some(i => i.id === S.plSel)) S.plSel = items[0] ? items[0].id : null;
+  if (top || !items.some(i => i.id === S.plSel)) S.plSel = items[0] ? items[0].id : null;
   markPlCard();
+  if (top) E.vPlans.scrollTop = 0;
 }
 // Clear plans asks in place, like Clear feedback; numbers keep counting.
 function startPlClear() {
   const n = S.data.plans.length, w = S.data.plans.filter(i => i.status === 'waiting').length;
   if (!n) return;
   S.plClearing = true;
-  E.plClearWrap.innerHTML = `<span class="q">Clear ${n} plan${n > 1 ? 's' : ''}?${w ? ` ${w} still wait${w > 1 ? '' : 's'} for you.` : ''}</span><button class="btn danger" id="plclear-yes">Clear</button><button class="btn" id="plclear-no">Cancel</button>`;
+  E.plClearWrap.innerHTML = `<span class="q">Clear ${n > S.plList.length ? 'all ' : ''}${n} plan${n > 1 ? 's' : ''}?${w ? ` ${w} still wait${w > 1 ? '' : 's'} for you.` : ''}</span><button class="btn danger" id="plclear-yes">Clear</button><button class="btn" id="plclear-no">Cancel</button>`;
   $('plclear-yes').onclick = doPlClear;
   $('plclear-no').onclick = endPlClear;
   clearTimeout(startPlClear.t); startPlClear.t = setTimeout(endPlClear, 8000);
@@ -5055,7 +5190,7 @@ async function doPlClear() {
   try {
     const r = await api('POST', '/api/plans/clear');
     S.data.plans = [];
-    renderPlans();
+    buildFilters(FP); renderPlans();
     toast(`Cleared ${r.cleared} — next plan is ${r.next}`);
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
@@ -5070,9 +5205,20 @@ function plansKeys(e, key) {
   const dir = {ArrowRight: 'right', ArrowLeft: 'left', ArrowDown: 'down', ArrowUp: 'up'}[key];
   if (dir) { const n = spatial(E.plgrid, cur, dir, '.plcard'); if (n) { S.plSel = n.dataset.id; markPlCard(true); } }
   else if ((key === 'Enter' || key === ' ') && cur) cur.click();
-  else return;
+  else if (!filterKeys(FP, key)) return;
   e.preventDefault();
 }
+const FP = filterBar('plans', {
+  items: () => S.data.plans, render: renderPlans,
+  view: E.vPlans, none: E.plEmpty, nomatch: E.plNomatch,
+  time: 'any', placeholder: 'Search titles, files, worktrees…',
+  noun: ['plan', 'plans'], group: 'worktree', sub: 'worktrees', subOf: it => it.worktree || '(no worktree)',
+  statuses: [
+    ['waiting', 'Waiting', 'plans waiting for you', it => it.status === 'waiting'],
+    ['changes', 'Changes', 'plans with changes requested', it => it.status === 'changes'],
+    ['approved', 'Approved', 'approved plans', it => it.status === 'approved'],
+  ],
+});
 
 /* ----------------------------------------------------------- zoom view */
 
@@ -5248,7 +5394,7 @@ function toggleFit() {
 /* ------------------------------------------------------------- layout */
 
 function relayout() {
-  fadeChips();
+  for (const f of BARS) fadeChips(f);
   if (computeCols() !== cols) renderSections();
   if (!S.viewer) return;
   const it = byId.get(S.viewer.id) || inboxItem(S.viewer.id);
@@ -5267,7 +5413,7 @@ function setTab(t) {
   E.tWhiteboard.hidden = t !== 'whiteboard';
   E.vPlans.classList.toggle('off', t !== 'plans');
   E.tPlans.hidden = t !== 'plans';
-  E.tAgent.hidden = E.tAgent2.hidden = t !== 'agent';
+  for (const f of BARS) { f.row1.hidden = f.row2.hidden = f.tab !== t; if (f.tab === t) fadeChips(f); }
   E.tInbox.hidden = t !== 'inbox';
   E.tFeedback.hidden = t !== 'feedback';
   history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w', plans: '#p'}[t]);
@@ -5281,12 +5427,12 @@ function fromHash(hash = location.hash) {
   if (m) {
     const it = S.data.agent.find(i => i.id === m[1]);
     if (!it) { setTab('agent'); return true; }
-    if (!filterAgent().includes(it)) {
-      S.q = E.q.value = ''; E.search.classList.remove('has');
-      S.project = S.worktree = '';
+    if (!applyFilters(FA).includes(it)) {
+      FA.q = FA.input.value = ''; FA.search.classList.remove('has');
+      FA.project = FA.worktree = '';
       saved.set('project', ''); saved.set('worktree', '');
-      buildFilters();
-      setTime('any');
+      buildFilters(FA);
+      setTime(FA, 'any');
     }
     setTab('agent');
     S.sel = it.id; markACard(true);
@@ -5331,9 +5477,10 @@ document.addEventListener('keydown', e => {
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (isTyping(e.target)) {
-    if (e.target === E.q) {
-      if (e.key === 'Escape') { e.preventDefault(); if (E.q.value) { E.q.value = ''; onSearch(); } else E.q.blur(); }
-      else if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); E.q.blur(); }
+    const f = BARS.find(b => b.input === e.target);
+    if (f) {
+      if (e.key === 'Escape') { e.preventDefault(); if (f.input.value) { f.input.value = ''; onSearch(f); } else f.input.blur(); }
+      else if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); f.input.blur(); }
     }
     return;
   }
@@ -5365,17 +5512,9 @@ function agentKeys(e, key) {
     case '}': sectionStep(1); break;
     case '0': case '$': { const n = rowEdge(acards.get(S.sel), key === '$'); if (n) { S.sel = n.dataset.id; markACard(true); } break; }
     case 'Enter': case ' ': if (it) openViewer('agent', it.id); break;
-    case '/': E.q.focus(); E.q.select(); break;
-    case '1': case '2': case '3': case '4': case '5': case '6': setTime(TIMES[+e.key - 1][0]); break;
     case 'c': copyPath(it); break;
     case 'Delete': case 'Backspace': deleteAgent(it); break;
-    case 'Escape':
-      if (S.q) { E.q.value = ''; onSearch(); }
-      else if (S.worktree) clearWorktree();
-      else if (S.project) clearProject();
-      else return;
-      break;
-    default: return;
+    default: if (!filterKeys(FA, key)) return;
   }
   e.preventDefault();
 }
@@ -5412,7 +5551,7 @@ function feedbackKeys(e, key) {
     case 'Enter': case ' ': if (it) openViewer('feedback', it.id); break;
     case 'c': copyFPrompt(it); break;
     case 'Delete': case 'Backspace': deleteFeedback(it); break;
-    default: return;
+    default: if (!filterKeys(FF, key)) return;
   }
   e.preventDefault();
 }
@@ -5438,43 +5577,12 @@ function viewerKeys(e, key) {
   e.preventDefault();
 }
 
-function onSearch() {
-  S.q = E.q.value.trim();
-  E.search.classList.toggle('has', !!E.q.value);
-  refreshAgent({top: true});
-}
-E.q.addEventListener('input', onSearch);
-
 for (const b of E.tabs) b.addEventListener('click', () => setTab(b.dataset.tab));
 for (const b of [...E.tabs, E.helpBtn, E.paste, E.vprev, E.vnext, E.vclose]) b.addEventListener('mousedown', e => e.preventDefault());
-E.times.addEventListener('mousedown', e => e.preventDefault());
-E.times.addEventListener('click', e => { const b = e.target.closest('[data-time]'); if (b) setTime(b.dataset.time); });
-E.proj.addEventListener('change', () => {
-  S.project = E.proj.value; S.worktree = '';
-  saved.set('project', S.project); saved.set('worktree', '');
-  E.proj.blur(); buildFilters(); refreshAgent({top: true});
-});
-E.chips.addEventListener('mousedown', e => e.preventDefault());
-E.chips.addEventListener('click', e => {
-  const c = e.target.closest('.chip'); if (!c) return;
-  if (c.dataset.project !== undefined) {
-    S.project = c.dataset.project; S.worktree = '';
-    saved.set('project', S.project); saved.set('worktree', '');
-    buildFilters();
-  } else {
-    S.worktree = c.dataset.wt && c.dataset.wt !== S.worktree ? c.dataset.wt : '';
-    saved.set('worktree', S.worktree);
-  }
-  refreshAgent({top: true});
-});
-E.chips.addEventListener('scroll', fadeChips, {passive: true});
-E.chips.addEventListener('wheel', e => {
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { E.chips.scrollLeft += e.deltaY; e.preventDefault(); }
-}, {passive: false});
 
 E.sections.addEventListener('click', e => {
   const pill = e.target.closest('.wpill');
-  if (pill) { filterToWorktree(pill.dataset.key); return; }
+  if (pill) { filterToWorktree(FA, pill.dataset.key); return; }
   const more = e.target.closest('.wmore');
   if (more) {
     const sec = more.closest('.wsec'), key = sec.dataset.key, g = S.groupOf.get(key);
@@ -5491,13 +5599,6 @@ E.sections.addEventListener('click', e => {
   S.sel = n.dataset.id; markACard();
   openViewer('agent', n.dataset.id);
 });
-E.aEmpty.addEventListener('mousedown', e => e.preventDefault());
-E.aEmpty.addEventListener('click', e => {
-  const a = e.target.closest('[data-act]'); if (!a) return;
-  if (a.dataset.act === 'any') setTime('any');
-  else if (a.dataset.act === 'search') { E.q.value = ''; onSearch(); }
-  else clearProject();
-});
 E.grid.addEventListener('mousedown', e => { if (e.target.closest('.chint')) e.preventDefault(); });
 E.grid.addEventListener('click', e => {
   const n = e.target.closest('.card'); if (!n) return;
@@ -5511,6 +5612,8 @@ E.grid.addEventListener('click', e => {
 
 E.fgrid.addEventListener('mousedown', e => { if (e.target.closest('.chint')) e.preventDefault(); });
 E.fgrid.addEventListener('click', e => {
+  const pill = e.target.closest('.wpill');
+  if (pill) { filterToWorktree(FF, pill.dataset.key); return; }
   const n = e.target.closest('.fcard'); if (!n) return;
   const it = fItem(n.dataset.id); if (!it) return;
   S.fSel = it.id; markFCard();
@@ -5519,6 +5622,8 @@ E.fgrid.addEventListener('click', e => {
 });
 $('fclear').onclick = startFClear;
 $('plclear').onclick = startPlClear;
+E.wbgrid.addEventListener('click', e => { const pill = e.target.closest('.wpill'); if (pill) setProject(FW, pill.dataset.project); });
+E.plgrid.addEventListener('click', e => { const pill = e.target.closest('.wpill'); if (pill) filterToWorktree(FP, pill.dataset.key); });
 
 E.vprev.addEventListener('click', () => go(viewIndex() - 1, false));
 E.vnext.addEventListener('click', () => go(viewIndex() + 1, false));
@@ -5530,7 +5635,7 @@ E.vstage.addEventListener('click', e => {
 });
 E.vcap.addEventListener('click', e => {
   const pill = e.target.closest('.wpill');
-  if (pill) { const key = pill.dataset.key; closeViewer(); filterToWorktree(key); return; }
+  if (pill) { const key = pill.dataset.key; closeViewer(); filterToWorktree(FA, key); return; }
   const a = e.target.closest('[data-act]'); if (!a) return;
   if (a.dataset.act === 'newest') go(0, false);
   else if (a.dataset.act === 'details' && a.classList.contains('more')) setExpanded(!S.expanded);
@@ -5601,6 +5706,12 @@ E.helpCard.innerHTML =
   helpRow(['c', 'y'], 'Copy prompt') +
   helpRow(['n'], 'Edit note') +
   helpRow(['Del'], 'Delete') +
+  `</div><div class="help-col"><h3>Plans</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Review the plan (or click)') +
+  helpRow(['/'], 'Search') +
+  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
+  helpRow(['esc'], 'Clear search, worktree, project') +
   `</div><div class="help-col"><h3>Feedback</h3>` +
   helpRow(['←', '↑', '↓', '→'], 'Move') +
   helpRow(['gg', 'G'], 'First / last') +
@@ -5609,20 +5720,21 @@ E.helpCard.innerHTML =
   helpRow(['i'], 'Zoom view: every pin and reply') +
   helpRow(['c', 'y'], 'Copy prompt') +
   helpRow(['Del'], 'Delete') +
+  helpRow(['/'], 'Search') +
+  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
+  helpRow(['esc'], 'Clear search, worktree, project') +
   `</div><div class="help-col"><h3>Whiteboard</h3>` +
   helpRow(['←', '↑', '↓', '→'], 'Move') +
   helpRow(['↵'], 'Open the report in a new tab (or click)') +
-  `</div><div class="help-col"><h3>Plans</h3>` +
-  helpRow(['←', '↑', '↓', '→'], 'Move') +
-  helpRow(['↵'], 'Review the plan (or click)') +
+  helpRow(['/'], 'Search') +
+  helpRow(['1', '–', '6'], '5m · 15m · 1h · 4h · Today · Any') +
+  helpRow(['esc'], 'Clear search, branch, project') +
   `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Next tab</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
 
 /* --------------------------------------------------------------- boot */
 
 renderPasteBox();
-renderTimes();
 if (BOOT.whiteboards) $('wb-dir').textContent = BOOT.whiteboards;
-S.cutoff = computeCutoff();
 // The first render rewrites the hash, so read the link the page was opened with first.
 const openedWith = location.hash;
 apply(BOOT.items, false);
@@ -5635,7 +5747,8 @@ setInterval(renderLive, 1000);
 renderLive();
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
-  S.cutoff = computeCutoff(); refreshAgent(); tickTimes(); poll();
+  for (const f of BARS) f.cutoff = computeCutoff(f);
+  refreshAgent(); renderFeedback(); renderWhiteboard(); renderPlans(); tickTimes(); poll();
 });
 addEventListener('hashchange', () => fromHash());
 </script>
