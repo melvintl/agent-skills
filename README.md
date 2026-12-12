@@ -5,7 +5,8 @@ skill is symlinked into the skills directory of the agents it is for:
 currently Claude Code and pi.
 
 It also holds [Screenshot Inbox](screenshot-inbox/README.md), a small web app
-for passing screenshots between me and agents on a remote dev box; its skill is
+for passing screenshots between me and agents on a remote dev box, with a
+browser overlay for pinning feedback on a running app; its skill is
 `skills/screenshot-inbox`.
 
 Skills that a tool installs and updates itself (Omarchy, hunk, workmux) are
@@ -33,7 +34,7 @@ make link
 | Path | Contents |
 | --- | --- |
 | `skills/<name>/` | One skill per directory, each with a `SKILL.md` |
-| `screenshot-inbox/` | The Screenshot Inbox app (`screenshot_inbox.py`) and its tests |
+| `screenshot-inbox/` | The Screenshot Inbox app (`screenshot_inbox.py`), its browser overlay and Vite plugin (`annotate/`), and their tests |
 | `skills.conf` | Which agents a skill is for, when not all of them |
 | `bin/link.sh` | The linker behind `make link`, `link-dry-run` and `doctor` |
 | `bin/check.sh` | The checks behind `make check` |
