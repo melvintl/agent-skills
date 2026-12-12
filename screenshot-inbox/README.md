@@ -180,6 +180,30 @@ session log for its last message: Claude Code's transcript format is not a
 documented interface, and pi keeps its own, so the agent sends the text
 itself.
 
+### A picture of the plan
+
+A plan whose markdown ends in a ```` ```whiteboard ```` block (see the
+screenshot-inbox skill for its shape) gets a picture, in the style of a
+whiteboard report: **30 s** shows the goal, a Today and an After diagram with
+the top risks and up to three open questions pinned on their nodes, the
+questions as cards to answer, and a footprint of the files the plan touches,
+sized by how many steps touch each. **Deep** adds every pin and one chapter
+per step, with its diagram if it has one, else its text. **Text** is the plan
+as written, as before; the block itself is not shown there.
+
+- Click a node or a pin to comment on it or mark it for removal; answer a
+  question on its card. These are notes like any other, and the agent reads
+  which node, pin or question each one is about.
+- On v2 the picture shows what changed since v1: nodes tagged new or changed,
+  dropped nodes as ghosts, answered questions turned into decisions, pins whose
+  level changed. Your notes on v1 are checked against it.
+- Publishing stays fast. The page draws the picture in the browser with
+  Mermaid, loaded from the same pinned CDN file as whiteboard reports, and only
+  for a plan that has a block. `screenshot-inbox plan` checks only that the
+  block parses, that pins sit on real nodes, and the named files and symbols
+  (one `git grep`). Every problem is a warning on the page; the plan is always
+  published, as text if the block can't be drawn.
+
 ### Hold edits and plan mode
 
 Both are Claude Code hooks, off unless you add them to
