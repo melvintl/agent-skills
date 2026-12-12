@@ -198,7 +198,8 @@ origins cannot send.
 
 A Claude Code channel MCP server (like the Telegram channel plugin) that
 pushes each sent batch straight into the running Claude Code session, so you
-do not have to paste the prompt. Not built yet.
+do not have to paste the prompt. Not built yet; see the TODO in
+[ROADMAP.md](../ROADMAP.md).
 
 ## Keys
 
