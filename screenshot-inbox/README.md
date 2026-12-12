@@ -20,8 +20,17 @@ tunnel.
   zoom in, then step through
   that worktree's screenshots with the ‹ › buttons or ← →; ↑ ↓ move to the
   next worktree.
+- **Feedback** tab: what you annotated in a running app with the
+  [overlay](#annotate-a-running-app), as batches F1, F2… Each card shows the
+  page, the worktree and how many pins the agent has done or asked about; zoom
+  in and press `i` for every pin with its source and the agent's reply.
+  Batches are grouped by the worktree of the app they came from, under the
+  same coloured pills as the Agent Screenshots tab, with its branch, how many
+  batches and open pins it has, and when the latest arrived.
 
-One Python file, standard library only (Python 3.10+). The agent side is the
+The server is one Python file, standard library only (Python 3.10+). The
+overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
+dependencies either. The agent side is the
 [`screenshot-inbox` skill](../skills/screenshot-inbox/SKILL.md).
 
 ## Run
@@ -54,12 +63,142 @@ no login; the tunnel is the access control.
 | `screenshot-inbox push IMG... --kind live\|mock --title "..."` | Publish agent screenshots; also `--desc`, `--url`, `--tags`, `--ref C`, `--project`, `--worktree`, `--agent`, `--json` |
 | `screenshot-inbox path C` | Print the file of inbox screenshot C (`latest` for the newest) |
 | `screenshot-inbox list [--inbox]` | List agent screenshots, or your inbox |
+| `screenshot-inbox feedback F3` | Print feedback batch F3 as Markdown for an agent (`latest` for the newest from the checkout you are in, or the batch's folder) |
+| `screenshot-inbox feedback list [--here]` | List feedback batches, marking those from the checkout you are in (`--here`: only those) |
+| `screenshot-inbox feedback F3 --pin 2 --status done\|question\|open --reply "..."` | Record the agent's answer to a pin; the overlay shows it |
 | `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
 
 `push` reads the repo and worktree from git: the repo is named after the main
 checkout (through `git rev-parse --git-common-dir`), the worktree after its
 directory, which is what workmux calls its handle. The main checkout shows as
 `main`.
+
+## Annotate a running app
+
+Instead of screenshotting the app and describing what is wrong, point at it:
+press `Alt+A` in the app, click elements to drop numbered pins, write a note
+on each, draw boxes, arrows or freehand marks, and press Send. The batch lands
+in the inbox as F3 (say), and the clipboard holds `Use the screenshot-inbox
+skill and address feedback F3 (…/feedback/F3)` for you to paste to the agent.
+The agent gets each pin's note with the source file and line of the element,
+its React components, selector, HTML and key styles, plus the screenshot.
+
+Nothing is installed in the browser: the overlay is a script the app's page
+loads from the inbox server, so it works on a locked-down company laptop.
+
+### Setup
+
+On the dev box, with `screenshot-inbox` running, start the app's dev server in
+one of two ways.
+
+**Without touching the project** (`make link` puts `vite-annotate` on PATH;
+it needs Node 18+):
+
+```sh
+cd ~/code/myapp
+vite-annotate            # instead of `vite` / `npm run dev`; takes --port, --host, --open, --mode, --config…
+```
+
+It runs the project's own Vite with its own `vite.config` and adds the plugin.
+
+**Or add the plugin to `vite.config`**, for a repo where you want it always:
+
+```sh
+npm i -D ~/agent-skills/screenshot-inbox/annotate     # package inbox-annotate
+```
+
+```ts
+import annotate from 'inbox-annotate/vite'
+export default defineConfig({ plugins: [react(), annotate()] })
+```
+
+The plugin only applies to `vite` (dev), never to `vite build`. Its options:
+`annotate({ inbox: 'http://localhost:8877', attribute: 'data-src' })`; the
+inbox URL also comes from `$SCREENSHOT_INBOX_URL` or `$SCREENSHOT_INBOX_PORT`.
+It is the URL as the browser reaches it.
+
+From the laptop, forward both ports, keeping the app's port the same on both
+ends (the inbox matches replies to the page by its origin):
+
+```sh
+ssh -N -L 5173:localhost:5173 -L 8877:localhost:8877 devbox
+```
+
+and open http://localhost:5173. A small button sits in the bottom-right
+corner; `Alt+A` opens the toolbar.
+
+### The toolbar
+
+| Key | Tool |
+| --- | --- |
+| `Alt+A` | Open or close (also the corner button) |
+| `I` | Inspect: hover shows the element, its component and source; click pins it and opens its note (`↵` saves, `⇧↵` new line, `esc` cancels an empty one) |
+| `B` `A` `P` | Box, arrow, pen. Each drawing is tied to the pin it encloses or points at; otherwise to what it covers |
+| `I` `B` `A` `P` again, or `esc` | Stop the tool and use the app normally (to open a menu before pinning in it, say) |
+| `⌘Z` / `Ctrl+Z` | Undo |
+
+The note button adds a note for the whole batch. `⋯` chooses how the
+screenshot is taken and whether to show replies. Pins stay on their elements
+when the page scrolls or Vite hot-reloads; an unsent batch survives a full
+reload of the tab. After the agent answers, the overlay shows the earlier
+pins of that page as `F3.2 ✓` (done) or `F3.4 ?` (question); click one for
+its reply.
+
+### Where a pin's source location comes from
+
+- **`data-src`** (with the plugin): every DOM element written as JSX carries
+  `data-src="src/components/PlanCard.tsx:42:7"`, relative to the Vite root.
+  The plugin wraps the JSX dev runtime, so it works whether esbuild, SWC or
+  Oxc compiles the JSX (@vitejs/plugin-react 6, plugin-react-swc). With
+  plugin-react 4 or 5, whose Babel pass shifts those lines, it adds a small
+  Babel plugin through plugin-react's `api.reactBabel` hook instead. Tested
+  with React 18 (Vite 5, plugin-react 4) and React 19 (Vite 8, plugin-react 6).
+- **React's own debug info**, for DOM that a component library made (no
+  `data-src` of its own) and for pages without the plugin: the nearest
+  element or component written in app code, from `_debugSource` in React 18
+  or `_debugStack` in React 19, mapped back through the dev server's source
+  maps. The nearest `data-src` ancestor is given as well.
+- Otherwise there is only the selector and the HTML.
+
+### The screenshot
+
+Send first asks the browser to capture the tab (`getDisplayMedia` with
+`preferCurrentTab`): Chrome asks each time, and the capture is exact, with
+your pins and drawings and without the toolbar. If that is refused or blocked
+by policy, the overlay renders the page from the DOM with
+[modern-screenshot](https://github.com/qq15725/modern-screenshot), loaded
+from jsDelivr, or else html2canvas, and draws the pins on top. The toast says
+which was used, and so does the batch. Choose "Page render only" in `⋯` to
+skip the prompt. Limits of the fallback: it needs jsDelivr to be reachable,
+fonts and effects can differ a little, and html2canvas cannot draw `oklch()`
+colours (Tailwind 4). If every method fails, the batch is sent without a
+screenshot and says why.
+
+### Pages not served by Vite
+
+Make this a bookmark; click it on a page to load the overlay (again to toggle
+it). Pins get a selector and HTML, and a source location if the page is a
+React dev build.
+
+```
+javascript:(()=>{const s=document.createElement('script');s.src='http://localhost:8877/annotate.js?'+Date.now();document.documentElement.append(s)})()
+```
+
+A page with a strict Content-Security-Policy will refuse the script.
+
+### Security
+
+`POST /api/feedback` and `GET /api/feedback/status` are the only paths that
+answer a cross-origin request, and only from `http://localhost:*`,
+`127.0.0.1` or `[::1]` pages, which is where the app runs through the tunnel.
+Every other write still needs the `X-Screenshot-Inbox` header that other
+origins cannot send.
+
+### Follow-up
+
+A Claude Code channel MCP server (like the Telegram channel plugin) that
+pushes each sent batch straight into the running Claude Code session, so you
+do not have to paste the prompt. Not built yet.
 
 ## Keys
 
@@ -76,7 +215,11 @@ directory, which is what workmux calls its handle. The main checkout shows as
 | `Del` | delete | | | | |
 | `esc` | clear search, then worktree, then project | | | | |
 
-`Tab` switches tabs, `?` shows the keys. The page follows the system's light or dark setting.
+The Feedback tab has the inbox's keys for moving (across its worktree
+sections), opening, copying the prompt and deleting; in its zoom view `i`
+lists every pin.
+
+`Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
 
 ## Data
 
@@ -84,8 +227,16 @@ directory, which is what workmux calls its handle. The main checkout shows as
 inbox/<label>.<ext> + <label>.json      what you pasted
 archive/<stamp>/                        cleared inboxes
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
+feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
+feedback/F<n>/status.json               the agent's status and reply per pin
 .thumbs/<id>                            thumbnails, made by the browser
 ```
+
+Feedback numbers continue after a delete and restart at F1 when you clear the
+feedback (it moves to `archive/<stamp>/feedback/`). Batches are not split by
+worktree: each records the checkout its app is served from (`context.toplevel`,
+or the Vite root outside git), `feedback latest` prefers batches from the
+checkout you run it in, and `feedback F3` warns when F3 came from another.
 
 The JSON next to each image is the source of truth; delete both to remove a
 screenshot by hand. Thumbnails are made in the browser (there is no image
@@ -95,4 +246,5 @@ library on the server) the first time an image is seen, and kept.
 
 ```sh
 python3 -m unittest discover -s screenshot-inbox -p 'test_*.py'
+node --test screenshot-inbox/annotate/test_vite.mjs
 ```

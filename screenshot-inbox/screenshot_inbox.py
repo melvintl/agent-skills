@@ -6,6 +6,8 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox push IMAGE... ...   publish agent screenshots with metadata
   screenshot-inbox list [--inbox]      list screenshots
   screenshot-inbox path C              print the file of inbox screenshot C
+  screenshot-inbox feedback F3         print annotations sent from the browser
+  screenshot-inbox feedback list       list them (--here: from this checkout); also `feedback latest`
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
@@ -16,18 +18,24 @@ Layout of the data directory:
 
   inbox/<label>.<ext> + <label>.json      what you pasted: A, B, C...
   inbox/.next                             the next label's index
-  archive/<stamp>/                        cleared inboxes
+  archive/<stamp>/                        cleared inboxes (and cleared feedback)
   agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
+  feedback/F<n>/batch.json + screenshot.png   annotations sent by annotate.js
+  feedback/F<n>/status.json               the agent's status and reply per pin
+  feedback/.next                          the next batch's number
   .thumbs/<id>                            thumbnails, made by the browser
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import errno
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -57,6 +65,15 @@ LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 WRITE_HEADER = "X-Screenshot-Inbox"
 ID_RE = re.compile(r"[0-9a-f]{12}")
 LABEL_RE = re.compile(r"[A-Z]+")
+FEEDBACK_RE = re.compile(r"F([1-9][0-9]{0,5})")
+MAX_FEEDBACK = 64 * 1024 * 1024
+MAX_FIELD = 8000
+MAX_REPLY = 2000
+PIN_STATUSES = ("open", "done", "question")
+# The browser overlay, served at /annotate.js for apps on other localhost ports.
+ANNOTATE_JS = Path(__file__).resolve().parent / "annotate" / "annotate.js"
+# Paths a page on another localhost port may call (see Handler._cors_origin).
+CORS_PATHS = ("/api/feedback", "/api/feedback/status")
 
 
 class UserError(Exception):
@@ -225,6 +242,58 @@ def write_json(path: Path, obj: dict) -> None:
     write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode())
 
 
+def clamp(value, depth: int = 0):
+    """JSON from a browser, bounded: strings of at most MAX_FIELD characters,
+    lists of at most 2000 items, no deep nesting and only finite numbers."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value[:MAX_FIELD]
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
+    if depth >= 8:
+        return None
+    if isinstance(value, list):
+        return [clamp(v, depth + 1) for v in value[:2000]]
+    if isinstance(value, dict):
+        return {str(k)[:64]: clamp(v, depth + 1) for k, v in list(value.items())[:200]}
+    return None
+
+
+def loopback_origin(origin: str) -> bool:
+    """True for http(s)://localhost:PORT, 127.x.x.x or [::1]: a page on this
+    machine, or forwarded to it over SSH."""
+    try:
+        u = urlsplit(origin)
+        host = u.hostname or ""
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (host in LOOPBACK or host.startswith("127."))
+
+
+def source_text(source) -> str:
+    """{"file": "src/App.tsx", "line": 4, "column": 7} -> "src/App.tsx:4:7"."""
+    if not isinstance(source, dict) or not source.get("file"):
+        return ""
+    out = str(source["file"])
+    for key in ("line", "column"):
+        value = source.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            break
+        out += f":{value}"
+    return out
+
+
+def pin_number(pin: dict, index: int) -> int:
+    n = pin.get("n")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else index + 1
+
+
+def is_latest(ref: str) -> bool:
+    """Whether a feedback reference means the newest batch."""
+    return re.sub(r"(?i)^\s*feedback\s*", "", ref).strip().upper() in ("LATEST", "LAST", "NEWEST")
+
+
 # --------------------------------------------------------------------- git
 
 
@@ -259,6 +328,35 @@ def git_context(cwd: Path) -> dict:
     }
 
 
+def checkout_of(cwd: Path) -> Path:
+    """The top of the git checkout cwd is in, or cwd itself outside git."""
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return cwd.resolve()
+    top = r.stdout.strip()
+    return Path(top).resolve() if r.returncode == 0 and top else cwd.resolve()
+
+
+def batch_home(ctx: dict) -> str:
+    """Where a feedback batch's app is served from: its checkout, or its Vite
+    root when that is not in git. Empty when the batch does not say."""
+    return str(ctx.get("toplevel") or ctx.get("root") or "")
+
+
+def same_checkout(ctx: dict, here: Path) -> bool | None:
+    """Whether a batch (its context, or its summary) came from the checkout
+    `here`; None when the batch does not say where it came from."""
+    if ctx.get("toplevel"):
+        return Path(str(ctx["toplevel"])).resolve() == here
+    if ctx.get("root"):
+        root = Path(str(ctx["root"])).resolve()
+        return root == here or root.is_relative_to(here) or here.is_relative_to(root)
+    return None
+
+
 def detect_agent() -> str:
     return "claude" if os.environ.get("CLAUDECODE") else ""
 
@@ -275,9 +373,12 @@ class Store:
         self.inbox = root / "inbox"
         self.agent = root / "agent"
         self.archive = root / "archive"
+        self.feedback = root / "feedback"
         self.thumbs = root / ".thumbs"
         self.lock = threading.RLock()
         self._cache: dict[Path, tuple[int, dict]] = {}
+        # feedback/F<n>/ -> ((batch.json mtime, status.json mtime), summary)
+        self._fcache: dict[Path, tuple[tuple[int, int], dict]] = {}
 
     # reading
 
@@ -309,7 +410,7 @@ class Store:
                 thumbs = set(os.listdir(self.thumbs))
             except OSError:
                 thumbs = set()
-            out: dict[str, list] = {"inbox": [], "agent": []}
+            out: dict[str, list] = {"inbox": [], "agent": [], "feedback": []}
             sig, seen = [], set()
             for section, path in self._meta_files():
                 try:
@@ -332,6 +433,10 @@ class Store:
             for path in list(self._cache):
                 if path not in seen:
                     del self._cache[path]
+            for folder, mtimes, item in self._feedback_summaries():
+                out["feedback"].append({**item, "thumb": f"/t/{item['id']}" if item["id"] in thumbs else None})
+                sig.append(f"{folder}:{mtimes}")
+            out["feedback"].sort(key=lambda i: (i["t"], i["n"]), reverse=True)
             # Ties: later labels first in the inbox, and a group's images in
             # the order they were pushed.
             out["inbox"].sort(key=lambda i: (i["t"], label_index(i.get("label", "A"))), reverse=True)
@@ -357,6 +462,9 @@ class Store:
                 if meta.get("id") == item_id:
                     section = "inbox" if path.parent == self.inbox else "agent"
                     return section, path, meta
+            for folder, (_, item) in self._fcache.items():
+                if item["id"] == item_id:
+                    return "feedback", folder / "batch.json", item
         return None
 
     # the inbox
@@ -479,6 +587,234 @@ class Store:
             items.append(self._item("agent", folder / f"{name}.json", meta, set()))
         return items
 
+    # feedback from the browser overlay
+
+    def _next_feedback(self) -> int:
+        try:
+            return int((self.feedback / ".next").read_text())
+        except (OSError, ValueError):
+            used = [int(m[1]) for m in map(FEEDBACK_RE.fullmatch, self._feedback_names()) if m]
+            return max(used, default=0) + 1
+
+    def _feedback_names(self) -> list[str]:
+        try:
+            return [p.name for p in self.feedback.iterdir() if FEEDBACK_RE.fullmatch(p.name)]
+        except OSError:
+            return []
+
+    def add_feedback(self, batch: dict, origin: str = "") -> dict:
+        """Store one batch from annotate.js as the next F<n>. Its screenshot,
+        if any, comes as a data: URL in batch["screenshot"]."""
+        if not isinstance(batch, dict):
+            raise UserError("expected a JSON object")
+        shot = batch.pop("screenshot", None) or ""
+        data, ext = b"", ""
+        if shot:
+            m = re.fullmatch(r"data:image/[a-z]+;base64,([A-Za-z0-9+/=\s]+)", str(shot))
+            try:
+                data = base64.b64decode(m[1]) if m else b""
+            except (binascii.Error, ValueError):
+                data = b""
+            ext = sniff(data) or ""
+            if not ext:
+                raise UserError("the screenshot is not a PNG, JPEG, GIF or WebP data: URL")
+        meta = clamp(batch)
+        if not isinstance(meta.get("pins"), list):
+            meta["pins"] = []
+        if not isinstance(meta.get("shapes"), list):
+            meta["shapes"] = []
+        if not (meta["pins"] or meta["shapes"] or meta.get("note")):
+            raise UserError("nothing to send: no pins, drawings or note")
+        if not loopback_origin(origin):
+            url = urlsplit(str(meta.get("url") or ""))
+            origin = f"{url.scheme}://{url.netloc}" if url.scheme and url.netloc else ""
+        try:
+            port = urlsplit(origin).port or {"http": 80, "https": 443}.get(urlsplit(origin).scheme)
+        except ValueError:
+            port = None
+        w, h = image_size(data, ext) if data else (0, 0)
+        with self.lock:
+            self.feedback.mkdir(parents=True, exist_ok=True)
+            n = self._next_feedback()
+            label = f"F{n}"
+            folder = self.feedback / label
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir()
+            meta.update({
+                "id": new_id(),
+                "label": label,
+                "created_at": now_iso(),
+                "origin": origin,
+                "port": port,
+                "file": f"screenshot.{ext}" if data else "",
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+            })
+            if data:
+                write_atomic(folder / meta["file"], data)
+            write_json(folder / "batch.json", meta)
+            (self.feedback / ".next").write_text(str(n + 1))
+            return self._feedback_summary(folder, meta, {})
+
+    def read_feedback(self, folder: Path) -> tuple[dict, dict]:
+        """(batch, status) of feedback/F<n>/; raises OSError or ValueError."""
+        meta = json.loads((folder / "batch.json").read_text())
+        if not (isinstance(meta, dict) and ID_RE.fullmatch(str(meta.get("id", "")))):
+            raise ValueError(f"{folder / 'batch.json'} is not a feedback batch")
+        if not isinstance(meta.get("pins"), list):
+            meta["pins"] = []
+        try:
+            status = json.loads((folder / "status.json").read_text())
+        except (OSError, ValueError):
+            status = {}
+        if not isinstance(status, dict) or not isinstance(status.get("pins"), dict):
+            status = {"pins": {}}
+        return meta, status
+
+    def _feedback_summaries(self):
+        """(folder, mtimes, summary) per batch, cached by mtime."""
+        seen = set()
+        for name in self._feedback_names():
+            folder = self.feedback / name
+            try:
+                mtimes = (folder.joinpath("batch.json").stat().st_mtime_ns, 0)
+            except OSError:
+                continue
+            try:
+                mtimes = (mtimes[0], folder.joinpath("status.json").stat().st_mtime_ns)
+            except OSError:
+                pass
+            seen.add(folder)
+            cached = self._fcache.get(folder)
+            if not cached or cached[0] != mtimes:
+                try:
+                    meta, status = self.read_feedback(folder)
+                    cached = (mtimes, self._feedback_summary(folder, meta, status))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                self._fcache[folder] = cached
+            yield folder, mtimes, cached[1]
+        for folder in list(self._fcache):
+            if folder not in seen:
+                del self._fcache[folder]
+
+    def _feedback_summary(self, folder: Path, meta: dict, status: dict) -> dict:
+        """What the web page and the overlay need: no HTML or styles."""
+        states = status.get("pins", {}) if isinstance(status.get("pins"), dict) else {}
+        pins = []
+        for i, pin in enumerate(meta.get("pins") or []):
+            if not isinstance(pin, dict):
+                continue
+            n = pin_number(pin, i)
+            st = states.get(str(n)) if isinstance(states.get(str(n)), dict) else {}
+            pins.append({
+                "n": n,
+                "note": str(pin.get("note") or ""),
+                "source": source_text(pin.get("source")),
+                "selector": str(pin.get("selector") or ""),
+                "point": pin.get("point") if isinstance(pin.get("point"), dict) else None,
+                "rect": pin.get("rect") if isinstance(pin.get("rect"), dict) else None,
+                "status": st.get("status") if st.get("status") in PIN_STATUSES else "open",
+                "reply": str(st.get("reply") or ""),
+            })
+        ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+        capture = meta.get("capture") if isinstance(meta.get("capture"), dict) else {}
+        file = str(meta.get("file") or "")
+        rel = folder.relative_to(self.root)
+        return {
+            "id": meta["id"],
+            "label": meta["label"],
+            "n": int(meta["label"][1:]) if FEEDBACK_RE.fullmatch(str(meta["label"])) else 0,
+            "section": "feedback",
+            "created_at": meta["created_at"],
+            "t": epoch_ms(meta["created_at"]),
+            "path": str(folder),
+            "file": file,
+            "src": "/f/" + quote((rel / file).as_posix()) + "?v=" + meta["id"] if file else None,
+            "thumb": None,
+            "width": meta.get("width") or 0,
+            "height": meta.get("height") or 0,
+            "url": str(meta.get("url") or ""),
+            "title": str(meta.get("title") or ""),
+            "origin": str(meta.get("origin") or ""),
+            "port": meta.get("port"),
+            "project": str(ctx.get("project") or ""),
+            "worktree": str(ctx.get("worktree") or ""),
+            "branch": str(ctx.get("branch") or ""),
+            "toplevel": str(ctx.get("toplevel") or ""),
+            "root": str(ctx.get("root") or ""),
+            "note": str(meta.get("note") or ""),
+            "capture": str(capture.get("method") or "none"),
+            "viewport": meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {},
+            "scroll": meta.get("scroll") if isinstance(meta.get("scroll"), dict) else {},
+            "pins": pins,
+            "shapes": len(meta.get("shapes") or []),
+        }
+
+    def feedback_folder(self, ref: str, here: Path | None = None) -> Path:
+        """feedback/F<n>/ for "F3", "3", "feedback F3", "latest", or a path
+        to a batch's folder or batch.json. With `here`, "latest" is the newest
+        batch from that checkout, or the newest of all when it has none."""
+        p = Path(ref).expanduser()
+        if "/" in ref and p.name == "batch.json":
+            p = p.parent
+        if "/" in ref:
+            if (p / "batch.json").is_file():
+                return p
+            raise UserError(f"no feedback batch at {ref}")
+        key = re.sub(r"(?i)^\s*feedback\s*", "", ref).strip().upper()
+        names = sorted(self._feedback_names(), key=lambda n: int(n[1:]))
+        if is_latest(ref) and names:
+            with self.lock:
+                items = sorted((i for _, _, i in self._feedback_summaries()), key=lambda i: (i["t"], i["n"]))
+            mine = [i for i in items if here and same_checkout(i, here)]
+            if mine or items:
+                return Path((mine or items)[-1]["path"])
+        key = key if key.startswith("F") else "F" + key
+        if key in names and (self.feedback / key / "batch.json").is_file():
+            return self.feedback / key
+        have = ", ".join(names) or "none yet"
+        raise UserError(f"no feedback {ref.strip()} (current: {have})")
+
+    def set_pin(self, folder: Path, n: int, status: str | None, reply: str | None) -> dict:
+        """Record the agent's status and reply for pin n; returns its entry."""
+        meta, current = self.read_feedback(folder)
+        numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
+        if n not in numbers:
+            have = ", ".join(map(str, numbers)) or "none"
+            raise UserError(f"{meta['label']} has no pin {n} (pins: {have})")
+        with self.lock:
+            entry = dict(current["pins"].get(str(n)) or {})
+            if status:
+                entry["status"] = status
+            if reply is not None:
+                entry["reply"] = reply.strip()[:MAX_REPLY]
+            entry["updated_at"] = now_iso()
+            current["pins"][str(n)] = entry
+            write_json(folder / "status.json", current)
+            return entry
+
+    def clear_feedback(self) -> int:
+        """Move every batch to archive/<stamp>/feedback/ and start again at F1."""
+        with self.lock:
+            names = self._feedback_names()
+            for name in names:
+                try:
+                    item_id = json.loads((self.feedback / name / "batch.json").read_text())["id"]
+                    (self.thumbs / str(item_id)).unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            if names:
+                dest = self.archive / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / "feedback"
+                dest.mkdir(parents=True)
+                for name in names:
+                    shutil.move(str(self.feedback / name), str(dest / name))
+            (self.feedback / ".next").unlink(missing_ok=True)
+            self._fcache.clear()
+            return len(names)
+
     # either
 
     def delete(self, item_id: str) -> bool:
@@ -486,7 +822,12 @@ class Store:
             found = self.find(item_id)
             if not found:
                 return False
-            _, path, meta = found
+            section, path, meta = found
+            if section == "feedback":
+                shutil.rmtree(path.parent, ignore_errors=True)
+                self._fcache.pop(path.parent, None)
+                (self.thumbs / item_id).unlink(missing_ok=True)
+                return True
             (path.parent / meta["file"]).unlink(missing_ok=True)
             path.unlink(missing_ok=True)
             (self.thumbs / item_id).unlink(missing_ok=True)
@@ -544,6 +885,9 @@ def make_handler(store: Store, bind_host: str, port: int):
         server_version = "screenshot-inbox"
         sys_version = ""
 
+        # The Origin to allow on this response, set per request by _route.
+        _cors: str | None = None
+
         def log_message(self, *args):
             pass
 
@@ -568,6 +912,9 @@ def make_handler(store: Store, bind_host: str, port: int):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if self._cors:
+                self.send_header("Access-Control-Allow-Origin", self._cors)
+                self.send_header("Vary", "Origin")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             if status >= 400:
@@ -607,10 +954,37 @@ def make_handler(store: Store, bind_host: str, port: int):
         def do_DELETE(self):
             self._route("DELETE")
 
+        def do_OPTIONS(self):
+            self._route("OPTIONS")
+
+        def _cors_origin(self, path: str) -> str | None:
+            """The annotate.js overlay runs in the app, on another localhost
+            port, and calls CORS_PATHS from there. Those paths, and only they,
+            allow pages on loopback origins; other sites get no CORS grant, so
+            they still cannot add the write header."""
+            origin = self.headers.get("Origin", "")
+            return origin if path in CORS_PATHS and loopback_origin(origin) else None
+
+        def _preflight(self, path: str):
+            if not self._cors:
+                return self._error(403, "cross-origin requests are not allowed here")
+            headers = {
+                "Access-Control-Allow-Methods": "GET, POST",
+                "Access-Control-Allow-Headers": f"Content-Type, {WRITE_HEADER}",
+                "Access-Control-Max-Age": "600",
+            }
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                headers["Access-Control-Allow-Private-Network"] = "true"
+            self._send(204, b"", "text/plain", headers)
+
         def _route(self, method: str):
+            self._cors = None
             if not self._host_ok():
                 return self._error(403, "unexpected Host header")
             path = urlsplit(self.path).path
+            self._cors = self._cors_origin(path)
+            if method == "OPTIONS":
+                return self._preflight(path)
             if method != "GET" and self.headers.get(WRITE_HEADER) != "1":
                 return self._error(403, f"missing {WRITE_HEADER} header")
             try:
@@ -648,11 +1022,36 @@ def make_handler(store: Store, bind_host: str, port: int):
                 return self._json(200, data, {"ETag": etag, "Cache-Control": "no-cache"})
             if path == "/api/ping":
                 return self._json(200, {"app": "screenshot-inbox"})
+            if path == "/annotate.js":
+                return self._annotate_js()
+            if path == "/api/feedback/status":
+                return self._feedback_status()
             if path.startswith("/f/"):
                 return self._file(unquote(path[3:]))
             if path.startswith("/t/"):
                 return self._thumb(path[3:])
             raise _HTTPError(404, "not found")
+
+        def _annotate_js(self):
+            try:
+                st = ANNOTATE_JS.stat()
+            except OSError:
+                raise _HTTPError(404, f"{ANNOTATE_JS} is missing")
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            self._send(200, ANNOTATE_JS.read_bytes(), "text/javascript; charset=utf-8", {"ETag": etag, "Cache-Control": "no-cache"})
+
+        def _feedback_status(self):
+            """The batches this page's origin sent, newest first, with the
+            agent's status and reply per pin, for the overlay to show."""
+            origin = self.headers.get("Origin") or ""
+            items = [i for i in store.snapshot()[0]["feedback"] if i["origin"] == origin][:20]
+            keep = ("label", "id", "created_at", "url", "pins")
+            self._json(200, {"batches": [{k: i[k] for k in keep} for i in items]})
 
         def _file(self, rel: str):
             root = store.root.resolve()
@@ -683,6 +1082,15 @@ def make_handler(store: Store, bind_host: str, port: int):
                     shutil.copyfileobj(f, self.wfile, 256 * 1024)
 
         def _post(self, path: str):
+            if path == "/api/feedback":
+                try:
+                    batch = json.loads(self._body(MAX_FEEDBACK), parse_constant=lambda c: None)
+                except ValueError:
+                    raise _HTTPError(400, "expected a JSON body")
+                item = store.add_feedback(batch, self.headers.get("Origin") or "")
+                return self._json(201, {**item, "prompt": feedback_prompt(item)})
+            if path == "/api/feedback/clear":
+                return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
                 note = unquote(self.headers.get("X-Note", ""))
                 return self._json(201, store.add_inbox(self._body(MAX_IMAGE), note))
@@ -870,6 +1278,293 @@ def cmd_list(args) -> None:
         print(f"{ago(now - i['t'] / 1000):<9} {i['kind'].upper():<4}  {where}  {i['title']}\n          {i['path']}")
 
 
+# ---------------------------------------------------------------- feedback
+
+
+def feedback_prompt(item: dict) -> str:
+    """What the overlay and the page copy for the user to paste to the agent."""
+    return f"Use the screenshot-inbox skill and address feedback {item['label']} ({item['path']})"
+
+
+def browser_name(ua: str) -> str:
+    """'Chrome 131 on macOS' from a user agent string, or ''."""
+    name = ""
+    for pattern, label in (
+        (r"Edg/(\d+)", "Edge"),
+        (r"Firefox/(\d+)", "Firefox"),
+        (r"(?:Chrome|CriOS)/(\d+)", "Chrome"),
+        (r"Version/(\d+)[\d.]* .*Safari/", "Safari"),
+    ):
+        m = re.search(pattern, ua)
+        if m:
+            name = f"{label} {m[1]}"
+            break
+    for pattern, label in (
+        (r"iPhone|iPad", "iOS"),
+        (r"Android", "Android"),
+        (r"Mac OS X", "macOS"),
+        (r"Windows", "Windows"),
+        (r"Linux", "Linux"),
+    ):
+        if re.search(pattern, ua):
+            return f"{name} on {label}" if name else label
+    return name
+
+
+def _num(value) -> str:
+    """1.0 -> "1", 12.345 -> "12.3"."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "?"
+    return f"{value:.1f}".rstrip("0").rstrip(".") if isinstance(value, float) else str(value)
+
+
+def _rect_text(rect) -> str:
+    if not isinstance(rect, dict):
+        return ""
+    return f"{_num(rect.get('width'))}×{_num(rect.get('height'))} at ({_num(rect.get('x'))}, {_num(rect.get('y'))})"
+
+
+def _quote(text: str) -> list[str]:
+    return [f"> {line}" if line else ">" for line in text.strip().splitlines()] or ["> (no note)"]
+
+
+def _source_line(source, what: str) -> str:
+    """One location as a Markdown list item, saying what is at it and how the
+    overlay found it."""
+    text = source_text(source)
+    if not text:
+        return ""
+    via = {
+        "data-src": "data-src",
+        "react-debugSource": "React debug info",
+        "react-debugStack": "React debug stack, source-mapped",
+    }.get(str(source.get("via") or ""), str(source.get("via") or "unknown"))
+    note = f"{what}, from {via}" if what else f"from {via}"
+    if source.get("approx"):
+        note += "; the line may be off"
+    return f"`{text}` ({note})"
+
+
+def _source_what(source) -> str:
+    kind, of = source.get("target"), str(source.get("of") or "")
+    of = f"`{of}`" if of else ""
+    if kind == "element":
+        return f"the {of or 'element'} itself"
+    if kind == "ancestor":
+        return f"its nearest stamped ancestor {of}".rstrip()
+    if kind == "component":
+        return f"where {of or 'its component'} is used"
+    return ""
+
+
+def _styles_text(styles) -> str:
+    if not isinstance(styles, dict):
+        return ""
+    return "; ".join(f"{k} {v}" for k, v in styles.items() if isinstance(v, (str, int, float)) and str(v) != "")
+
+
+def _shape_text(shape: dict) -> str:
+    kind = shape.get("type")
+    if kind == "box":
+        return f"a box {_rect_text(shape)}"
+    if kind == "arrow":
+        return f"an arrow from ({_num(shape.get('x1'))}, {_num(shape.get('y1'))}) to ({_num(shape.get('x2'))}, {_num(shape.get('y2'))})"
+    if kind == "pen":
+        return f"a freehand mark over {_rect_text(shape.get('bounds'))}"
+    return f"a {kind or 'shape'}"
+
+
+def _relation_text(shape: dict) -> str:
+    return {"encloses": "around it", "points-at": "pointing at it", "near": "next to it"}.get(
+        str(shape.get("relation") or ""), "next to it"
+    )
+
+
+def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None = None) -> str:
+    """The batch as Markdown for an agent: where it came from, then one
+    section per pin with what it needs to find the code."""
+    label = meta.get("label", folder.name)
+    states = status.get("pins", {})
+    out = [f"# Feedback {label}", ""]
+    url, title = str(meta.get("url") or ""), str(meta.get("title") or "")
+    out.append(f"- Page: {url or '(unknown)'}" + (f" (“{title}”)" if title else ""))
+    ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+    if ctx.get("project"):
+        where = ctx["project"] + (f" › {ctx['worktree']}" if ctx.get("worktree") else "")
+        branch = f", branch {ctx['branch']}" if ctx.get("branch") else ""
+        out.append(f"- Project: {where}{branch}; Vite root `{ctx.get('root', '')}`; file paths below are relative to it")
+    elif ctx.get("root"):
+        out.append(f"- Vite root: `{ctx['root']}`; file paths below are relative to it")
+    else:
+        out.append("- Source paths: from the page without the Vite plugin; paths are as the dev server serves them (e.g. src/…)")
+    home, now_top = batch_home(ctx), str((here or {}).get("toplevel") or "")
+    if home and now_top and same_checkout(ctx, Path(now_top).resolve()) is False:
+        out.append(
+            f"- Heads up: this came from the app served from `{home}`, but you are in `{now_top}`. "
+            f"The source paths below are files in `{home}`: edit them there, or ask the user before making the change in this checkout"
+        )
+    vp = meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {}
+    scroll = meta.get("scroll") if isinstance(meta.get("scroll"), dict) else {}
+    if vp:
+        line = f"- Viewport: {_num(vp.get('width'))}×{_num(vp.get('height'))} CSS px"
+        if meta.get("dpr"):
+            line += f" at {_num(meta['dpr'])}x"
+        if scroll:
+            line += f", scrolled to ({_num(scroll.get('x'))}, {_num(scroll.get('y'))})"
+        out.append(line)
+    try:
+        sent = datetime.fromisoformat(str(meta["created_at"]).replace("Z", "+00:00"))
+        when = sent.astimezone().strftime("%Y-%m-%d %H:%M") + f" ({ago(time.time() - sent.timestamp())})"
+    except (KeyError, ValueError):
+        when = "?"
+    browser = browser_name(str(meta.get("user_agent") or ""))
+    out.append(f"- Sent: {when}" + (f" from {browser}" if browser else ""))
+    capture = meta.get("capture") if isinstance(meta.get("capture"), dict) else {}
+    method = {
+        "display-media": "a real capture of the browser tab (getDisplayMedia)",
+        "modern-screenshot": "rendered from the DOM with modern-screenshot, so fonts and effects may differ slightly",
+        "html2canvas": "rendered from the DOM with html2canvas, so it may differ from the real page",
+    }.get(str(capture.get("method") or ""))
+    if meta.get("file") and method:
+        size = f"{meta.get('width')}×{meta.get('height')} px, " if meta.get("width") else ""
+        out.append(f"- Screenshot: {folder / meta['file']} ({size}{method}; the viewport with the numbered pins and drawings on it)")
+    elif meta.get("file"):
+        out.append(f"- Screenshot: {folder / meta['file']}")
+    else:
+        why = f": {capture['error']}" if capture.get("error") else ""
+        out.append(f"- Screenshot: none{why}")
+    if meta.get("note"):
+        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
+
+    shapes = [s for s in meta.get("shapes") or [] if isinstance(s, dict)]
+    pins = [p for p in meta.get("pins") or [] if isinstance(p, dict)]
+    open_pins = 0
+    for i, pin in enumerate(pins):
+        n = pin_number(pin, i)
+        st = states.get(str(n)) if isinstance(states.get(str(n)), dict) else {}
+        state = st.get("status") if st.get("status") in PIN_STATUSES else "open"
+        open_pins += state != "done"
+        out += ["", f"## Pin {n} · {state}", "", *_quote(str(pin.get("note") or "")), ""]
+        if st.get("reply"):
+            out.append(f"- Your reply: {st['reply']}")
+        source = pin.get("source") if isinstance(pin.get("source"), dict) else {}
+        line = _source_line(source, _source_what(source))
+        out.append(f"- Source: {line}" if line else "- Source: not found (no data-src and no React debug info); use the selector and HTML")
+        for extra in pin.get("also") or []:
+            if isinstance(extra, dict) and source_text(extra):
+                out.append(f"- Also: {_source_line(extra, _source_what(extra))}")
+        comps = [str(c) for c in pin.get("components") or [] if c]
+        if comps:
+            out.append("- Components: " + " ‹ ".join(comps))
+        tag = str(pin.get("tag") or "")
+        text = " ".join(str(pin.get("text") or "").split())
+        element = f"`<{tag}>`" if tag else "element"
+        if text:
+            element += f" “{text[:80]}{'…' if len(text) > 80 else ''}”"
+        if pin.get("selector"):
+            element += f", selector `{pin['selector']}`"
+        out.append(f"- Element: {element}")
+        if pin.get("rect"):
+            out.append(f"- Box: {_rect_text(pin['rect'])} in page CSS px")
+        styles = _styles_text(pin.get("styles"))
+        if styles:
+            out.append(f"- Styles: {styles}")
+        drawn = [f"{_shape_text(s)}, {_relation_text(s)}" for s in shapes if s.get("pin") == n]
+        if drawn:
+            out.append("- Drawn: " + "; ".join(drawn))
+        if pin.get("html"):
+            out += ["- HTML:", "", "  ```html", *("  " + l for l in str(pin["html"]).splitlines()), "  ```"]
+
+    pinned = {pin_number(p, i) for i, p in enumerate(pins)}
+    loose = [s for s in shapes if s.get("pin") not in pinned]
+    if loose:
+        out += ["", "## Drawings without a pin", ""]
+        for s in loose:
+            line = f"- {_shape_text(s)}"
+            target = s.get("target") if isinstance(s.get("target"), dict) else {}
+            if target:
+                bits = [f"`<{target['tag']}>`" if target.get("tag") else "", f"selector `{target['selector']}`" if target.get("selector") else ""]
+                src = source_text(target.get("source"))
+                if src:
+                    bits.append(f"source `{src}`")
+                line += ", over " + ", ".join(b for b in bits if b)
+            out.append(line)
+
+    out += ["", "---", ""]
+    if not pins:
+        out.append("No pins in this batch; the drawings and note above are the feedback.")
+    elif open_pins:
+        out.append(
+            f"For each pin that is not done: open its Source, make the change, then record it with "
+            f"`screenshot-inbox feedback {label} --pin N --status done --reply \"what you changed\"` "
+            f"(or `--status question --reply \"your question\"`). The user sees the replies next to the pins in the page."
+        )
+    else:
+        out.append("Every pin is done.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_feedback(args) -> None:
+    store = Store(data_dir())
+    here = checkout_of(Path.cwd())
+    if args.target.lower() == "list":
+        with store.lock:
+            items = sorted((i for _, _, i in store._feedback_summaries()), key=lambda i: (i["t"], i["n"]), reverse=True)
+        for i in items:
+            i["here"] = same_checkout(i, here) is True
+        total = len(items)
+        if args.here:
+            items = [i for i in items if i["here"]]
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not total:
+            print("No feedback yet. Press Alt+A in an app with annotate.js, pin something and press Send.")
+            return
+        if not items:
+            print(f"No feedback from this checkout ({here}); `feedback list` shows all {total}.")
+            return
+        now = time.time()
+        for i in items:
+            pins = len(i["pins"])
+            left = sum(p["status"] != "done" for p in i["pins"])
+            count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {left} open" if pins and left else ", done" if pins else "")
+            page = re.sub(r"^https?://", "", i["url"])
+            where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
+            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<16} {page}" + (f"  ({where})" if where else ""))
+        return
+    if args.here:
+        raise UserError("--here only goes with `feedback list`")
+    folder = store.feedback_folder(args.target, here)
+    if is_latest(args.target):
+        meta, _ = store.read_feedback(folder)
+        ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+        if same_checkout(ctx, here) is False:
+            where = (ctx.get("project") or "") + (f" › {ctx['worktree']}" if ctx.get("worktree") else "")
+            print(
+                f"note: no feedback from this checkout ({here}); {folder.name} is the newest from anywhere"
+                + (f", from {where}" if where else ""),
+                file=sys.stderr,
+            )
+    if args.pin is not None or args.status or args.reply is not None:
+        if args.pin is None:
+            raise UserError("--status and --reply need --pin N")
+        if not args.status and args.reply is None:
+            raise UserError("--pin needs --status and/or --reply")
+        entry = store.set_pin(folder, args.pin, args.status, args.reply)
+        print(f"{folder.name} pin {args.pin}: {entry.get('status', 'open')}" + (f" — {entry['reply']}" if entry.get("reply") else ""))
+        return
+    try:
+        meta, status = store.read_feedback(folder)
+    except (OSError, ValueError) as e:
+        raise UserError(f"cannot read {folder / 'batch.json'}: {e}") from e
+    if args.json:
+        print(json.dumps({**meta, "status": status, "path": str(folder)}, indent=2, ensure_ascii=False))
+        return
+    # To warn when the batch came from another checkout than the one we are in.
+    print(feedback_markdown(folder, meta, status, {"toplevel": str(here)}), end="")
+
+
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
@@ -915,6 +1610,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("path", help="print the file of inbox screenshots, e.g. C or latest")
     p.add_argument("labels", nargs="+", metavar="LABEL")
     p.set_defaults(func=cmd_path)
+
+    p = sub.add_parser("feedback", help="print feedback sent from the browser overlay, e.g. F3, latest or list")
+    p.add_argument("target", nargs="?", default="latest", metavar="F3|latest|list|PATH")
+    p.add_argument("--pin", type=int, metavar="N", help="the pin to update")
+    p.add_argument("--status", choices=PIN_STATUSES, help="mark the pin open, done or question")
+    p.add_argument("--reply", help="what you did, or your question; the user sees it next to the pin")
+    p.add_argument("--json", action="store_true", help="print the stored batch as JSON")
+    p.add_argument("--here", action="store_true", help="with list: only batches from the checkout you are in")
+    p.set_defaults(func=cmd_feedback)
 
     p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")
@@ -1145,6 +1849,28 @@ body.keys .card.sel{border-color:rgba(97,175,239,.8);box-shadow:0 0 0 3px var(--
 .inbox-tip{display:none;margin:4px 0 0;text-align:center;color:var(--faint)}
 .is-empty .inbox-tip{display:block}
 
+/* feedback from the annotate.js overlay */
+.fcard .cimg{position:relative}
+span.wpill{cursor:default}
+span.wpill:hover{background:hsl(var(--h) 38% 52% / .17)}
+.whead .wbranch{color:var(--faint);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.cimg .noshot{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint);font-size:12px}
+.fnote{flex:1;min-width:0;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fpage{display:flex;align-items:center;gap:8px;height:30px;margin-top:-10px;padding:0 14px;color:var(--faint);font-size:12px;min-width:0}
+.furl{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fst{flex:none;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fst .done{color:var(--live)}
+.fst .question{color:var(--mock)}
+.fpins{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.fpins li{display:grid;grid-template-columns:26px 1fr;gap:2px 10px}
+.fpins .n{grid-row:span 3;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:var(--danger);color:#fff;font:700 11px/1 var(--font)}
+.fpins .n.done{background:var(--live)}
+.fpins .n.question{background:var(--mock)}
+.fpins .pnote{color:var(--text);white-space:pre-wrap}
+.fpins .psrc{font:12px var(--mono);color:var(--faint);overflow-wrap:anywhere}
+.fpins .preply{color:var(--dim)}
+.vnone{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint)}
+
 /* zoom view */
 .viewer{position:fixed;inset:0;z-index:20;display:grid;grid-template-rows:minmax(0,1fr) auto;background:var(--scrim);backdrop-filter:blur(8px);transition:opacity .14s var(--ease),visibility 0s}
 .viewer.off{opacity:0;visibility:hidden;pointer-events:none;transition:opacity .14s var(--ease),visibility 0s .14s}
@@ -1203,7 +1929,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 .drop{position:fixed;inset:10px;z-index:30;display:grid;place-items:center;border:2px dashed var(--accent);border-radius:18px;background:var(--scrim);color:var(--text);font-size:15px;font-weight:600;opacity:0;visibility:hidden;transition:opacity .12s,visibility 0s .12s;pointer-events:none}
 .drop.show{opacity:1;visibility:visible;transition:opacity .12s,visibility 0s}
 .help{position:fixed;inset:0;z-index:35;display:grid;place-items:center;background:var(--scrim2);backdrop-filter:blur(4px)}
-.help-card{width:min(940px,calc(100vw - 32px));padding:22px 24px 18px;border-radius:14px;background:var(--bg2);border:1px solid var(--line2);box-shadow:var(--shadow);display:grid;grid-template-columns:repeat(3,1fr);gap:4px 32px}
+.help-card{width:min(1180px,calc(100vw - 32px));padding:22px 24px 18px;border-radius:14px;background:var(--bg2);border:1px solid var(--line2);box-shadow:var(--shadow);display:grid;grid-template-columns:repeat(4,1fr);gap:4px 32px}
 .help-card h3{margin:0 0 8px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
 .help-col{display:grid;align-content:start;gap:7px}
 .help-row{display:flex;align-items:center;gap:10px;color:var(--dim)}
@@ -1212,10 +1938,10 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 @media (max-width:1100px){.times button{padding:0 7px}.search{flex-basis:180px}}
-@media (max-width:1100px){.summary{display:none}}
+@media (max-width:1100px){.summary{display:none}.help-card{grid-template-columns:repeat(2,1fr)}}
 @media (max-width:640px){
   .bar{gap:6px;padding:0 8px}
-  .tabs .lg,#live-t{display:none}
+  .tabs .lg,.tools .lg,#live-t{display:none}
   .bar2{flex-wrap:wrap;height:auto;gap:8px;padding:10px 16px 0}
   .bar2 .search{flex:1 1 100%;width:auto}
   .bar3{gap:10px;height:56px;padding:0 16px}
@@ -1239,11 +1965,15 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <nav class="seg tabs" role="tablist">
       <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox<span class="count" id="c-inbox"></span></button>
       <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span><span class="count" id="c-agent"></span></button>
+      <button role="tab" data-tab="feedback" aria-selected="false">Feedback<span class="count" id="c-feedback"></span></button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
       <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-      <span id="clear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="clear">Clear inbox</button></span>
+      <span id="clear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="clear">Clear<span class="lg"> inbox</span></button></span>
+    </div>
+    <div class="tools" id="t-feedback" hidden>
+      <span id="fclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button></span>
     </div>
     <span class="live" id="live"><i></i><span id="live-t">live</span></span>
     <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
@@ -1276,10 +2006,14 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <div class="grid" id="grid"></div>
     <p class="inbox-tip">Screenshots are named A, B, C… so you can tell an agent “see screenshot B”.</p>
   </section>
+  <section class="view off" id="v-feedback">
+    <div id="fgrid"></div>
+    <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
+  </section>
 </main>
 <div class="viewer off" id="viewer">
   <div class="stage" id="vstage">
-    <div class="frame" id="vframe"><img class="ph" id="vph" alt=""><img id="vimg" alt=""></div>
+    <div class="frame" id="vframe"><img class="ph" id="vph" alt=""><img id="vimg" alt=""><span class="vnone" id="vnone" hidden>No screenshot</span></div>
     <div class="descx" id="descx"></div>
   </div>
   <div class="vcap" id="vcap"></div>
@@ -1293,13 +2027,14 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 <script>window.__SI__ = null/*__BOOT__*/;</script>
 <script>
 'use strict';
-const BOOT = window.__SI__ || {items: {inbox: [], agent: []}, etag: null, root: ''};
+const BOOT = window.__SI__ || {items: {inbox: [], agent: [], feedback: []}, etag: null, root: ''};
 const $ = id => document.getElementById(id);
 const W = {'X-Screenshot-Inbox': '1'};
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
+const TABS = ['agent', 'inbox', 'feedback'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -1308,8 +2043,8 @@ const saved = {
 };
 
 const S = {
-  tab: saved.get('tab', 'agent') === 'inbox' ? 'inbox' : 'agent',
-  data: {inbox: [], agent: []},
+  tab: ['inbox', 'feedback'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
+  data: {inbox: [], agent: [], feedback: []},
   etag: BOOT.etag,
   time: TIMES.some(t => t[0] === saved.get('time')) ? saved.get('time') : 'today',
   project: saved.get('project', '') || '',
@@ -1322,19 +2057,23 @@ const S = {
   open: new Set(), // worktree sections showing everything, not just two rows
   sel: null,       // selected agent screenshot in the grid
   inSel: null,     // selected inbox screenshot
-  viewer: null,    // the zoom view: {tab: 'agent' | 'inbox', id}
+  fSel: null,      // selected feedback batch
+  fList: [],       // feedback in the order shown: grouped by worktree, newest first
+  viewer: null,    // the zoom view: {tab: 'agent' | 'inbox' | 'feedback', id}
   fit: true,
   expanded: false,
   fresh: new Set(),
   uploading: 0,
   clearing: false,
+  fClearing: false,
 };
 
 const E = {
   tabs: [...document.querySelectorAll('.tabs button')],
   live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
   search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
-  cInbox: $('c-inbox'), cAgent: $('c-agent'),
+  cInbox: $('c-inbox'), cAgent: $('c-agent'), cFeedback: $('c-feedback'),
+  tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
   vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
   grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
   file: $('file'), clearWrap: $('clear-wrap'),
@@ -1489,7 +2228,7 @@ function preloadAround(list, i) {
 const thumbQ = [], thumbWanted = new Set();
 let thumbBusy = 0;
 function wantThumb(it) {
-  if (!it || it.thumb || it.pending || thumbWanted.has(it.id)) return;
+  if (!it || it.thumb || it.pending || !it.src || thumbWanted.has(it.id)) return;
   thumbWanted.add(it.id); thumbQ.push(it); pumpThumbs();
 }
 function pumpThumbs() {
@@ -1519,6 +2258,7 @@ async function makeThumb(it, blob) {
   it.thumb = '/t/' + it.id;
   const a = acards.get(it.id); if (a) setCardImage(a, it);
   const c2 = cardNodes.get(it.id); if (c2) fillCard(c2, it);
+  const c3 = fNodes.get(it.id); if (c3) fillFCard(c3, it);
 }
 let warmTimer = 0;
 function warmThumbs(list, i) {
@@ -1542,13 +2282,15 @@ function prep(data) {
     it.hay = [it.title, it.description, it.file, it.source_name, it.project, it.worktree, it.branch, (it.tags || []).join(' '), it.kind, it.agent, it.url, it.ref].join(' ').toLowerCase();
   }
   for (const it of data.inbox) { it.w = it.width || 0; it.h = it.height || 0; }
+  data.feedback = data.feedback || [];
+  for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || ''); }
   return data;
 }
 
 function apply(data, fromPoll) {
   prep(data);
   const known = new Set(S.data.agent.map(i => i.id));
-  for (const it of [...data.agent, ...data.inbox]) {
+  for (const it of [...data.agent, ...data.inbox, ...data.feedback]) {
     const old = byId.get(it.id);
     if (old && old.w && (!it.w || !it.h)) { it.w = old.w; it.h = old.h; }
   }
@@ -1557,12 +2299,13 @@ function apply(data, fromPoll) {
   const v = S.viewer;
   const follow = v && v.tab === 'agent' && viewList()[0] && viewList()[0].id === v.id;
   S.data = data;
-  byId = new Map([...data.agent, ...data.inbox].map(i => [i.id, i]));
+  byId = new Map([...data.agent, ...data.inbox, ...data.feedback].map(i => [i.id, i]));
   if (fromPoll) for (const it of data.agent) if (!known.has(it.id)) S.fresh.add(it.id);
   counts();
   buildFilters();
   refreshAgent();
   renderInbox();
+  renderFeedback();
   if (v) {
     const list = viewList();
     if (follow && list[0]) v.id = list[0].id;
@@ -1573,6 +2316,7 @@ function apply(data, fromPoll) {
 function counts() {
   E.cInbox.textContent = S.data.inbox.length || '';
   E.cAgent.textContent = S.data.agent.length || '';
+  E.cFeedback.textContent = S.data.feedback.length || '';
 }
 
 let polling = false, online = true, lastOk = Date.now();
@@ -1819,8 +2563,8 @@ function markACard(scroll) {
 }
 
 // The card next to `current` on screen, across sections.
-function spatial(container, current, dir) {
-  const nodes = [...container.querySelectorAll('.acard')];
+function spatial(container, current, dir, cards = '.acard') {
+  const nodes = [...container.querySelectorAll(cards)];
   if (!nodes.length) return null;
   if (!current || !current.isConnected) return nodes[0];
   if (dir === 'left' || dir === 'right') return nodes[nodes.indexOf(current) + (dir === 'right' ? 1 : -1)] || null;
@@ -2095,7 +2839,7 @@ function startClear() {
 }
 function endClear() {
   S.clearing = false; clearTimeout(startClear.t);
-  E.clearWrap.innerHTML = '<button class="btn" id="clear">Clear inbox</button>';
+  E.clearWrap.innerHTML = '<button class="btn" id="clear">Clear<span class="lg"> inbox</span></button>';
   $('clear').onclick = startClear;
 }
 async function doClear() {
@@ -2108,12 +2852,151 @@ async function doClear() {
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
 
+/* ------------------------------------------------------- feedback grid */
+
+const fNodes = new Map();
+const PIN_MARK = {done: '✓', question: '?'};
+function pinCounts(it) {
+  const n = k => it.pins.filter(p => p.status === k).length;
+  return {done: n('done'), question: n('question'), open: n('open')};
+}
+function statusHtml(it) {
+  if (!it.pins.length) return `${it.shapes} drawing${it.shapes === 1 ? '' : 's'}`;
+  const c = pinCounts(it), bits = [];
+  if (c.done) bits.push(`<span class="done">${c.done} ✓</span>`);
+  if (c.question) bits.push(`<span class="question">${c.question} ?</span>`);
+  if (c.open) bits.push(`${c.open} open`);
+  return bits.join(' · ');
+}
+const pageOf = it => (it.url || it.origin || '').replace(/^https?:\/\//, '');
+function fSummary(it) {
+  const n = it.pins.length, first = it.note || (it.pins.find(p => p.note) || {}).note || '';
+  return (n ? `${n} pin${n === 1 ? '' : 's'}` : 'no pins') + (first ? ' — ' + first : '');
+}
+function fillFCard(n, it) {
+  n.querySelector('.lbl').textContent = it.label;
+  n.querySelector('.fnote').textContent = fSummary(it);
+  n.querySelector('.fst').innerHTML = statusHtml(it);
+  const url = n.querySelector('.furl');
+  url.textContent = pageOf(it);
+  url.title = it.url;
+  const tm = n.querySelector('.ctime');
+  tm.textContent = ago(it.t); tm.dataset.t = it.t; tm.title = full(it.t);
+  const img = n.querySelector('img'), s = it.thumb || it.src || '';
+  img.hidden = !s; n.querySelector('.noshot').hidden = !!s;
+  if (s && img.getAttribute('src') !== s) img.src = s;
+}
+function fCardNode(it) {
+  let n = fNodes.get(it.id);
+  if (!n) {
+    n = document.createElement('div');
+    n.className = 'card fcard';
+    n.dataset.id = it.id;
+    n.innerHTML = '<div class="cimg"><img alt="" decoding="async" draggable="false"><span class="noshot">No screenshot</span></div><div class="cfoot"><span class="lbl"></span><span class="fnote"></span><span class="ctime"></span></div><div class="fpage"><span class="furl"></span><span class="fst"></span></div><button class="chint" tabindex="-1">Copy prompt</button>';
+    fNodes.set(it.id, n);
+    io.observe(n);
+  }
+  fillFCard(n, it);
+  return n;
+}
+// "repo / worktree" for a batch, whatever the agent tab is filtered to.
+const fWhere = it => it.project ? it.project + (it.worktree ? ' / ' + it.worktree : '') : 'No git checkout';
+const fHome = it => it.toplevel || it.root || '';
+const fPillHtml = it => `<span class="wpill" style="--h:${hue(it.key)}" title="${esc(fHome(it))}">${esc(fWhere(it))}</span>`;
+// One section per worktree, the one with the newest batch first.
+function fSection(items) {
+  const first = items[0], n = document.createElement('section');
+  const open = items.reduce((k, it) => k + it.pins.filter(p => p.status !== 'done').length, 0);
+  n.className = 'wsec'; n.dataset.key = first.key;
+  n.innerHTML = `<header class="whead">${fPillHtml(first)}`
+    + (first.branch && first.branch !== first.worktree ? `<span class="wbranch">${esc(first.branch)}</span>` : '')
+    + `<span class="wcount">${items.length} batch${items.length === 1 ? '' : 'es'}${open ? ` · ${open} open pin${open === 1 ? '' : 's'}` : ''}</span>`
+    + `<span class="wwhen">latest <span data-t="${first.t}">${ago(first.t)}</span></span></header><div class="grid"></div>`;
+  n.querySelector('.grid').replaceChildren(...items.map(fCardNode));
+  return n;
+}
+function renderFeedback() {
+  const groups = new Map();
+  for (const it of S.data.feedback) {
+    if (!groups.has(it.key)) groups.set(it.key, []);
+    groups.get(it.key).push(it);
+  }
+  S.fList = [...groups.values()].flat();
+  const items = S.fList;
+  E.fgrid.replaceChildren(...[...groups.values()].map(fSection));
+  for (const [id, n] of fNodes) if (!items.some(i => i.id === id)) { io.unobserve(n); fNodes.delete(id); }
+  E.vFeedback.classList.toggle('is-empty', !items.length);
+  if (!items.some(i => i.id === S.fSel)) S.fSel = items[0] ? items[0].id : null;
+  selFCard = null;
+  markFCard();
+  E.fClearWrap.style.visibility = items.length ? '' : 'hidden';
+}
+let selFCard = null;
+function markFCard(scroll) {
+  const n = S.fSel ? fNodes.get(S.fSel) : null;
+  if (selFCard !== n) { selFCard && selFCard.classList.remove('sel'); n && n.classList.add('sel'); selFCard = n; }
+  if (n && scroll) reveal(E.vFeedback, n, inFirstRow(n) ? n.closest('.wsec') : n);
+}
+const fItem = id => S.data.feedback.find(i => i.id === id);
+function moveFeedback(dir) {
+  const n = spatial(E.fgrid, fNodes.get(S.fSel), dir, '.fcard');
+  if (n) { S.fSel = n.dataset.id; markFCard(true); }
+}
+// The same line the overlay copies after Send.
+const fPrompt = it => `Use the screenshot-inbox skill and address feedback ${it.label} (${it.path})`;
+async function copyFPrompt(it) {
+  if (!it) return;
+  const ok = await copyText(fPrompt(it));
+  toast(ok ? `Copied the prompt for feedback ${it.label}` : 'Could not copy');
+  const n = fNodes.get(it.id);
+  if (n && ok) { n.classList.remove('copied'); void n.offsetWidth; n.classList.add('copied'); }
+}
+async function deleteFeedback(it) {
+  if (!it) return;
+  if (!await ask(`Delete feedback ${it.label}?`, 'Delete')) return;
+  try {
+    await api('DELETE', '/api/item/' + it.id);
+    const i = S.fList.indexOf(it), rest = S.fList.filter(x => x !== it);
+    S.data.feedback = S.data.feedback.filter(x => x !== it);
+    byId.delete(it.id);
+    const next = rest[Math.min(i, rest.length - 1)];
+    S.fSel = next ? next.id : null;
+    counts(); renderFeedback();
+    if (S.viewer && S.viewer.tab === 'feedback') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
+    toast(`Deleted ${it.label}`);
+  } catch (e) { toast('Could not delete: ' + e.message); }
+}
+function startFClear() {
+  const n = S.data.feedback.length;
+  if (!n) return;
+  S.fClearing = true;
+  E.fClearWrap.innerHTML = `<span class="q">Clear ${n} batch${n > 1 ? 'es' : ''}? Labels restart at F1.</span><button class="btn danger" id="fclear-yes">Clear</button><button class="btn" id="fclear-no">Cancel</button>`;
+  $('fclear-yes').onclick = doFClear;
+  $('fclear-no').onclick = endFClear;
+  clearTimeout(startFClear.t); startFClear.t = setTimeout(endFClear, 8000);
+}
+function endFClear() {
+  S.fClearing = false; clearTimeout(startFClear.t);
+  E.fClearWrap.innerHTML = '<button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button>';
+  $('fclear').onclick = startFClear;
+}
+async function doFClear() {
+  endFClear();
+  try {
+    const r = await api('POST', '/api/feedback/clear');
+    S.data.feedback = [];
+    counts(); renderFeedback();
+    toast(`Cleared ${r.cleared} — next batch is F1`);
+  } catch (e) { toast('Could not clear: ' + e.message); }
+}
+
 /* ----------------------------------------------------------- zoom view */
 
 // Previous / next stay inside the worktree the zoom view is showing.
 function viewList() {
   const v = S.viewer; if (!v) return [];
   if (v.tab === 'inbox') return S.data.inbox.filter(i => !i.pending);
+  if (v.tab === 'feedback') return S.fList;
   const it = byId.get(v.id), g = it && S.groupOf.get(it.key);
   return g ? g.items : [];
 }
@@ -2122,7 +3005,7 @@ function openViewer(tab, id) {
   S.viewer = {tab, id};
   S.fit = true;
   setExpanded(false);
-  E.viewer.classList.toggle('agent', tab === 'agent');
+  E.viewer.classList.toggle('agent', tab !== 'inbox');
   E.viewer.classList.remove('off');
   renderViewer();
 }
@@ -2132,6 +3015,7 @@ function closeViewer() {
   setExpanded(false);
   E.viewer.classList.add('off');
   if (v.tab === 'agent') { S.sel = v.id; markACard(true); if (S.tab === 'agent') history.replaceState(null, '', '#a'); }
+  else if (v.tab === 'feedback') { S.fSel = v.id; markFCard(true); }
   else { S.inSel = v.id; markCard(true); }
 }
 
@@ -2149,6 +3033,27 @@ function agentCaption(it, i, n) {
 function inboxCaption(it, i, n) {
   return `<div class="cap-row"><span class="lbl">${esc(it.label)}</span><span class="vnote">${esc(it.note || '')}</span><span class="spacer"></span>`
     + `<span class="vpath">${esc(it.path || '')}</span><span class="when" data-t="${it.t}">${ago(it.t)}</span><span class="pos">${i + 1} / ${n}</span></div>`;
+}
+function feedbackCaption(it, i, n) {
+  const pins = it.pins.map(p => `${p.n}${PIN_MARK[p.status] || ''} ${p.note || '(no note)'}`).join('  ·  ');
+  return `<div class="cap-row"><span class="lbl">${esc(it.label)}</span><span class="title">${esc(it.title || pageOf(it))}</span>`
+    + fPillHtml(it)
+    + `<span class="fst">${statusHtml(it)}</span><span class="spacer"></span>`
+    + `<span class="when" data-t="${it.t}">${ago(it.t)}</span><span class="pos">${i + 1} / ${n}</span></div>`
+    + `<div class="desc more" data-act="details">${esc(it.note ? it.note + '  ·  ' + pins : pins || 'Drawings only')}</div>`
+    + `<div class="meta"><a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.url)}</a><span>${esc(captureWords(it))}</span></div>`;
+}
+const captureWords = it => ({'display-media': 'tab capture', 'modern-screenshot': 'page render (modern-screenshot)', html2canvas: 'page render (html2canvas)'})[it.capture] || 'no screenshot';
+function feedbackDetails(it) {
+  const pins = it.pins.map(p => `<li><span class="n ${p.status}">${p.n}</span><span class="pnote">${esc(p.note || '(no note)')}</span>`
+    + `<span class="psrc">${esc(p.source || p.selector || '')}</span>`
+    + `<span class="preply">${p.reply ? '↳ ' + esc(p.reply) : p.status === 'open' ? '' : esc(p.status)}</span></li>`).join('');
+  return `<h3>Feedback ${esc(it.label)} · ${esc(it.title || pageOf(it))}</h3>${it.note ? `<p>${esc(it.note)}</p>` : ''}`
+    + (pins ? `<ol class="fpins">${pins}</ol>` : `<p>No pins; ${it.shapes} drawing${it.shapes === 1 ? '' : 's'}.</p>`)
+    + `<p></p><dl><dt>Page</dt><dd>${esc(it.url)}</dd>${it.project ? `<dt>Where</dt><dd>${esc(fWhere(it))}</dd>` : ''}`
+    + (it.branch ? `<dt>Branch</dt><dd class="mono">${esc(it.branch)}</dd>` : '')
+    + (fHome(it) ? `<dt>Checkout</dt><dd class="mono">${esc(fHome(it))}</dd>` : '')
+    + `<dt>Screenshot</dt><dd>${esc(captureWords(it))}</dd><dt>Sent</dt><dd>${esc(full(it.t))}</dd><dt>Folder</dt><dd class="mono">${esc(it.path)}</dd></dl>`;
 }
 function metaHtml(it) {
   const out = [];
@@ -2176,17 +3081,20 @@ function renderViewer(instant) {
   if (!it) { closeViewer(); return; }
   const agent = v.tab === 'agent';
   fitFrame(E.vstage, E.vframe, it.w, it.h, S.fit);
-  showImage(E.vimg, E.vph, it, instant, img => natural(it, img));
+  E.vnone.hidden = !!srcOf(it);
+  if (srcOf(it)) showImage(E.vimg, E.vph, it, instant, img => natural(it, img));
+  else { E.vimg.style.visibility = 'hidden'; E.vph.hidden = true; }
   E.vprev.disabled = i <= 0;
   E.vnext.disabled = i >= list.length - 1;
-  E.vcap.innerHTML = agent ? agentCaption(it, i, list.length) : inboxCaption(it, i, list.length);
-  if (S.expanded) E.descx.innerHTML = descxHtml(it);
+  E.vcap.innerHTML = agent ? agentCaption(it, i, list.length) : v.tab === 'feedback' ? feedbackCaption(it, i, list.length) : inboxCaption(it, i, list.length);
+  if (S.expanded) E.descx.innerHTML = detailsHtml(it);
   if (agent) {
     S.sel = it.id;
     const seen = i === 0 ? list.map(x => x.id) : [it.id];
     for (const id of seen) if (S.fresh.delete(id)) { const n = acards.get(id); if (n) n.classList.remove('fresh'); }
     history.replaceState(null, '', '#a/' + it.id);
-  } else S.inSel = it.id;
+  } else if (v.tab === 'feedback') S.fSel = it.id;
+  else S.inSel = it.id;
   preloadAround(list, i);
   warmThumbs(list, i);
 }
@@ -2224,10 +3132,11 @@ function groupStep(dir) {
   groupStep.t = setTimeout(() => { flashPill = false; const p = E.vcap.querySelector('.wpill'); if (p) p.classList.remove('flash'); }, 700);
 }
 
+const detailsHtml = it => (it.section === 'feedback' ? feedbackDetails(it) : descxHtml(it));
 function setExpanded(v) {
-  const it = S.viewer && S.viewer.tab === 'agent' ? byId.get(S.viewer.id) : null;
+  const it = S.viewer && S.viewer.tab !== 'inbox' ? byId.get(S.viewer.id) : null;
   S.expanded = v && !!it;
-  if (S.expanded) E.descx.innerHTML = descxHtml(it);
+  if (S.expanded) E.descx.innerHTML = detailsHtml(it);
   E.descx.classList.toggle('show', S.expanded);
   E.viewer.classList.toggle('expanded', S.expanded);
 }
@@ -2255,10 +3164,13 @@ function setTab(t) {
   for (const b of E.tabs) b.setAttribute('aria-selected', String(b.dataset.tab === t));
   E.vAgent.classList.toggle('off', t !== 'agent');
   E.vInbox.classList.toggle('off', t !== 'inbox');
+  E.vFeedback.classList.toggle('off', t !== 'feedback');
   E.tAgent.hidden = E.tAgent2.hidden = t !== 'agent';
   E.tInbox.hidden = t !== 'inbox';
-  history.replaceState(null, '', t === 'agent' ? '#a' : '#i');
+  E.tFeedback.hidden = t !== 'feedback';
+  history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f'}[t]);
   if (S.clearing && t !== 'inbox') endClear();
+  if (S.fClearing && t !== 'feedback') endFClear();
 }
 
 function fromHash(hash = location.hash) {
@@ -2279,6 +3191,7 @@ function fromHash(hash = location.hash) {
     return true;
   }
   if (hash === '#i') { if (S.viewer) closeViewer(); setTab('inbox'); return true; }
+  if (hash === '#f') { if (S.viewer) closeViewer(); setTab('feedback'); return true; }
   if (hash.startsWith('#a')) { if (S.viewer) closeViewer(); setTab('agent'); return true; }
   return false;
 }
@@ -2326,9 +3239,10 @@ document.addEventListener('keydown', e => {
   if (e.key === '?') { e.preventDefault(); toggleHelp(true); return; }
   const key = vimKey(e);
   if (S.viewer) { viewerKeys(e, key); return; }
-  if (e.key === 'Tab') { e.preventDefault(); setTab(S.tab === 'agent' ? 'inbox' : 'agent'); return; }
+  if (e.key === 'Tab') { e.preventDefault(); setTab(TABS[(TABS.indexOf(S.tab) + (e.shiftKey ? 2 : 1)) % 3]); return; }
   if (S.clearing && e.key === 'Escape') { e.preventDefault(); endClear(); return; }
-  if (S.tab === 'agent') agentKeys(e, key); else inboxKeys(e, key);
+  if (S.fClearing && e.key === 'Escape') { e.preventDefault(); endFClear(); return; }
+  if (S.tab === 'agent') agentKeys(e, key); else if (S.tab === 'feedback') feedbackKeys(e, key); else inboxKeys(e, key);
 });
 
 function agentKeys(e, key) {
@@ -2378,8 +3292,26 @@ function inboxKeys(e, key) {
   e.preventDefault();
 }
 
+function feedbackKeys(e, key) {
+  const it = fItem(S.fSel), items = S.fList;
+  switch (key) {
+    case 'ArrowRight': moveFeedback('right'); break;
+    case 'ArrowLeft': moveFeedback('left'); break;
+    case 'ArrowDown': moveFeedback('down'); break;
+    case 'ArrowUp': moveFeedback('up'); break;
+    case 'Home': if (items[0]) { S.fSel = items[0].id; markFCard(true); } break;
+    case 'End': { const l = items[items.length - 1]; if (l) { S.fSel = l.id; markFCard(true); } break; }
+    case '0': case '$': { const n = rowEdge(fNodes.get(S.fSel), key === '$'); if (n) { S.fSel = n.dataset.id; markFCard(true); } break; }
+    case 'Enter': case ' ': if (it) openViewer('feedback', it.id); break;
+    case 'c': copyFPrompt(it); break;
+    case 'Delete': case 'Backspace': deleteFeedback(it); break;
+    default: return;
+  }
+  e.preventDefault();
+}
+
 function viewerKeys(e, key) {
-  const agent = S.viewer.tab === 'agent', it = byId.get(S.viewer.id) || inboxItem(S.viewer.id);
+  const agent = S.viewer.tab === 'agent', fb = S.viewer.tab === 'feedback', it = byId.get(S.viewer.id) || inboxItem(S.viewer.id);
   switch (key) {
     case 'ArrowRight': go(viewIndex() + 1, e.repeat); break;
     case 'ArrowLeft': go(viewIndex() - 1, e.repeat); break;
@@ -2390,9 +3322,9 @@ function viewerKeys(e, key) {
     case 'End': go(viewList().length - 1, false); break;
     case 'Escape': if (S.expanded) setExpanded(false); else closeViewer(); break;
     case 'f': toggleFit(); break;
-    case 'i': if (agent) setExpanded(!S.expanded); break;
-    case 'c': if (agent) copyPath(it); else copyRef(it); break;
-    case 'Delete': case 'Backspace': if (agent) deleteAgent(it); else deleteInbox(it); break;
+    case 'i': if (agent || fb) setExpanded(!S.expanded); break;
+    case 'c': if (agent) copyPath(it); else if (fb) copyFPrompt(it); else copyRef(it); break;
+    case 'Delete': case 'Backspace': if (agent) deleteAgent(it); else if (fb) deleteFeedback(it); else deleteInbox(it); break;
     case 'Tab': break;
     default: return;
   }
@@ -2469,6 +3401,16 @@ E.grid.addEventListener('click', e => {
   if (e.target.closest('.chint')) { copyRef(it); return; }
   openViewer('inbox', it.id);
 });
+
+E.fgrid.addEventListener('mousedown', e => { if (e.target.closest('.chint')) e.preventDefault(); });
+E.fgrid.addEventListener('click', e => {
+  const n = e.target.closest('.fcard'); if (!n) return;
+  const it = fItem(n.dataset.id); if (!it) return;
+  S.fSel = it.id; markFCard();
+  if (e.target.closest('.chint')) { copyFPrompt(it); return; }
+  openViewer('feedback', it.id);
+});
+$('fclear').onclick = startFClear;
 
 E.vprev.addEventListener('click', () => go(viewIndex() - 1, false));
 E.vnext.addEventListener('click', () => go(viewIndex() + 1, false));
@@ -2551,7 +3493,15 @@ E.helpCard.innerHTML =
   helpRow(['c', 'y'], 'Copy prompt') +
   helpRow(['n'], 'Edit note') +
   helpRow(['Del'], 'Delete') +
-  `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Switch tabs</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
+  `</div><div class="help-col"><h3>Feedback</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['gg', 'G'], 'First / last') +
+  helpRow(['0', '$'], 'Start / end of the row') +
+  helpRow(['↵'], 'Open (or click)') +
+  helpRow(['i'], 'Zoom view: every pin and reply') +
+  helpRow(['c', 'y'], 'Copy prompt') +
+  helpRow(['Del'], 'Delete') +
+  `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Next tab</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
 
 /* --------------------------------------------------------------- boot */
 

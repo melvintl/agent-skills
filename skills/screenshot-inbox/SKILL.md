@@ -1,13 +1,14 @@
 ---
 name: screenshot-inbox
-description: Read screenshots the user pasted into their Screenshot Inbox, and publish screenshots or mocks you make so the user can review them. Use when the user refers to a screenshot by letter ("screenshot C", "see screenshot B", "look at D in the inbox"), says "the screenshot I just pasted" or "the latest screenshot", asks for a visual or design mock (an image of a UI, not a test mock), asks you to screenshot or capture a running app, or when you want to show them a visual result.
+description: Read screenshots the user pasted into their Screenshot Inbox, act on UI feedback they annotated in the browser, and publish screenshots or mocks you make so the user can review them. Use when the user refers to a screenshot by letter ("screenshot C", "see screenshot B", "look at D in the inbox"), says "the screenshot I just pasted" or "the latest screenshot", refers to feedback by number ("feedback F3", "address F2", "my latest feedback", "the annotations I sent", "the pins I just sent"), asks for a visual or design mock (an image of a UI, not a test mock), asks you to screenshot or capture a running app, or when you want to show them a visual result.
 ---
 
 # Screenshot Inbox
 
-The user works on this machine over SSH and sees screenshots in a browser page served by `screenshot-inbox`. The two directions:
+The user works on this machine over SSH and sees screenshots in a browser page served by `screenshot-inbox`. The directions:
 
 - **The user to you**: they paste screenshots into their inbox, labelled A, B, C… You read them as files.
+- **The user's feedback on a running app**: they pin elements and draw on the app in their browser, write a note per pin and press Send. Each batch is labelled F1, F2… and says which source file and line each pin is on.
 - **You to the user**: you push images you made or captured, with metadata, and they review them in the Agent Screenshots carousel.
 
 Command: `screenshot-inbox` (on PATH). If it is not found, run the `screenshot-inbox` file next to this SKILL.md.
@@ -28,6 +29,43 @@ Then open the printed path with your file-reading tool so you actually see the i
 If the user means several screenshots ("the ones I just pasted"), run `list --inbox` and take the newest ones; `path latest` gives only one.
 
 If the inbox looks empty but the user says they pasted something, the viewer probably keeps its data somewhere else: it uses `$SCREENSHOT_INBOX_DIR` (default `/tmp/screenshot-inbox`), and your shell may not have the same value. Ask the user where the viewer's data is (the viewer prints it as `data` when it starts) and set `SCREENSHOT_INBOX_DIR` to that for your commands.
+
+## Acting on feedback from the browser
+
+The page copies a prompt like `Use the screenshot-inbox skill and address feedback F3 (/tmp/screenshot-inbox/feedback/F3)`. Like letters, F numbers restart when the user clears their feedback, so resolve them each time; when the prompt has the folder, pass that instead of the label.
+
+```sh
+screenshot-inbox feedback F3        # the batch as Markdown (or the folder path from the prompt)
+screenshot-inbox feedback latest    # the newest batch from the checkout you are in
+screenshot-inbox feedback list      # every batch: age, pins, how many are open, page, worktree
+screenshot-inbox feedback list --here   # only batches from the checkout you are in
+```
+
+Every worktree sees the same batches. Each batch belongs to the checkout whose dev server the user annotated, and its source paths are files in that checkout. `latest` picks the newest batch from your checkout; when there is none it takes the newest from anywhere and says so on stderr. `list` marks the batches from your checkout with "this checkout".
+
+The Markdown has a header (page URL, project and worktree, Vite root, viewport, screenshot path and how it was captured) and one section per pin:
+
+- the user's note, as a quote: what to change;
+- `Source`: `file:line:col` relative to the Vite root, and what is at it: the element itself, its nearest stamped ancestor, or the place a component is used. `Also` gives a second candidate. A location marked "the line may be off" is a hint, so confirm it in the file;
+- the component chain (nearest first), the element's tag, text, selector, box, key computed styles and an HTML snippet;
+- drawings tied to the pin (a box around it, an arrow at it). Drawings tied to no pin are listed at the end with what they cover.
+
+Work through it:
+
+1. Read the screenshot (its path is in the header) so you see what the user saw. A page render may differ slightly from the real page; a tab capture is exact.
+2. For each pin that is not done: open the `Source` file at that line, find the element (the selector, text and HTML confirm it is the right one), and make the change the note asks for. Styles tell you the current values; change the code that produces them (the class, the styled component, the CSS module), not the computed value.
+3. Record each pin as you finish it. The user sees the status and reply next to the pin when they open the overlay again:
+
+   ```sh
+   screenshot-inbox feedback F3 --pin 2 --status done --reply "Padding is now 12px (PlanCard.module.css)"
+   screenshot-inbox feedback F3 --pin 4 --status question --reply "Primary as in filled blue, like Save?"
+   ```
+
+   Use `question` when the note is ambiguous instead of guessing, and keep replies to one or two sentences.
+4. If the header has a "Heads up" line, the batch came from another checkout than the one you are in. Edit the files in the checkout it names, or ask the user before making the change in yours; never quietly edit your own copy of the same path.
+5. When you are done, summarise per pin. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
+
+If `feedback` says there is none but the user sent some, the overlay may post to another inbox (see the data directory note above), or the Send failed: ask them what the overlay said.
 
 ## Publishing screenshots
 
