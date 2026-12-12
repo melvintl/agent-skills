@@ -13,7 +13,7 @@ Your primary objective is to make large, often agent-written PRs quick for a hum
 **The page has two zoom levels.** It opens at **30 s**; `z` (or `1`/`2`, or the toggle at the top) switches, and the choice is remembered per viewer.
 
 - **30 s** answers "what changed, is it safe, what do I do?" on one screen: the **verdict strip** (the call, the one-sentence **tagline**, the top pin numbers and the evidence tally), the **before/after architecture** with only its **top 1-2 pins** on it and listed under it, and a strip-sized **change map** colored by role.
-- **Deep** adds, and never restates: the verdict's `because`, every other pin, the full change map with its **bulk groups** (copied, generated, mechanical changes, one line each), the **chapters** (one diagram each, a caption of at most two sentences, its pins, and its **key spots**: the few changed lines behind each meaningful node, pinned ones first, docked beside the diagram), the **Main risks** and **Main decisions** indexes, **Evidence** (checks, what was not verified, coverage) and the PR description.
+- **Deep** adds, and never restates: the verdict's `because`, every other pin, the full change map with its **bulk groups** (copied, generated, mechanical changes, one line each), the **chapters** (one diagram each, a caption of at most two sentences, its pins, and its **key spots**: the few changed lines behind each meaningful node, pinned ones first, opened in a drawer from the diagram), the **Main risks** and **Main decisions** indexes, **Evidence** (checks, what was not verified, coverage) and the PR description.
 
 The change map is a treemap `wb.py` computes from the diff: one box per file sized by changed lines, colored by role (logic, tests, docs, copied/generated, formatting-only) or by risk. Clicking a box, a pin number or anything else only Deep shows opens Deep.
 
@@ -27,7 +27,7 @@ The work splits cleanly:
 
 Code shown on the page always comes from git, never from your spec. Your job is the pictures and the pointers.
 
-**The diagram is the way into the code.** A node can name the handful of changed lines it stands for (`"code": {"Check the host": "server.py:L552-557"}`), and a pin can name the lines behind its point (`"lines": [...]`). `render` slices those lines out of the real diff, and the page docks them beside the chapter's diagram as **key spots**, one per node. A spot whose node carries a pin leads with the pin's badge and color and shows the pin's own lines first; pinned spots come first, most severe first, and the first one is open. Selecting a node or a pin, or stepping with `←`/`→`, shows its lines and highlights the node. The dock stays beside tall pictures and moves under ones too wide to keep a readable size next to it. A chapter's full diff is never shown by default: one quiet "All N hunks" link under the diagram keeps every hunk reachable.
+**The diagram is the way into the code.** A node can name the handful of changed lines it stands for (`"code": {"Check the host": "server.py:L552-557"}`), and a pin can name the lines behind its point (`"lines": [...]`). `render` slices those lines out of the real diff, and the page turns them into the chapter's **key spots**, one per node, named by a row of chips under the diagram. A spot whose node carries a pin leads with the pin's badge and color and shows the pin's own lines first; pinned spots come first, most severe first. The diagram keeps the full width: selecting a node, a chip or a pin, or pressing `←`/`→`, opens a drawer on the right with that spot's lines, highlights the node, and moves the picture out from under the drawer. `✕`, `Esc` or scrolling past the picture shuts it. A chapter's full diff is never shown by default: one quiet "All N hunks" link under the diagram keeps every hunk reachable.
 
 Script: `wb.py` in this skill's directory (stdlib Python; uses `difft` and `chromium` when present).
 
@@ -126,7 +126,7 @@ DIAGRAM = {
 }
 ```
 
-Line refs in `code` and pin `lines`, `path:L18-24` or `path:L18`, number lines as in the new file (what the reader's editor shows) and must include at least one added or removed line; `render` exits 1 on one that names none. A range may span hunks; each piece becomes its own excerpt, with removals between kept lines included and shared indentation hidden. Code on the architecture picture shows only in Deep, in a dock under it.
+Line refs in `code` and pin `lines`, `path:L18-24` or `path:L18`, number lines as in the new file (what the reader's editor shows) and must include at least one added or removed line; `render` exits 1 on one that names none. A range may span hunks; each piece becomes its own excerpt, with removals between kept lines included and shared indentation hidden. Code on the architecture picture shows only in Deep, as chips under it that open the same drawer.
 
 Hunk refs: `path#N` (one hunk), `path#N-M` (inclusive range; every hunk must exist), `path` (all hunks in a file, including metadata hunks). They work in `hunks` lists, diagram `links`, pin `hunks`, bulk `hunks`, and markdown links of the form `[plain words](#hunk:path#N)`. `render` validates all of them.
 
@@ -215,6 +215,6 @@ Tell the user, briefly:
 - The word count per level (`30s N · deep +M`).
 - The coverage line (chapters / bulk / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and the visible word count.
 - The top pins, one line each, by number.
-- On first use, mention the page's keys: `z` switches between 30 s and Deep, `j`/`k` move between chapters, `←`/`→` step through a chapter's key spots, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
+- On first use, mention the page's keys: `z` switches between 30 s and Deep, `j`/`k` move between chapters, `←`/`→` open a chapter's key spots and step through them, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
 
 Don't paste the walkthrough into the terminal; the page is the deliverable.

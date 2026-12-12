@@ -380,28 +380,35 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .zoom-next b { color: var(--text); }
 .tally .more { color: var(--accent); }
 /* ---------- key spots: the diagram is the way into the code. Each node with
-   code is a spot; selecting it shows its few changed lines in the dock. The
-   dock sits beside the diagram, sticky, so picture and code read together;
-   fitBoard sizes the columns from the picture and stacks the dock under a
-   picture too wide to keep a readable scale beside it. */
-.board { display: grid; gap: 12px; margin: 18px 0; align-items: start; }
+   code is a spot; selecting it, or its chip under the picture, opens the
+   drawer with its few changed lines. The picture keeps the full width until
+   then, and moves out from under the drawer while it is open. */
+.board { margin: 18px 0; }
 .board > .diagram { margin: 0; }
-.board.split { grid-template-columns: minmax(0, var(--dg-col, 1.15fr)) minmax(0, 1fr); }
-.board.split .canvas { padding: 12px; }
-.board.split > .dock { position: sticky; top: calc(var(--top-h) + 12px); max-height: calc(100vh - var(--top-h) - 24px); overflow: auto; }
-.board.split .dock-in { grid-template-columns: minmax(0, 1fr); }
-.board.split .dock-in > .spots { border-right: 0; border-bottom: 1px solid var(--border); }
-.board.split .dock > header .sub { order: 3; flex-basis: 100%; }
-@media (max-width: 900px) { .board.split { grid-template-columns: minmax(0, 1fr); } .board.split > .dock { position: static; max-height: none; } }
-.dock { overflow: hidden; }
-.dock > header { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; flex-wrap: wrap; }
+.board .diagram .canvas { transition: padding-right .2s ease; }
+.board.drawer-on .diagram .canvas { padding-right: var(--under, 18px); }
+.chips { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chips .lead { font-size: 12.5px; color: var(--faint); margin-right: 4px; }
+.chips .lead b { color: var(--text); font-weight: 600; }
+.chips li { display: inline-flex; gap: 6px; align-items: center; padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); font-size: 13px; cursor: pointer; }
+.chips li:hover { border-color: var(--border-strong); }
+.chips li.lead { border: 0; background: none; padding: 0 4px 0 0; cursor: default; }
+.chips li.on { background: var(--accent-soft); border-color: var(--accent); }
+.chips .sn { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.chips .d { color: var(--faint); font-family: var(--mono); font-size: 11px; }
+.chips .pin-n { min-width: 18px; height: 18px; font-size: 10.5px; }
+/* under the toast and back pill, over the page; hidden (not just moved) while shut so it takes no focus */
+.dock { position: fixed; z-index: 33; top: calc(var(--top-h) + 8px); right: 8px; bottom: 8px; width: min(48vw, 760px); overflow: auto; overscroll-behavior: contain;
+  box-shadow: var(--shadow-lg); visibility: hidden; transform: translateX(calc(100% + 24px)); transition: transform .2s ease, visibility 0s .2s; }
+.dock.open { visibility: visible; transform: none; transition: transform .2s ease; }
+@media (max-width: 760px) { .dock { left: 8px; width: auto; } }
+@media (prefers-reduced-motion: reduce) { .dock, .dock.open, .board .diagram .canvas { transition: none; } }
+.dock > header { position: sticky; top: 0; z-index: 2; background: var(--panel); display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; flex-wrap: wrap; }
 .dock > header .pos { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .dock > header .sub { color: var(--faint); font-size: 12.5px; }
 .dock > header .step { margin-left: auto; display: inline-flex; gap: 4px; align-items: center; }
 .dock > header .step button { padding: 2px 9px; }
-.dock-in { display: grid; grid-template-columns: minmax(210px, 280px) minmax(0, 1fr); }
-.dock-in > .spots { border-right: 1px solid var(--border); }
-@media (max-width: 760px) { .dock-in { grid-template-columns: minmax(0, 1fr); } .dock-in > .spots { border-right: 0; border-bottom: 1px solid var(--border); } }
+.dock-in > .spots { border-bottom: 1px solid var(--border); }
 .spots { list-style: none; margin: 0; padding: 6px; display: grid; gap: 1px; align-content: start; }
 .spots li { display: flex; gap: 7px; align-items: center; padding: 4px 8px; border-radius: 7px; font-size: 13px; line-height: 1.35; cursor: pointer; }
 .spots li.plain1 { margin-top: 5px; position: relative; }  /* first spot with no pin: a hairline after the pinned ones */
@@ -476,7 +483,7 @@ details.code.all .hunks { border-top: 1px solid var(--border); border-radius: 10
   <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Next / previous section</td></tr>
   <tr><td><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd></td><td>Jump to chapter, file, symbol or hunk</td></tr>
   <tr><td><kbd>u</kbd></td><td>Back to where you jumped from</td></tr>
-  <tr><td><kbd>←</kbd> <kbd>→</kbd> or <kbd>h</kbd> <kbd>l</kbd></td><td>Previous / next key spot in this section's code dock</td></tr>
+  <tr><td><kbd>←</kbd> <kbd>→</kbd> or <kbd>h</kbd> <kbd>l</kbd></td><td>Open this section's key spots; then previous / next spot</td></tr>
   <tr><td><kbd>x</kbd></td><td>Toggle "reviewed" on the current chapter</td></tr>
   <tr><td><kbd>e</kbd></td><td>Show / hide all hunks in the current section</td></tr>
   <tr><td><kbd>[</kbd></td><td>Toggle sidebar</td></tr>
@@ -875,7 +882,7 @@ async function renderDiagrams(redraw = false) {
       if (gen !== renderGen) return;
       el.innerHTML = svg; el.dataset.drawn = "1"; d.seen = true;
       attachNodes($("svg", el), d, i, first);
-      markSelected(d.dock); fitBoard(el.closest(".board"));
+      markSelected(d.dock);
       if (first) status.diagrams++;
     } catch (e) {
       if (gen !== renderGen) return;
@@ -925,7 +932,8 @@ function closePop() { $("#pop").classList.remove("open"); }
 // ------------------------------------------------------------- key spots
 // A dock lists one or more diagrams' key spots, most severe pin first, and
 // shows the selected spot's changed lines: sliced from the diff by wb.py,
-// never written in the spec. Selecting a node selects its spot.
+// never written in the spec. It is a drawer, shut until a node, a chip, a pin
+// or a step key selects a spot; the chips under the picture name the spots.
 const docks = {}, pinSpot = {};  // pin number -> "dock|spot" that shows its code
 function dockBlock(id, ds, where = "here") {
   const spots = ds.flatMap(d => (d.spots || []).map(sp => ({ ...sp, d }))).sort((a, b) => a.rank - b.rank);
@@ -939,8 +947,10 @@ function dockBlock(id, ds, where = "here") {
   const pinsOf = sp => sp.pins.map(n => PINS.find(p => p.n === n)).filter(Boolean);
   const pinned = spots.filter(sp => sp.pins.length).length;
   const sub = pinned ? `pinned first, most severe on top` : `no risks or decisions pinned ${where}`;
-  return `<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}"><header><b>Key spots</b><span class="pos">1 of ${spots.length}</span><span class="sub">${sub}</span>
-      <span class="step"><button data-step="${esc(id)}|-1" title="Previous spot (←)" aria-label="Previous spot">‹</button><button data-step="${esc(id)}|1" title="Next spot (→)" aria-label="Next spot">›</button></span></header>
+  const chips = `<ol class="chips"><li class="lead" aria-hidden="true"><b>Key spots</b> · click one, or a node, to open its code</li>${spots.map((sp, k) =>
+    `<li data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${pinsOf(sp).map(p => pinBadge(p)).join("")}${esc(sp.node)}<span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>`;
+  return `${chips}<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}" aria-label="Key spots"><header><b>Key spots</b><span class="pos">1 of ${spots.length}</span><span class="sub">${sub}</span>
+      <span class="step"><button data-step="${esc(id)}|-1" title="Previous spot (←)" aria-label="Previous spot">‹</button><button data-step="${esc(id)}|1" title="Next spot (→)" aria-label="Next spot">›</button><button data-shut title="Close (Esc)" aria-label="Close">✕</button></span></header>
     <div class="dock-in"><ol class="spots">${spots.map((sp, k) => `<li class="${[k ? "" : "on", pinned && k === pinned ? "plain1" : ""].join(" ").trim()}" data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${
       pinsOf(sp).map(p => pinBadge(p)).join("")}<span class="sl">${esc(sp.node)}</span><span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>
     <div>${spots.map((sp, k) => { const note = (Object.entries(sp.d.notes || {}).find(([l]) => l.trim().toLowerCase() === sp.node.trim().toLowerCase()) || [])[1];
@@ -965,16 +975,40 @@ async function selectSpot(id, k, { scroll = false } = {}) {
   $$(".spots li", el).forEach((li, i) => li.classList.toggle("on", i === dk.sel));
   $$(".spot-pane", el).forEach((p, i) => { p.hidden = i !== dk.sel; if (i === dk.sel) drawIn(p); });
   $(".pos", el).textContent = `${dk.sel + 1} of ${dk.spots.length}`;
+  $$(".chips li[data-spotsel]", el.parentElement).forEach((li, i) => li.classList.toggle("on", i === dk.sel));
+  for (const o of $$(".dock.open")) if (o !== el) shutDock(o);
+  el.classList.add("open"); el.closest(".board").classList.add("drawer-on"); fitDrawer();
   markSelected(id);
-  if (scroll) { const r = el.getBoundingClientRect(); if (r.top < 0 || r.top > innerHeight - 200) el.scrollIntoView({ behavior: motion(), block: "nearest" }); }
+  // Arriving from elsewhere (a pin index, the 30 s view): bring the picture to the drawer.
+  if (scroll && offView(picOf(el))) picOf(el).scrollIntoView({ behavior: motion(), block: "start" });
+}
+// The picture a dock's spots live on: its chapter diagram, or the architecture pair.
+const picOf = el => { const b = el.closest(".board"); return $(".diagram", b) ? b : $(".arch", b.closest("section")) || b; };
+const offView = el => { const r = el.getBoundingClientRect(); return r.bottom < 80 || r.top > innerHeight - 80; };
+const shown = el => !!el?.getClientRects().length;  // not in a hidden tier; a fixed drawer has no offsetParent
+const openDock = () => $$(".dock.open").find(shown);
+function shutDock(el = openDock()) {
+  if (!el) return false;
+  el.classList.remove("open"); el.closest(".board").classList.remove("drawer-on");
+  $$(".chips li.on", el.parentElement).forEach(li => li.classList.remove("on"));
+  markSelected(el.dataset.dock); return true;
+}
+// Pad the picture out from under the open drawer, unless the drawer covers most of it anyway.
+function fitDrawer() {
+  const el = openDock(); if (!el) return;
+  const b = el.closest(".board"), under = b.getBoundingClientRect().right - (innerWidth - 8 - el.offsetWidth) + 18;
+  b.style.setProperty("--under", under > 18 && under < b.clientWidth * .7 ? under + "px" : "");
 }
 function markSelected(id) {
   const dk = docks[id]; if (!dk) return;
-  for (const g of $$("[data-spot]")) { const [d, k] = g.dataset.spot.split("|"); if (d === id) g.classList.toggle("wb-sel", +k === dk.sel); }
+  const on = $(`#dock-${CSS.escape(id)}`)?.classList.contains("open");
+  for (const g of $$("[data-spot]")) { const [d, k] = g.dataset.spot.split("|"); if (d === id) g.classList.toggle("wb-sel", on && +k === dk.sel); }
 }
+// The first press opens this section's drawer where it was left; later ones step.
 function stepSpot(delta) {
-  const s = sections[currentIndex()], el = s && $$(".dock", s.el).find(x => x.offsetParent); if (!el) return false;
-  selectSpot(el.dataset.dock, docks[el.dataset.dock].sel + delta); return true;
+  const o = openDock(); if (o) { selectSpot(o.dataset.dock, docks[o.dataset.dock].sel + delta); return true; }
+  const s = sections[currentIndex()], el = s && $$(".dock", s.el).find(shown); if (!el) return false;
+  selectSpot(el.dataset.dock, docks[el.dataset.dock].sel); return true;
 }
 
 // -------------------------------------------------------------- change map
@@ -1130,27 +1164,11 @@ async function cycleTheme() {
 mq.addEventListener("change", () => { if (theme === "auto") { applyTheme(); redrawHunks(); renderDiagrams(true); } });
 
 // --------------------------------------------------------------- code cards
-// The dock sits beside the diagram so the picture and its code read together.
-// Wide pictures (left-to-right flows, sequences) start with it underneath;
-// once drawn, fitBoard measures the picture and settles the layout.
-const WIDE = /^\s*(?:sequenceDiagram|(?:flowchart|graph)\s+(?:LR|RL))/;
+// The picture keeps the full width; its key spots open in a drawer.
 function chapterBoard(c) {
   const dock = dockBlock("ch-" + c.id, [c.diagram], "in this chapter"), card = diagramCard(c.diagram, { caption: c.caption });
-  return dock ? `<div class="board ${WIDE.test(c.diagram.mermaid) ? "stacked" : "split"}">${card}${dock}</div>` : card;
+  return dock ? `<div class="board">${card}${dock}</div>` : card;
 }
-// Side by side only while the picture keeps at least MIN_SCALE of its full
-// size and the dock DOCK_MIN pixels; the picture column gets its full width
-// when there is room (and at least 40% of the board, so its caption and pins
-// stay readable), the dock the rest. Otherwise the dock goes underneath.
-const DOCK_MIN = 380, MIN_SCALE = 0.7, CANVAS_PAD = 26;
-function fitBoard(b) {
-  const svg = b && $(".diagram svg", b), vb = svg?.viewBox.baseVal; if (!vb?.width || !b.clientWidth) return;
-  const full = Math.min(vb.width, vb.width * Math.min(innerHeight * .82, 900) / vb.height);  // its size at full width
-  const room = b.clientWidth - 12 - DOCK_MIN, split = !narrow() && room >= full * MIN_SCALE + CANVAS_PAD;
-  b.classList.toggle("split", split); b.classList.toggle("stacked", !split);
-  b.style.setProperty("--dg-col", split ? Math.round(Math.min(room, Math.max(full + CANVAS_PAD, b.clientWidth * .4))) + "px" : "");
-}
-const fitBoards = () => $$(".board").forEach(fitBoard);
 // The full dump stays one quiet click away so nothing becomes unreachable.
 function allHunks(ids, notes) {
   if (!ids.length) return "";
@@ -1191,7 +1209,7 @@ function archBlock() {
                          : diagramCard(a.after, { pins: false });
   const dock = dockBlock("arch", [a.before, a.after].filter(Boolean), "on this picture");
   return `<div class="arch${a.before ? "" : " single"}">${cards}</div>${pins.length ? `<div class="card arch-pins"${pins.some(p => p.top) ? "" : ' data-tier="deep"'}>${pinList(pins)}</div>` : ""}
-    ${dock ? `<div class="board stacked" data-tier="deep">${dock}</div>` : ""}`;
+    ${dock ? `<div class="board" data-tier="deep">${dock}</div>` : ""}`;
 }
 function zoomNext() {
   const more = PINS.filter(p => !p.top).length, n = chapters.length;
@@ -1275,10 +1293,11 @@ document.addEventListener("click", e => {
   const t = e.target;
   if (t.closest("#modal .bar")) return;
   if (t.closest("#pop .x")) return closePop();
-  const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock") }); }
+  const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock, .chips") }); }
+  if (t.closest("[data-shut]")) return shutDock();
   const st = t.closest("[data-step]"); if (st) { const [d, k] = st.dataset.step.split("|"); return selectSpot(d, docks[d].sel + +k); }
   const sg = !t.closest("#pop") && t.closest("[data-spot]");
-  if (sg && $(`#dock-${CSS.escape(sg.dataset.spot.split("|")[0])}`)?.offsetParent) {
+  if (sg && shown($(`#dock-${CSS.escape(sg.dataset.spot.split("|")[0])}`))) {
     e.preventDefault(); closePop(); const [d, k] = sg.dataset.spot.split("|"); return selectSpot(d, +k, { scroll: true }); }
   const nd = !t.closest("#pop") && t.closest("[data-node]");
   if (nd) { e.preventDefault(); const k = nd.dataset.node, i = k.indexOf("|"); return openPop(+k.slice(0, i), k.slice(i + 1), e.clientX, e.clientY); }
@@ -1311,7 +1330,7 @@ $("#scrim").addEventListener("click", () => toggleSide(false));
 function toggleMode() { diffMode = diffMode === "side-by-side" ? "line-by-line" : "side-by-side"; prefs.set("mode", diffMode); updateModeBtn(); redrawHunks(); toast(`Diff layout: ${diffMode === "side-by-side" ? "split" : "unified"}`); }
 document.addEventListener("change", e => { const id = e.target.dataset.done; if (id) setDone(id, e.target.checked); });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); if (narrow()) toggleSide(false); return; }
+  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); shutDock(); if (narrow()) toggleSide(false); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
   if (e.target.matches("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($(".overlay.open") || $("#modal.open")) return;
@@ -1333,9 +1352,9 @@ document.addEventListener("keydown", e => {
   else if (k === "?") $("#help").classList.add("open");
   else if (k === "x") { const s = sections[currentIndex()]; const c = s?.el.dataset.ch; if (c) { setDone(c, !store.get("done:" + c)); toast(store.get("done:" + c) ? "Marked reviewed" : "Marked not reviewed"); } }
 });
-addEventListener("scroll", () => { onScroll(); closePop(); }, { passive: true });
+addEventListener("scroll", () => { onScroll(); closePop(); const o = openDock(); if (o && offView(picOf(o)) && offView(o.closest(".board"))) shutDock(o); }, { passive: true });
 let mapT = null;
-addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => { drawMap(); fitBoards(); }, 120); $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
+addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => { drawMap(); fitDrawer(); }, 120); $("#search-btn-sm").style.display = narrow() ? "" : "none"; if (!narrow()) document.body.classList.remove("side-open"); });
 
 (async () => {
   const missing = [["marked", "marked"], ["DOMPurify", "DOMPurify"], ["mermaid", "mermaid"], ["Diff2HtmlUI", "diff2html"]].filter(([g]) => typeof window[g] === "undefined").map(([, n]) => n);
