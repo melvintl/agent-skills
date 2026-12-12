@@ -5822,7 +5822,11 @@ a{color:var(--accent)}
 .state i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .state.ok i{background:var(--live);box-shadow:0 0 0 3px var(--live-soft)}
 .state.no i{background:var(--mock);box-shadow:0 0 0 3px var(--mock-soft)}
-.layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;min-height:0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,27vw,380px);min-height:0}
+body.noside .layout{grid-template-columns:minmax(0,1fr)}body.noside .side{display:none}
+.sidet{flex:none;height:26px;padding:0 10px;border-radius:7px;box-shadow:inset 0 0 0 1px var(--line2);color:var(--dim);font-size:12.5px;font-weight:500;white-space:nowrap}
+.sidet:hover{color:var(--text)}.sidet[aria-pressed=true]{background:var(--hi);color:var(--text)}
+.sidet b{margin-left:5px;color:var(--accent);font-weight:600}
 .docw{overflow:auto;padding:22px 40px 120px;position:relative}
 .dbar{max-width:740px;margin:0 auto 10px;display:flex;align-items:center;gap:10px;color:var(--faint);font-size:12.5px;min-height:28px}
 .dbar .sp{flex:1}
@@ -6027,6 +6031,7 @@ body[data-view=glance] .fmap{height:44px;flex-wrap:nowrap}
 .pinfo+.tools{border-top:1px solid var(--line2);padding-top:8px}
 .pop.ro .tools,.pop.ro textarea,.pop.ro .prow{display:none}
 .note .where{font-size:12px;color:var(--faint);margin:5px 0 2px}.note .where b{color:var(--text);font-weight:600}
+@media (max-width:1100px){.srcb{display:none}}
 @media (max-width:900px){.layout{grid-template-columns:1fr;grid-template-rows:auto auto;overflow:auto}.side{border-left:0;border-top:1px solid var(--line2)}.docw{overflow:visible;padding:18px 16px 40px}.srcb,.wpill{display:none}}
 </style>
 </head>
@@ -6039,6 +6044,7 @@ body[data-view=glance] .fmap{height:44px;flex-wrap:nowrap}
   <span class="srcb" id="srcb"></span>
   <span class="wpill" id="wpill"></span>
   <span class="state" id="state"><i></i><span id="state-t"></span></span>
+  <button class="sidet" id="sidet" title="Show or hide the notes panel (n)"></button>
 </header>
 <main class="layout">
   <div class="docw" id="docw">
@@ -6225,7 +6231,7 @@ function diffHtml(oldText, newText) {
 
 let P = BOOT.plan;
 const S = {v: P ? P.v : 1, view: 'doc', draft: [], kind: 'comment', range: null, anchor: null, sending: false,
-  tab: ['glance', 'deep', 'text'].includes(store.get('tab', 'glance')) ? store.get('tab', 'glance') : 'glance'};
+  tab: ['glance', 'deep', 'text'].includes(store.get('tab', 'glance')) ? store.get('tab', 'glance') : 'glance', side: store.get('side', true) !== false};
 const latest = () => P.versions.length;
 const reviewOf = v => [...P.reviews].reverse().find(r => r.v === v) || null;
 const editable = () => S.v === latest() && !reviewOf(S.v) && S.view === 'doc';
@@ -6385,7 +6391,22 @@ function renderSide() {
   }
   box.innerHTML = h;
   renderDecide();
+  renderSideToggle();
   if (showsPic()) markNotes();
+}
+// The notes panel can be hidden to give the picture the whole width; the
+// button keeps the note count in view while it is, and says when the newest
+// version waits for a decision, since Approve lives in the panel.
+function renderSideToggle() {
+  const review = reviewOf(S.v), n = S.v === latest() && !review ? S.draft.length : review ? review.notes.length : 0;
+  const waits = !S.side && !reviewOf(latest());
+  document.body.classList.toggle('noside', !S.side);
+  $('sidet').setAttribute('aria-pressed', String(S.side));
+  $('sidet').innerHTML = `Notes${n ? `<b>${n}</b>` : ''}${waits ? ' · decide' : ''}`;
+}
+function setSide(on) {
+  S.side = on; store.set('side', on); closePop(); renderSideToggle();
+  if (showsPic()) renderDoc();  // redraw the diagrams at the new width
 }
 function renderDecide() {
   const v = latest(), review = reviewOf(v), d = $('decide');
@@ -6982,6 +7003,7 @@ async function refresh(force) {
   if ($('pop').hidden) render(); else { renderTop(); renderSide(); }
 }
 
+$('sidet').addEventListener('click', () => setSide(!S.side));
 $('vers').addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (!b) return; S.v = +b.dataset.v; S.view = 'doc'; closePop(); render(); });
 $('dbar').addEventListener('click', e => {
   if (!e.target.closest('#dtoggle')) return;
@@ -7040,6 +7062,7 @@ $('decide').addEventListener('input', e => {
 addEventListener('keydown', e => {
   if (e.key === 'Escape' && $('enlarge') && !$('enlarge').hidden) $('enlarge').hidden = true;
   else if (e.key === 'Escape' && !$('pop').hidden) closePop();
+  else if (e.key === 'n' && !e.target.closest('input, textarea') && !e.metaKey && !e.ctrlKey) setSide(!S.side);
   else if (e.key === 'z' && hasPic() && !e.target.closest('input, textarea') && !e.metaKey && !e.ctrlKey) setTab(S.tab === 'glance' ? 'deep' : 'glance');
 });
 
