@@ -310,6 +310,26 @@ class FeedbackStoreTest(unittest.TestCase):
             self.store.feedback_folder("F9")
         self.assertIn("current: F1, F2", str(e.exception))
 
+    def test_latest_prefers_the_checkout_you_are_in(self):
+        here = Path("/home/me/app").resolve()
+        self.store.add_feedback(batch())
+        self.store.add_feedback(batch(context={"root": "/home/me/other", "toplevel": "/home/me/other"}))
+        f = self.store.feedback
+        self.assertEqual(self.store.feedback_folder("latest"), f / "F2")
+        self.assertEqual(self.store.feedback_folder("latest", here), f / "F1")
+        self.assertEqual(self.store.feedback_folder("F2", here), f / "F2")
+        self.assertEqual(self.store.feedback_folder("latest", Path("/elsewhere")), f / "F2")
+
+    def test_same_checkout(self):
+        here = Path("/home/me/app").resolve()
+        self.assertIs(si.same_checkout({"toplevel": "/home/me/app", "root": "/home/me/app/web"}, here), True)
+        self.assertIs(si.same_checkout({"toplevel": "/home/me/app-wt"}, here), False)
+        # A Vite root outside git: the same when one holds the other.
+        self.assertIs(si.same_checkout({"root": "/home/me/app/web"}, here), True)
+        self.assertIs(si.same_checkout({"root": "/home/me"}, here), True)
+        self.assertIs(si.same_checkout({"root": "/home/me/other"}, here), False)
+        self.assertIsNone(si.same_checkout({}, here))
+
     def test_markdown_has_what_an_agent_needs(self):
         self.store.add_feedback(batch(screenshot=data_url(png()), note="Tighten the whole card"))
         folder = self.store.feedback / "F1"
@@ -320,7 +340,8 @@ class FeedbackStoreTest(unittest.TestCase):
             "# Feedback F1",
             "- Page: http://localhost:5173/settings/billing (“Billing”)",
             "- Project: app › feat-plans, branch feat/plans; Vite root `/home/me/app`",
-            "- Heads up: this came from the app served from `/home/me/app`, but you are in `/somewhere/else`",
+            "- Heads up: this came from the app served from `/home/me/app`, but you are in `/somewhere/else`. "
+            "The source paths below are files in `/home/me/app`: edit them there",
             "- Viewport: 1440×900 CSS px at 2x, scrolled to (0, 320)",
             f"- Screenshot: {folder / 'screenshot.png'} (4×3 px, a real capture of the browser tab",
             "> Tighten the whole card",
@@ -343,6 +364,8 @@ class FeedbackStoreTest(unittest.TestCase):
         ):
             self.assertIn(line, md)
         self.assertEqual(si.browser_name(batch()["user_agent"]), "Chrome 131 on macOS")
+        md = si.feedback_markdown(folder, meta, status, {"toplevel": "/home/me/app"})
+        self.assertNotIn("Heads up", md)
 
 
 class CliTest(unittest.TestCase):
@@ -435,6 +458,35 @@ class CliTest(unittest.TestCase):
         self.assertIn("need --pin", r.stderr)
         r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "wontfix")
         self.assertEqual(r.returncode, 2)
+
+    def test_feedback_from_this_checkout_and_others(self):
+        store = si.Store(si.ensure_root(self.data))
+        mine = {"root": str(self.work), "project": "myrepo", "worktree": "main", "branch": "main", "toplevel": str(self.work)}
+        store.add_feedback(batch(context=mine))
+        store.add_feedback(batch())
+        r = self.run_cli("feedback", "list")
+        self.assertRegex(r.stdout, r"(?m)^F2 .*\(app › feat-plans\)$")
+        self.assertRegex(r.stdout, r"(?m)^F1 .*\(myrepo › main, this checkout\)$")
+        r = self.run_cli("feedback", "list", "--here")
+        self.assertEqual([l.split()[0] for l in r.stdout.splitlines()], ["F1"])
+        self.assertTrue(json.loads(self.run_cli("feedback", "list", "--json").stdout)[1]["here"])
+        # latest is F1, the newest from here, though F2 is newer.
+        r = self.run_cli("feedback", "latest")
+        self.assertIn("# Feedback F1", r.stdout)
+        self.assertEqual(r.stderr, "")
+        self.assertNotIn("Heads up", r.stdout)
+        r = self.run_cli("feedback", "F2")
+        self.assertIn("- Heads up: this came from the app served from `/home/me/app`", r.stdout)
+        r = self.run_cli("feedback", "F2", "--here")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--here only goes with `feedback list`", r.stderr)
+
+        shutil.rmtree(store.feedback / "F1")
+        r = self.run_cli("feedback", "latest")
+        self.assertIn("# Feedback F2", r.stdout)
+        self.assertIn(f"note: no feedback from this checkout ({self.work}); F2 is the newest from anywhere, from app › feat-plans", r.stderr)
+        r = self.run_cli("feedback", "list", "--here")
+        self.assertIn(f"No feedback from this checkout ({self.work}); `feedback list` shows all 1.", r.stdout)
 
     def test_list_and_prune_on_an_empty_directory(self):
         self.assertIn("The inbox is empty.", self.run_cli("list", "--inbox").stdout)

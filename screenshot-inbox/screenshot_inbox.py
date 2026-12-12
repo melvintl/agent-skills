@@ -7,7 +7,7 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox list [--inbox]      list screenshots
   screenshot-inbox path C              print the file of inbox screenshot C
   screenshot-inbox feedback F3         print annotations sent from the browser
-  screenshot-inbox feedback list       list them; also `feedback latest`
+  screenshot-inbox feedback list       list them (--here: from this checkout); also `feedback latest`
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
@@ -289,6 +289,11 @@ def pin_number(pin: dict, index: int) -> int:
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else index + 1
 
 
+def is_latest(ref: str) -> bool:
+    """Whether a feedback reference means the newest batch."""
+    return re.sub(r"(?i)^\s*feedback\s*", "", ref).strip().upper() in ("LATEST", "LAST", "NEWEST")
+
+
 # --------------------------------------------------------------------- git
 
 
@@ -321,6 +326,35 @@ def git_context(cwd: Path) -> dict:
         "worktree": "main" if top == main else top.name,
         "branch": git("symbolic-ref", "--short", "-q", "HEAD") or "",
     }
+
+
+def checkout_of(cwd: Path) -> Path:
+    """The top of the git checkout cwd is in, or cwd itself outside git."""
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return cwd.resolve()
+    top = r.stdout.strip()
+    return Path(top).resolve() if r.returncode == 0 and top else cwd.resolve()
+
+
+def batch_home(ctx: dict) -> str:
+    """Where a feedback batch's app is served from: its checkout, or its Vite
+    root when that is not in git. Empty when the batch does not say."""
+    return str(ctx.get("toplevel") or ctx.get("root") or "")
+
+
+def same_checkout(ctx: dict, here: Path) -> bool | None:
+    """Whether a batch (its context, or its summary) came from the checkout
+    `here`; None when the batch does not say where it came from."""
+    if ctx.get("toplevel"):
+        return Path(str(ctx["toplevel"])).resolve() == here
+    if ctx.get("root"):
+        root = Path(str(ctx["root"])).resolve()
+        return root == here or root.is_relative_to(here) or here.is_relative_to(root)
+    return None
 
 
 def detect_agent() -> str:
@@ -709,6 +743,8 @@ class Store:
             "project": str(ctx.get("project") or ""),
             "worktree": str(ctx.get("worktree") or ""),
             "branch": str(ctx.get("branch") or ""),
+            "toplevel": str(ctx.get("toplevel") or ""),
+            "root": str(ctx.get("root") or ""),
             "note": str(meta.get("note") or ""),
             "capture": str(capture.get("method") or "none"),
             "viewport": meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {},
@@ -717,9 +753,10 @@ class Store:
             "shapes": len(meta.get("shapes") or []),
         }
 
-    def feedback_folder(self, ref: str) -> Path:
+    def feedback_folder(self, ref: str, here: Path | None = None) -> Path:
         """feedback/F<n>/ for "F3", "3", "feedback F3", "latest", or a path
-        to a batch's folder or batch.json."""
+        to a batch's folder or batch.json. With `here`, "latest" is the newest
+        batch from that checkout, or the newest of all when it has none."""
         p = Path(ref).expanduser()
         if "/" in ref and p.name == "batch.json":
             p = p.parent
@@ -729,11 +766,12 @@ class Store:
             raise UserError(f"no feedback batch at {ref}")
         key = re.sub(r"(?i)^\s*feedback\s*", "", ref).strip().upper()
         names = sorted(self._feedback_names(), key=lambda n: int(n[1:]))
-        if key in ("LATEST", "LAST", "NEWEST") and names:
+        if is_latest(ref) and names:
             with self.lock:
                 items = sorted((i for _, _, i in self._feedback_summaries()), key=lambda i: (i["t"], i["n"]))
-            if items:
-                return Path(items[-1]["path"])
+            mine = [i for i in items if here and same_checkout(i, here)]
+            if mine or items:
+                return Path((mine or items)[-1]["path"])
         key = key if key.startswith("F") else "F" + key
         if key in names and (self.feedback / key / "batch.json").is_file():
             return self.feedback / key
@@ -1359,9 +1397,12 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
         out.append(f"- Vite root: `{ctx['root']}`; file paths below are relative to it")
     else:
         out.append("- Source paths: from the page without the Vite plugin; paths are as the dev server serves them (e.g. src/…)")
-    top, now_top = str(ctx.get("toplevel") or ""), str((here or {}).get("toplevel") or "")
-    if top and now_top and Path(top) != Path(now_top):
-        out.append(f"- Heads up: this came from the app served from `{top}`, but you are in `{now_top}`")
+    home, now_top = batch_home(ctx), str((here or {}).get("toplevel") or "")
+    if home and now_top and same_checkout(ctx, Path(now_top).resolve()) is False:
+        out.append(
+            f"- Heads up: this came from the app served from `{home}`, but you are in `{now_top}`. "
+            f"The source paths below are files in `{home}`: edit them there, or ask the user before making the change in this checkout"
+        )
     vp = meta.get("viewport") if isinstance(meta.get("viewport"), dict) else {}
     scroll = meta.get("scroll") if isinstance(meta.get("scroll"), dict) else {}
     if vp:
@@ -1465,14 +1506,23 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
 
 def cmd_feedback(args) -> None:
     store = Store(data_dir())
+    here = checkout_of(Path.cwd())
     if args.target.lower() == "list":
         with store.lock:
             items = sorted((i for _, _, i in store._feedback_summaries()), key=lambda i: (i["t"], i["n"]), reverse=True)
+        for i in items:
+            i["here"] = same_checkout(i, here) is True
+        total = len(items)
+        if args.here:
+            items = [i for i in items if i["here"]]
         if args.json:
             print(json.dumps(items, indent=2, ensure_ascii=False))
             return
-        if not items:
+        if not total:
             print("No feedback yet. Press Alt+A in an app with annotate.js, pin something and press Send.")
+            return
+        if not items:
+            print(f"No feedback from this checkout ({here}); `feedback list` shows all {total}.")
             return
         now = time.time()
         for i in items:
@@ -1480,10 +1530,22 @@ def cmd_feedback(args) -> None:
             left = sum(p["status"] != "done" for p in i["pins"])
             count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {left} open" if pins and left else ", done" if pins else "")
             page = re.sub(r"^https?://", "", i["url"])
-            where = i["project"] + (f" › {i['worktree']}" if i["worktree"] else "")
+            where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
             print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<16} {page}" + (f"  ({where})" if where else ""))
         return
-    folder = store.feedback_folder(args.target)
+    if args.here:
+        raise UserError("--here only goes with `feedback list`")
+    folder = store.feedback_folder(args.target, here)
+    if is_latest(args.target):
+        meta, _ = store.read_feedback(folder)
+        ctx = meta.get("context") if isinstance(meta.get("context"), dict) else {}
+        if same_checkout(ctx, here) is False:
+            where = (ctx.get("project") or "") + (f" › {ctx['worktree']}" if ctx.get("worktree") else "")
+            print(
+                f"note: no feedback from this checkout ({here}); {folder.name} is the newest from anywhere"
+                + (f", from {where}" if where else ""),
+                file=sys.stderr,
+            )
     if args.pin is not None or args.status or args.reply is not None:
         if args.pin is None:
             raise UserError("--status and --reply need --pin N")
@@ -1500,12 +1562,7 @@ def cmd_feedback(args) -> None:
         print(json.dumps({**meta, "status": status, "path": str(folder)}, indent=2, ensure_ascii=False))
         return
     # To warn when the batch came from another checkout than the one we are in.
-    try:
-        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
-        here = {"toplevel": r.stdout.strip()} if r.returncode == 0 else {}
-    except (OSError, subprocess.SubprocessError):
-        here = {}
-    print(feedback_markdown(folder, meta, status, here), end="")
+    print(feedback_markdown(folder, meta, status, {"toplevel": str(here)}), end="")
 
 
 def cmd_prune(args) -> None:
@@ -1560,6 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--status", choices=PIN_STATUSES, help="mark the pin open, done or question")
     p.add_argument("--reply", help="what you did, or your question; the user sees it next to the pin")
     p.add_argument("--json", action="store_true", help="print the stored batch as JSON")
+    p.add_argument("--here", action="store_true", help="with list: only batches from the checkout you are in")
     p.set_defaults(func=cmd_feedback)
 
     p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
@@ -1793,6 +1851,9 @@ body.keys .card.sel{border-color:rgba(97,175,239,.8);box-shadow:0 0 0 3px var(--
 
 /* feedback from the annotate.js overlay */
 .fcard .cimg{position:relative}
+span.wpill{cursor:default}
+span.wpill:hover{background:hsl(var(--h) 38% 52% / .17)}
+.whead .wbranch{color:var(--faint);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .cimg .noshot{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint);font-size:12px}
 .fnote{flex:1;min-width:0;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fpage{display:flex;align-items:center;gap:8px;height:30px;margin-top:-10px;padding:0 14px;color:var(--faint);font-size:12px;min-width:0}
@@ -1946,7 +2007,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <p class="inbox-tip">Screenshots are named A, B, C… so you can tell an agent “see screenshot B”.</p>
   </section>
   <section class="view off" id="v-feedback">
-    <div class="grid" id="fgrid"></div>
+    <div id="fgrid"></div>
     <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>claude-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
   </section>
 </main>
@@ -1997,6 +2058,7 @@ const S = {
   sel: null,       // selected agent screenshot in the grid
   inSel: null,     // selected inbox screenshot
   fSel: null,      // selected feedback batch
+  fList: [],       // feedback in the order shown: grouped by worktree, newest first
   viewer: null,    // the zoom view: {tab: 'agent' | 'inbox' | 'feedback', id}
   fit: true,
   expanded: false,
@@ -2221,7 +2283,7 @@ function prep(data) {
   }
   for (const it of data.inbox) { it.w = it.width || 0; it.h = it.height || 0; }
   data.feedback = data.feedback || [];
-  for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; }
+  for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || ''); }
   return data;
 }
 
@@ -2501,8 +2563,8 @@ function markACard(scroll) {
 }
 
 // The card next to `current` on screen, across sections.
-function spatial(container, current, dir) {
-  const nodes = [...container.querySelectorAll('.acard')];
+function spatial(container, current, dir, cards = '.acard') {
+  const nodes = [...container.querySelectorAll(cards)];
   if (!nodes.length) return null;
   if (!current || !current.isConnected) return nodes[0];
   if (dir === 'left' || dir === 'right') return nodes[nodes.indexOf(current) + (dir === 'right' ? 1 : -1)] || null;
@@ -2816,7 +2878,7 @@ function fillFCard(n, it) {
   n.querySelector('.fnote').textContent = fSummary(it);
   n.querySelector('.fst').innerHTML = statusHtml(it);
   const url = n.querySelector('.furl');
-  url.textContent = pageOf(it) + (it.worktree ? `  ·  ${it.project} / ${it.worktree}` : '');
+  url.textContent = pageOf(it);
   url.title = it.url;
   const tm = n.querySelector('.ctime');
   tm.textContent = ago(it.t); tm.dataset.t = it.t; tm.title = full(it.t);
@@ -2837,9 +2899,31 @@ function fCardNode(it) {
   fillFCard(n, it);
   return n;
 }
+// "repo / worktree" for a batch, whatever the agent tab is filtered to.
+const fWhere = it => it.project ? it.project + (it.worktree ? ' / ' + it.worktree : '') : 'No git checkout';
+const fHome = it => it.toplevel || it.root || '';
+const fPillHtml = it => `<span class="wpill" style="--h:${hue(it.key)}" title="${esc(fHome(it))}">${esc(fWhere(it))}</span>`;
+// One section per worktree, the one with the newest batch first.
+function fSection(items) {
+  const first = items[0], n = document.createElement('section');
+  const open = items.reduce((k, it) => k + it.pins.filter(p => p.status !== 'done').length, 0);
+  n.className = 'wsec'; n.dataset.key = first.key;
+  n.innerHTML = `<header class="whead">${fPillHtml(first)}`
+    + (first.branch && first.branch !== first.worktree ? `<span class="wbranch">${esc(first.branch)}</span>` : '')
+    + `<span class="wcount">${items.length} batch${items.length === 1 ? '' : 'es'}${open ? ` · ${open} open pin${open === 1 ? '' : 's'}` : ''}</span>`
+    + `<span class="wwhen">latest <span data-t="${first.t}">${ago(first.t)}</span></span></header><div class="grid"></div>`;
+  n.querySelector('.grid').replaceChildren(...items.map(fCardNode));
+  return n;
+}
 function renderFeedback() {
-  const items = S.data.feedback;
-  E.fgrid.replaceChildren(...items.map(fCardNode));
+  const groups = new Map();
+  for (const it of S.data.feedback) {
+    if (!groups.has(it.key)) groups.set(it.key, []);
+    groups.get(it.key).push(it);
+  }
+  S.fList = [...groups.values()].flat();
+  const items = S.fList;
+  E.fgrid.replaceChildren(...[...groups.values()].map(fSection));
   for (const [id, n] of fNodes) if (!items.some(i => i.id === id)) { io.unobserve(n); fNodes.delete(id); }
   E.vFeedback.classList.toggle('is-empty', !items.length);
   if (!items.some(i => i.id === S.fSel)) S.fSel = items[0] ? items[0].id : null;
@@ -2851,14 +2935,12 @@ let selFCard = null;
 function markFCard(scroll) {
   const n = S.fSel ? fNodes.get(S.fSel) : null;
   if (selFCard !== n) { selFCard && selFCard.classList.remove('sel'); n && n.classList.add('sel'); selFCard = n; }
-  if (n && scroll) reveal(E.vFeedback, n);
+  if (n && scroll) reveal(E.vFeedback, n, inFirstRow(n) ? n.closest('.wsec') : n);
 }
 const fItem = id => S.data.feedback.find(i => i.id === id);
-function moveFeedback(delta) {
-  const items = S.data.feedback; if (!items.length) return;
-  const i = Math.max(0, items.findIndex(x => x.id === S.fSel)), j = i + delta;
-  if (j < 0 || j >= items.length) return;
-  S.fSel = items[j].id; markFCard(true);
+function moveFeedback(dir) {
+  const n = spatial(E.fgrid, fNodes.get(S.fSel), dir, '.fcard');
+  if (n) { S.fSel = n.dataset.id; markFCard(true); }
 }
 // The same line the overlay copies after Send.
 const fPrompt = it => `Use the screenshot-inbox skill and address feedback ${it.label} (${it.path})`;
@@ -2874,10 +2956,10 @@ async function deleteFeedback(it) {
   if (!await ask(`Delete feedback ${it.label}?`, 'Delete')) return;
   try {
     await api('DELETE', '/api/item/' + it.id);
-    const i = S.data.feedback.indexOf(it);
+    const i = S.fList.indexOf(it), rest = S.fList.filter(x => x !== it);
     S.data.feedback = S.data.feedback.filter(x => x !== it);
     byId.delete(it.id);
-    const next = S.data.feedback[Math.min(i, S.data.feedback.length - 1)];
+    const next = rest[Math.min(i, rest.length - 1)];
     S.fSel = next ? next.id : null;
     counts(); renderFeedback();
     if (S.viewer && S.viewer.tab === 'feedback') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
@@ -2914,7 +2996,7 @@ async function doFClear() {
 function viewList() {
   const v = S.viewer; if (!v) return [];
   if (v.tab === 'inbox') return S.data.inbox.filter(i => !i.pending);
-  if (v.tab === 'feedback') return S.data.feedback;
+  if (v.tab === 'feedback') return S.fList;
   const it = byId.get(v.id), g = it && S.groupOf.get(it.key);
   return g ? g.items : [];
 }
@@ -2955,7 +3037,7 @@ function inboxCaption(it, i, n) {
 function feedbackCaption(it, i, n) {
   const pins = it.pins.map(p => `${p.n}${PIN_MARK[p.status] || ''} ${p.note || '(no note)'}`).join('  ·  ');
   return `<div class="cap-row"><span class="lbl">${esc(it.label)}</span><span class="title">${esc(it.title || pageOf(it))}</span>`
-    + (it.worktree ? `<span class="grp">${esc(it.project + ' / ' + it.worktree)}</span>` : '')
+    + fPillHtml(it)
     + `<span class="fst">${statusHtml(it)}</span><span class="spacer"></span>`
     + `<span class="when" data-t="${it.t}">${ago(it.t)}</span><span class="pos">${i + 1} / ${n}</span></div>`
     + `<div class="desc more" data-act="details">${esc(it.note ? it.note + '  ·  ' + pins : pins || 'Drawings only')}</div>`
@@ -2968,7 +3050,9 @@ function feedbackDetails(it) {
     + `<span class="preply">${p.reply ? '↳ ' + esc(p.reply) : p.status === 'open' ? '' : esc(p.status)}</span></li>`).join('');
   return `<h3>Feedback ${esc(it.label)} · ${esc(it.title || pageOf(it))}</h3>${it.note ? `<p>${esc(it.note)}</p>` : ''}`
     + (pins ? `<ol class="fpins">${pins}</ol>` : `<p>No pins; ${it.shapes} drawing${it.shapes === 1 ? '' : 's'}.</p>`)
-    + `<p></p><dl><dt>Page</dt><dd>${esc(it.url)}</dd>${it.worktree ? `<dt>Where</dt><dd>${esc(it.project + ' / ' + it.worktree)}${it.branch && it.branch !== it.worktree ? ' · ' + esc(it.branch) : ''}</dd>` : ''}`
+    + `<p></p><dl><dt>Page</dt><dd>${esc(it.url)}</dd>${it.project ? `<dt>Where</dt><dd>${esc(fWhere(it))}</dd>` : ''}`
+    + (it.branch ? `<dt>Branch</dt><dd class="mono">${esc(it.branch)}</dd>` : '')
+    + (fHome(it) ? `<dt>Checkout</dt><dd class="mono">${esc(fHome(it))}</dd>` : '')
     + `<dt>Screenshot</dt><dd>${esc(captureWords(it))}</dd><dt>Sent</dt><dd>${esc(full(it.t))}</dd><dt>Folder</dt><dd class="mono">${esc(it.path)}</dd></dl>`;
 }
 function metaHtml(it) {
@@ -3209,12 +3293,12 @@ function inboxKeys(e, key) {
 }
 
 function feedbackKeys(e, key) {
-  const it = fItem(S.fSel), items = S.data.feedback;
+  const it = fItem(S.fSel), items = S.fList;
   switch (key) {
-    case 'ArrowRight': moveFeedback(1); break;
-    case 'ArrowLeft': moveFeedback(-1); break;
-    case 'ArrowDown': moveFeedback(gridCols(E.fgrid)); break;
-    case 'ArrowUp': moveFeedback(-gridCols(E.fgrid)); break;
+    case 'ArrowRight': moveFeedback('right'); break;
+    case 'ArrowLeft': moveFeedback('left'); break;
+    case 'ArrowDown': moveFeedback('down'); break;
+    case 'ArrowUp': moveFeedback('up'); break;
     case 'Home': if (items[0]) { S.fSel = items[0].id; markFCard(true); } break;
     case 'End': { const l = items[items.length - 1]; if (l) { S.fSel = l.id; markFCard(true); } break; }
     case '0': case '$': { const n = rowEdge(fNodes.get(S.fSel), key === '$'); if (n) { S.fSel = n.dataset.id; markFCard(true); } break; }

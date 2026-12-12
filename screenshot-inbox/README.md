@@ -24,6 +24,9 @@ tunnel.
   [overlay](#annotate-a-running-app), as batches F1, F2… Each card shows the
   page, the worktree and how many pins the agent has done or asked about; zoom
   in and press `i` for every pin with its source and the agent's reply.
+  Batches are grouped by the worktree of the app they came from, under the
+  same coloured pills as the Agent Screenshots tab, with its branch, how many
+  batches and open pins it has, and when the latest arrived.
 
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
@@ -60,8 +63,8 @@ no login; the tunnel is the access control.
 | `screenshot-inbox push IMG... --kind live\|mock --title "..."` | Publish agent screenshots; also `--desc`, `--url`, `--tags`, `--ref C`, `--project`, `--worktree`, `--agent`, `--json` |
 | `screenshot-inbox path C` | Print the file of inbox screenshot C (`latest` for the newest) |
 | `screenshot-inbox list [--inbox]` | List agent screenshots, or your inbox |
-| `screenshot-inbox feedback F3` | Print feedback batch F3 as Markdown for an agent (`latest` for the newest, or the batch's folder) |
-| `screenshot-inbox feedback list` | List feedback batches |
+| `screenshot-inbox feedback F3` | Print feedback batch F3 as Markdown for an agent (`latest` for the newest from the checkout you are in, or the batch's folder) |
+| `screenshot-inbox feedback list [--here]` | List feedback batches, marking those from the checkout you are in (`--here`: only those) |
 | `screenshot-inbox feedback F3 --pin 2 --status done\|question\|open --reply "..."` | Record the agent's answer to a pin; the overlay shows it |
 | `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
 
@@ -212,8 +215,9 @@ do not have to paste the prompt. Not built yet.
 | `Del` | delete | | | | |
 | `esc` | clear search, then worktree, then project | | | | |
 
-The Feedback tab has the inbox's keys for moving, opening, copying the prompt
-and deleting; in its zoom view `i` lists every pin.
+The Feedback tab has the inbox's keys for moving (across its worktree
+sections), opening, copying the prompt and deleting; in its zoom view `i`
+lists every pin.
 
 `Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
 
@@ -229,7 +233,10 @@ feedback/F<n>/status.json               the agent's status and reply per pin
 ```
 
 Feedback numbers continue after a delete and restart at F1 when you clear the
-feedback (it moves to `archive/<stamp>/feedback/`).
+feedback (it moves to `archive/<stamp>/feedback/`). Batches are not split by
+worktree: each records the checkout its app is served from (`context.toplevel`,
+or the Vite root outside git), `feedback latest` prefers batches from the
+checkout you run it in, and `feedback F3` warns when F3 came from another.
 
 The JSON next to each image is the source of truth; delete both to remove a
 screenshot by hand. Thumbnails are made in the browser (there is no image

@@ -36,9 +36,12 @@ The page copies a prompt like `Use the screenshot-inbox skill and address feedba
 
 ```sh
 screenshot-inbox feedback F3        # the batch as Markdown (or the folder path from the prompt)
-screenshot-inbox feedback latest    # the newest batch
+screenshot-inbox feedback latest    # the newest batch from the checkout you are in
 screenshot-inbox feedback list      # every batch: age, pins, how many are open, page, worktree
+screenshot-inbox feedback list --here   # only batches from the checkout you are in
 ```
+
+Every worktree sees the same batches. Each batch belongs to the checkout whose dev server the user annotated, and its source paths are files in that checkout. `latest` picks the newest batch from your checkout; when there is none it takes the newest from anywhere and says so on stderr. `list` marks the batches from your checkout with "this checkout".
 
 The Markdown has a header (page URL, project and worktree, Vite root, viewport, screenshot path and how it was captured) and one section per pin:
 
@@ -59,7 +62,7 @@ Work through it:
    ```
 
    Use `question` when the note is ambiguous instead of guessing, and keep replies to one or two sentences.
-4. If the header says the batch came from another worktree than the one you are in, tell the user before editing; the files may differ.
+4. If the header has a "Heads up" line, the batch came from another checkout than the one you are in. Edit the files in the checkout it names, or ask the user before making the change in yours; never quietly edit your own copy of the same path.
 5. When you are done, summarise per pin. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
 
 If `feedback` says there is none but the user sent some, the overlay may post to another inbox (see the data directory note above), or the Send failed: ask them what the overlay said.
