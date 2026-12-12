@@ -2216,8 +2216,6 @@ select.ptitle:hover{background-color:var(--bg2)}
 .seg button:hover{color:var(--text)}
 .seg button[aria-selected=true]{background:var(--hi);color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 1px 2px rgba(0,0,0,.35)}
 .tabs button{height:28px;padding:0 12px;color:var(--dim)}
-.count{margin-left:7px;color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
-.tabs button[aria-selected=true] .count{color:var(--dim)}
 .tools{display:flex;align-items:center;gap:8px;min-width:0}
 .search{display:flex;align-items:center;gap:7px;height:32px;width:250px;min-width:120px;flex:0 1 250px;padding:0 6px 0 10px;border-radius:9px;background:var(--raise);border:1px solid transparent;transition:border-color .12s,background-color .12s;cursor:text}
 .search:hover{background:var(--raise2)}
@@ -2464,10 +2462,10 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 <header class="top">
   <div class="bar">
     <nav class="seg tabs" role="tablist">
-      <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox<span class="count" id="c-inbox"></span></button>
-      <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span><span class="count" id="c-agent"></span></button>
-      <button role="tab" data-tab="feedback" aria-selected="false">Feedback<span class="count" id="c-feedback"></span></button>
-      <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard<span class="count" id="c-whiteboard"></span></button>
+      <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox</button>
+      <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span></button>
+      <button role="tab" data-tab="feedback" aria-selected="false">Feedback</button>
+      <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard</button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
@@ -2541,7 +2539,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
-const TABS = ['agent', 'inbox', 'feedback', 'whiteboard'];
+const TABS = ['inbox', 'agent', 'feedback', 'whiteboard'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -2580,7 +2578,6 @@ const E = {
   tabs: [...document.querySelectorAll('.tabs button')],
   live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
   search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
-  cInbox: $('c-inbox'), cAgent: $('c-agent'), cFeedback: $('c-feedback'), cWhiteboard: $('c-whiteboard'),
   tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'),
   tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
   vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
@@ -2811,7 +2808,6 @@ function apply(data, fromPoll) {
   S.data = data;
   byId = new Map([...data.agent, ...data.inbox, ...data.feedback].map(i => [i.id, i]));
   if (fromPoll) for (const it of data.agent) if (!known.has(it.id)) S.fresh.add(it.id);
-  counts();
   buildFilters();
   refreshAgent();
   renderInbox();
@@ -2822,13 +2818,6 @@ function apply(data, fromPoll) {
     if (follow && list[0]) v.id = list[0].id;
     if (list.some(i => i.id === v.id)) renderViewer(); else closeViewer();
   }
-}
-
-function counts() {
-  E.cInbox.textContent = S.data.inbox.length || '';
-  E.cAgent.textContent = S.data.agent.length || '';
-  E.cFeedback.textContent = S.data.feedback.length || '';
-  E.cWhiteboard.textContent = S.data.whiteboard.length || '';
 }
 
 let polling = false, online = true, lastOk = Date.now();
@@ -3138,7 +3127,7 @@ async function deleteAgent(it) {
     await api('DELETE', '/api/item/' + it.id);
     const vi = S.viewer ? viewList().indexOf(it) : -1;
     S.data.agent = S.data.agent.filter(x => x.id !== it.id);
-    byId.delete(it.id); counts(); buildFilters(); refreshAgent();
+    byId.delete(it.id); buildFilters(); refreshAgent();
     if (S.viewer && S.viewer.tab === 'agent') {
       const g = S.groupOf.get(it.key), next = g && g.items[Math.min(vi, g.items.length - 1)];
       if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer();
@@ -3252,7 +3241,7 @@ async function deleteInbox(it) {
     S.data.inbox = S.data.inbox.filter(x => x !== it);
     const next = S.data.inbox[Math.min(i, S.data.inbox.length - 1)];
     S.inSel = next ? next.id : null;
-    counts(); renderInbox();
+    renderInbox();
     if (S.viewer && S.viewer.tab === 'inbox') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
     toast(`Deleted ${it.label}`);
   } catch (e) { toast('Could not delete: ' + e.message); }
@@ -3276,7 +3265,7 @@ function addFiles(files) {
     S.uploading++;
     chain = chain.then(() => upload(f, tmp, batch));
   }
-  counts(); renderInbox(); markCard(true);
+  renderInbox(); markCard(true);
 }
 async function batchDone(batch) {
   if (--batch.left > 0 || !batch.items.length) return;
@@ -3303,7 +3292,7 @@ async function upload(file, tmp, batch) {
     const url = localSrc.get(tmp.id); if (url) URL.revokeObjectURL(url);
     localSrc.delete(tmp.id);
     S.data.inbox = S.data.inbox.filter(x => x !== tmp);
-    counts(); renderInbox();
+    renderInbox();
     toast('Upload failed: ' + e.message);
   } finally {
     S.uploading--;
@@ -3359,7 +3348,7 @@ async function doClear() {
   try {
     const r = await api('POST', '/api/inbox/clear');
     S.data.inbox = S.data.inbox.filter(i => i.pending);
-    counts(); renderInbox();
+    renderInbox();
     toast(`Cleared ${r.cleared} — next paste is A`);
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
@@ -3473,7 +3462,7 @@ async function deleteFeedback(it) {
     byId.delete(it.id);
     const next = rest[Math.min(i, rest.length - 1)];
     S.fSel = next ? next.id : null;
-    counts(); renderFeedback();
+    renderFeedback();
     if (S.viewer && S.viewer.tab === 'feedback') { if (next) { S.viewer.id = next.id; renderViewer(); } else closeViewer(); }
     toast(`Deleted ${it.label}`);
   } catch (e) { toast('Could not delete: ' + e.message); }
@@ -3497,7 +3486,7 @@ async function doFClear() {
   try {
     const r = await api('POST', '/api/feedback/clear');
     S.data.feedback = [];
-    counts(); renderFeedback();
+    renderFeedback();
     toast(`Cleared ${r.cleared} — next batch is F1`);
   } catch (e) { toast('Could not clear: ' + e.message); }
 }
