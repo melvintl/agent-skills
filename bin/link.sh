@@ -33,6 +33,7 @@ BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 MODE="apply"
 PREFIX=""
 problems=0
+manual=0
 
 usage() {
   cat <<'EOF'
@@ -59,6 +60,8 @@ fi
 
 report() { printf '%-14s %-7s %s\n' "$PREFIX$1" "$2" "$3"; }
 problem() { report "$@"; problems=$((problems + 1)); }
+# A problem the link command cannot fix, such as a file of the user's in the way.
+by_hand() { problem "$@"; manual=$((manual + 1)); }
 die() { echo "error: $*" >&2; exit 2; }
 
 run() {
@@ -312,7 +315,8 @@ doctor() {
       current="$(state "$dir" "$name")"
       case "$current" in
         ok) report ok "$agent" "$name" ;;
-        foreign) problem blocked "$agent" "$(describe "$dir/$name")" ;;
+        foreign) by_hand blocked "$agent" "$(describe "$dir/$name")" ;;
+        missing) problem "not linked" "$agent" "$name" ;;
         *) problem "$current" "$agent" "$name" ;;
       esac
     done < <(skill_names)
@@ -330,7 +334,8 @@ doctor() {
     current="$(command_state "$name" "$path")"
     case "$current" in
       ok) report ok bin "$name" ;;
-      foreign) problem blocked bin "$(describe "$BIN_DIR/$name")" ;;
+      foreign) by_hand blocked bin "$(describe "$BIN_DIR/$name")" ;;
+      missing) problem "not linked" bin "$name" ;;
       *) problem "$current" bin "$name" ;;
     esac
   done
@@ -345,11 +350,19 @@ doctor() {
   for path in "$pi_dir"/*; do
     name="${path##*/}"
     if [[ -e "$path" && -e "$SHARED_SKILLS/$name" ]]; then
-      problem clash pi "$name is in both $pi_dir and $SHARED_SKILLS"
+      by_hand clash pi "$name is in both $pi_dir and $SHARED_SKILLS"
     fi
   done
 
-  echo "$problems problem(s)"
+  if ((problems == 0)); then
+    echo "0 problem(s)"
+  elif ((manual == 0)); then
+    echo "$problems problem(s); run 'make link' to fix them"
+  elif ((manual == problems)); then
+    echo "$problems problem(s); fix the ones marked blocked or clash by hand"
+  else
+    echo "$problems problem(s); run 'make link' to fix all but the $manual marked blocked or clash, which need fixing by hand"
+  fi
   if ((problems)); then
     exit 1
   fi
