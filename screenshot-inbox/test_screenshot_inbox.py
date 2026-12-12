@@ -1397,6 +1397,19 @@ class PlanPictureTest(unittest.TestCase):
         # A pin may name its node by label or by id ("P" above); both are fine.
         self.assertNotIn("How old?", text)
 
+    def test_question_options_and_the_recommended_one(self):
+        spec = picture()
+        q = spec["architecture"]["after"]["pins"][1]
+        # Options are text or {label, description}; recommended names one by label.
+        q["options"] = ["7 days", {"label": "30  Days", "description": "Keeps a month of reports."}]
+        q["recommended"] = "30 days"
+        self.assertEqual(si.plan_spec(with_block(spec))[1], [])
+        q["options"].append({"description": "no label"})
+        q["recommended"] = "90 days"
+        text = "\n".join(si.plan_spec(with_block(spec))[1])
+        self.assertIn("question “How old?” has an option that is neither text nor an object with a label", text)
+        self.assertIn("question “How old?” recommends “90 days”, which is not one of its options", text)
+
     def test_what_agents_write_without_being_told(self):
         # A step listing pins drawn on a diagram by id, and + on a files path:
         # both read naturally, so both are accepted.
