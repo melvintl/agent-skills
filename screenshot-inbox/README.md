@@ -180,6 +180,33 @@ session log for its last message: Claude Code's transcript format is not a
 documented interface, and pi keeps its own, so the agent sends the text
 itself.
 
+### A picture of the plan
+
+A plan whose markdown ends in a ```` ```whiteboard ```` block (see the
+screenshot-inbox skill for its shape) gets a picture, in the style of a
+whiteboard report: **30 s** shows the goal, a Today and an After diagram with
+the top risks and up to three open questions pinned on their nodes, the
+questions as cards to answer, and a footprint of the files the plan touches,
+sized by how many steps touch each. **Deep** adds every pin and one chapter
+per step, with its diagram if it has one, else its text. **Text** is the plan
+as written, as before; the block itself is not shown there.
+
+- The plan's card in the Plans tab shows its After diagram, once the plan's
+  page has been opened for that version: the page draws a PNG and saves it
+  (`POST /api/plans/P<n>/thumb?v=<k>`), so the tab never loads Mermaid.
+- Click a node or a pin to comment on it or mark it for removal; answer a
+  question on its card. These are notes like any other, and the agent reads
+  which node, pin or question each one is about.
+- On v2 the picture shows what changed since v1: nodes tagged new or changed,
+  dropped nodes as ghosts, answered questions turned into decisions, pins whose
+  level changed. Your notes on v1 are checked against it.
+- Publishing stays fast. The page draws the picture in the browser with
+  Mermaid, loaded from the same pinned CDN file as whiteboard reports, and only
+  for a plan that has a block. `screenshot-inbox plan` checks only that the
+  block parses, that pins sit on real nodes, and the named files and symbols
+  (one `git grep`). Every problem is a warning on the page; the plan is always
+  published, as text if the block can't be drawn.
+
 ### Hold edits and plan mode
 
 Both are Claude Code hooks, off unless you add them to
@@ -352,10 +379,13 @@ cross-origin request, and only from `http://localhost:*`,
 Every other write still needs the `X-Screenshot-Inbox` header that other
 origins cannot send.
 
-`POST /api/plans/P<n>/decide` and `/gate` answer only the inbox's own pages:
-they are not CORS paths, so no other page can add the write header. A
-plan's page renders its markdown with its own small renderer that escapes the
-text first, and loads nothing from a CDN.
+`POST /api/plans/P<n>/decide`, `/gate` and `/thumb` answer only the inbox's
+own pages: they are not CORS paths, so no other page can add the write header.
+A plan's page renders its markdown with its own small renderer that escapes
+the text first. A plan without a picture loads nothing from a CDN; one with a
+picture loads Mermaid from the same pinned file, with its integrity hash, as
+whiteboard reports, and draws with Mermaid's strict security level. A
+thumbnail must be a PNG of at most 200 KB and is served as an image.
 
 `POST /api/wb/ask` and `POST /api/wb/review` answer only the inbox's own pages (the reports it
 serves), and only names reports in the whiteboard directory. A report's page
@@ -407,6 +437,7 @@ agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and its conversation with the agent
 plans/P<n>/plan.json + v<k>.md          a plan: where it came from, each version's text, your decisions and notes
+plans/P<n>/thumb-v<k>.png               a picture's thumbnail for its card, drawn by the plan page
 .thumbs/<id>                            thumbnails, made by the browser
 ```
 

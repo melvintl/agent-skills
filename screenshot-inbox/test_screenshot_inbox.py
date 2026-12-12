@@ -1321,6 +1321,230 @@ class PlanStoreTest(unittest.TestCase):
         self.assertFalse(si.plan_hook_waiting({**plan, "hook": {"pid": os.getpid(), "v": 2}}))
 
 
+def picture(**over):
+    """A plan's whiteboard spec: Today and After, two steps."""
+    spec = {
+        "goal": "Prune old reports on a timer; nothing else changes.",
+        "architecture": {
+            "before": {"mermaid": 'flowchart TD\n  A["Inbox"] --> B["Reports"]'},
+            "after": {
+                "mermaid": 'flowchart TD\n  A["Inbox"]:::changed --> P["Pruner"]:::added\n  P -->|"older than 7 days"| B["Reports"]',
+                "notes": {"Pruner": "Runs at start-up."},
+                "code": {"Pruner": "+app/prune.py::prune"},
+                "pins": [
+                    {"id": "keep", "node": "Pruner", "kind": "risk", "level": "high", "top": True, "label": "Deletes a report still open", "text": "Skip reports with waiting questions."},
+                    {"id": "days", "node": "P", "kind": "question", "ask": 1, "label": "How old?", "options": ["7 days", "30 days"]},
+                ],
+            },
+        },
+        "files": [{"path": "app/main.py", "symbols": {"start": "changed"}}],
+        "steps": [
+            {"id": "prune", "section": "1. Prune", "title": "A pruner", "touches": ["+app/prune.py::prune", "app/main.py::start"]},
+            {"id": "docs", "section": "2. Docs", "title": "Docs say so", "touches": ["README.md", "app/main.py"]},
+        ],
+    }
+    spec.update(over)
+    return spec
+
+
+PLAN_WITH_STEPS = "# Prune old reports\n\n## Steps\n\n### 1. Prune\n\nA pruner.\n\n### 2. Docs\n\nSay so.\n\n## Open questions\n\n- How old is old?\n"
+
+
+def with_block(spec, body=PLAN_WITH_STEPS):
+    return body + "\n```whiteboard\n" + (spec if isinstance(spec, str) else json.dumps(spec)) + "\n```\n"
+
+
+class PlanPictureTest(unittest.TestCase):
+    """The ```whiteboard block: parsing, warnings, the checks, footprint, diff."""
+
+    def test_the_block_is_split_off_and_parsed(self):
+        body, src = si.plan_split(with_block(picture()))
+        self.assertEqual(body, PLAN_WITH_STEPS)
+        self.assertEqual(json.loads(src)["goal"], picture()["goal"])
+        self.assertEqual(si.plan_split(PLAN), (PLAN, None))
+        self.assertEqual(si.plan_spec(PLAN), (None, []))
+        spec, warnings = si.plan_spec(with_block(picture()))
+        self.assertEqual((spec["goal"], warnings), (picture()["goal"], []))
+        # Two blocks: the last one is drawn, and the page says so.
+        two = with_block({"x": 1}) + "\n```whiteboard\n" + json.dumps(picture()) + "\n```\n"
+        spec, warnings = si.plan_spec(two)
+        self.assertEqual(spec["goal"], picture()["goal"])
+        self.assertIn("more than one whiteboard block", warnings[0])
+
+    def test_a_broken_block_is_a_warning_never_an_error(self):
+        for text, why in [(with_block("{not json"), "not valid JSON"), (with_block("[1]"), "must be a JSON object"),
+                          (with_block({"goal": "x"}), "no architecture.after"),
+                          (with_block({"architecture": {"after": {"mermaid": " "}}}), "no architecture.after")]:
+            spec, warnings = si.plan_spec(text)
+            self.assertIsNone(spec)
+            self.assertIn(why, warnings[0])
+            self.assertIn("text only", warnings[0])
+
+    def test_warnings_name_what_is_wrong(self):
+        spec = picture()
+        after = spec["architecture"]["after"]
+        after["pins"] += [{"id": "keep", "node": "Nowhere", "kind": "worry", "label": "Odd"},
+                          {"id": "q2", "node": "Inbox", "kind": "question", "ask": 4, "label": "Which?"}]
+        after["notes"]["Ghost"] = "no such node"
+        spec["steps"][1]["section"] = "9. Missing"
+        spec["files"].append({"path": "x.py", "change": "moved"})
+        _, warnings = si.plan_spec(with_block(spec))
+        text = "\n".join(warnings)
+        for part in ["pin “Odd” is on “Nowhere”, which is not a node", "pin “Odd” has kind 'worry'", "two pins have the id 'keep'",
+                     "question “Which?” has ask 4, but the plan lists 1 open question", "notes for “Ghost”",
+                     "section “9. Missing” is not a heading", "x.py has change 'moved'"]:
+            self.assertIn(part, text)
+        # A pin may name its node by label or by id ("P" above); both are fine.
+        self.assertNotIn("How old?", text)
+
+    def test_what_agents_write_without_being_told(self):
+        # A step listing pins drawn on a diagram by id, and + on a files path:
+        # both read naturally, so both are accepted.
+        spec = picture(files=[{"path": "+app/prune.py"}])
+        spec["steps"][0]["pins"] = ["keep", "days"]
+        spec["steps"][1]["pins"] = ["nope"]
+        _, warnings = si.plan_spec(with_block(spec))
+        self.assertEqual(warnings, ["step:docs: lists pin 'nope', which no diagram or step defines"])
+        self.assertEqual(si.plan_targets(spec)["app/prune.py"]["change"], "added")
+
+    def test_mermaid_nodes(self):
+        flow = 'flowchart LR\n  A["Check it"] --> B{"OK?"}\n  B -->|yes| C(Run)\n  B -- no --> D\n  D --> E[(Store)]:::added\n  classDef x fill:#fff\n  %% a comment\n'
+        self.assertEqual(si.mermaid_nodes(flow), {"A": "Check it", "B": "OK?", "C": "Run", "E": "Store", "D": "D"})
+        state = 'stateDiagram-v2\n  [*] --> Waiting\n  Waiting --> Done: approve\n  state "Changes asked" as Changes\n  Waiting --> Changes'
+        self.assertEqual(si.mermaid_nodes(state), {"Changes": "Changes asked", "Waiting": "Waiting", "Done": "Done"})
+        seq = "sequenceDiagram\n  participant S as Inbox server\n  actor U\n  S->>U: hi"
+        self.assertEqual(si.mermaid_nodes(seq), {"S": "Inbox server", "U": "U"})
+
+    def test_checks_against_the_checkout(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        top = Path(tmp.name)
+        (top / "app").mkdir()
+        (top / "app" / "main.py").write_text("PAGE = 1\n\n\ndef start(store, deliver=None):\n    pass\n")
+        (top / "README.md").write_text("x\n")
+        git(top, "init", "-q", "-b", "main")
+        git(top, "add", ".")
+        spec = picture(files=[{"path": "app/main.py", "symbols": {"start": "changed", "PAGE": "changed", "deliver": "added", "gone": "changed"}},
+                              {"path": "README.md", "change": "added"}, {"path": "lib/x.py", "change": "changed"}])
+        warnings, lines = si.plan_spec_checks(spec, top)
+        self.assertEqual(lines, {"app/main.py::PAGE": 1, "app/main.py::start": 4})
+        text = "\n".join(warnings)
+        self.assertIn("README.md is marked new, but it already exists", text)
+        self.assertIn("lib/x.py does not exist", text)
+        self.assertIn("gone is not defined in app/main.py", text)
+        # `deliver` only appears as a parameter, so a new `deliver` is fine.
+        self.assertNotIn("deliver", text)
+        # The plan's own new file (+app/prune.py) is not there yet, which is right.
+        self.assertNotIn("prune", text)
+        # Outside git: the symbols are not checked, and the page says so.
+        plain = tempfile.TemporaryDirectory()
+        self.addCleanup(plain.cleanup)
+        (Path(plain.name) / "app").mkdir()
+        (Path(plain.name) / "app" / "main.py").write_text("def start(): pass\n")
+        warnings, _ = si.plan_spec_checks(picture(), Path(plain.name))
+        self.assertIn("symbols: not checked", "\n".join(warnings))
+
+    def test_footprint_counts_the_steps_that_touch_each_file(self):
+        rows = si.plan_footprint(picture())
+        self.assertEqual([(r["path"], r["steps"], r["change"], r["role"]) for r in rows], [
+            ("app/main.py", 2, "changed", "logic"), ("README.md", 1, "changed", "docs"), ("app/prune.py", 1, "added", "logic")])
+        spec = picture(steps=[{"id": "t", "touches": ["tests/test_prune.py", "app/main.py", "app/main.py::start"]}])
+        rows = {r["path"]: r for r in si.plan_footprint(spec)}
+        self.assertEqual(rows["app/main.py"]["steps"], 1)  # one step, however often it names the file
+        self.assertEqual(rows["tests/test_prune.py"]["role"], "tests")
+        self.assertEqual(rows["app/prune.py"]["steps"], 0)  # named only on a node, in no step
+
+    def test_the_diff_between_versions(self):
+        old, new = picture(), json.loads(json.dumps(picture()))
+        a = new["architecture"]["after"]
+        a["mermaid"] = ('flowchart TD\n  A["Inbox"]:::changed --> P["Report pruner"]:::added\n'
+                        '  P --> B["Reports"]\n  P --> L["Log"]:::added')
+        a["notes"] = {"Report pruner": "Runs every hour."}
+        q = a["pins"][1]
+        q.update(kind="decision", basis="documented", label="30 days")
+        a["pins"][0]["level"] = "medium"
+        a["pins"].append({"id": "log", "node": "Log", "kind": "risk", "level": "low", "label": "Log grows"})
+        new["architecture"]["before"]["mermaid"] = 'flowchart TD\n  A["Inbox"] --> B["Reports"]'
+        d = si.plan_spec_diff(old, new)
+        after = d["diagrams"]["after"]
+        self.assertEqual(after["added"], ["Log"])
+        self.assertEqual(after["removed"], [])
+        self.assertEqual(after["renamed"], {"Report pruner": "Pruner"})  # same id P, new label
+        self.assertIn("Report pruner", after["changed"])
+        self.assertFalse(d["diagrams"]["before"]["redrawn"])
+        self.assertEqual(d["pins"], {"days": "answered", "keep": "high → medium", "log": "new"})
+        a["mermaid"] = 'flowchart TD\n  A["Inbox"] --> B["Reports"]'
+        self.assertEqual(si.plan_spec_diff(old, new)["diagrams"]["after"]["removed"], [{"id": "P", "label": "Pruner"}])
+        self.assertEqual(si.plan_spec_diff(None, new), {"diagrams": {}, "pins": {}})
+
+
+class PlanPictureStoreTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.top = self.tmp / "repo"
+        (self.top / "app").mkdir(parents=True)
+        (self.top / "app" / "main.py").write_text("def start():\n    pass\n")
+        (self.top / "README.md").write_text("x\n")
+        git(self.top, "init", "-q", "-b", "main")
+        self.plans = si.Plans(self.tmp / "data")
+        self.ctx = {"project": "repo", "worktree": "main", "branch": "main", "toplevel": str(self.top)}
+        self.src = {"kind": "file", "path": str(self.top / "plan.md"), "name": "plan.md"}
+
+    def test_published_with_its_picture(self):
+        spec = picture()
+        spec["files"][0]["symbols"]["stop"] = "changed"  # not defined: a warning
+        folder, plan = self.plans.publish(with_block(spec), self.src, self.ctx)
+        self.assertEqual(plan["versions"][0]["lines"], {"app/main.py::start": 1})
+        self.assertIn("stop is not defined", plan["versions"][0]["checks"][0])
+        full = self.plans.full(folder)
+        v1 = full["versions"][0]
+        self.assertEqual(v1["text"], PLAN_WITH_STEPS)  # the Text tab shows the plan without its block
+        self.assertNotIn("checks", v1)
+        self.assertEqual((v1["spec"]["goal"], v1["has_block"], v1["diff"]), (spec["goal"], True, None))
+        self.assertIn("stop is not defined", "\n".join(v1["warnings"]))
+        self.assertEqual(v1["footprint"][0]["path"], "app/main.py")
+        card = self.plans.summary(folder, plan)
+        self.assertEqual(card["excerpt"], "A pruner.")
+        self.assertEqual(card["picture"], {"goal": spec["goal"], "questions": 1, "risks": 1, "top_risk": "high", "steps": 2, "files": 3})
+        # v2 answers the question: the page gets the diff against v1.
+        spec["architecture"]["after"]["pins"][1].update(kind="decision", label="7 days")
+        self.plans.publish(with_block(spec).replace("A pruner.", "A pruner, hourly."), self.src, self.ctx)
+        v2 = self.plans.full(folder)["versions"][1]
+        self.assertEqual(v2["diff"]["pins"], {"days": "answered"})
+        # A plan without a block, or with a broken one, is published as text.
+        other = {**self.src, "path": str(self.top / "b.md"), "name": "b.md"}
+        folder, plan = self.plans.publish(PLAN, other, self.ctx)
+        v = self.plans.full(folder)["versions"][0]
+        self.assertEqual((v["spec"], v["warnings"], v["has_block"], self.plans.summary(folder, plan)["picture"]), (None, [], False, None))
+        folder, _ = self.plans.publish(with_block("{oops"), {**other, "path": "/c.md"}, self.ctx)
+        v = self.plans.full(folder)["versions"][0]
+        self.assertEqual((v["spec"], v["has_block"]), (None, True))
+        self.assertIn("not valid JSON", v["warnings"][0])
+
+    def test_notes_on_the_picture_keep_their_anchor(self):
+        folder, plan = self.plans.publish(with_block(picture()), self.src, self.ctx)
+        review = self.plans.decide(folder, 1, "changes", [
+            {"kind": "comment", "quote": "Pruner", "text": "Hourly?", "anchor": {"type": "node", "diagram": "after", "id": "P", "label": "Pruner", "x": "dropped"}},
+            {"kind": "remove", "quote": "Deletes a report still open", "text": "", "anchor": {"type": "pin", "pin": "keep"}},
+            {"kind": "answer", "quote": "How old is old?", "text": "30 days", "anchor": {"type": "question", "pin": "days", "ask": 1}},
+            {"kind": "comment", "quote": "A pruner.", "text": "Say where.", "anchor": {"type": "elsewhere"}},
+            {"kind": "general", "text": "Fine otherwise.", "anchor": {"type": "pin", "pin": "keep"}},
+        ])
+        notes = review["notes"]
+        self.assertEqual(notes[0]["anchor"], {"type": "node", "diagram": "after", "id": "P", "label": "Pruner"})
+        self.assertEqual(notes[2]["anchor"], {"type": "question", "pin": "days", "ask": 1})
+        self.assertNotIn("anchor", notes[3])  # not a node, pin or question
+        self.assertNotIn("anchor", notes[4])  # a note on the whole plan has no place
+        text = si.plan_markdown(folder, self.plans.read(folder))
+        self.assertIn("1. Comment on “Pruner” (node P in the after diagram of the whiteboard block)", text)
+        self.assertIn("2. Remove “Deletes a report still open” (pin keep in the whiteboard block)", text)
+        self.assertIn("3. Answer to “How old is old?” (question pin days in the whiteboard block)", text)
+        self.assertIn("4. Comment on “A pruner.”\n", text)
+        self.assertIn("Update the whiteboard block too: keep each pin's id", text)
+
+
 class PlanCliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1365,6 +1589,20 @@ class PlanCliTest(unittest.TestCase):
         self.assertIn("--gate, --title and --plan go with publishing", self.cli("plan", "P1", "--gate").stderr)
         self.assertIn("no plan P5", self.cli("plan", "P5").stderr)
         self.assertIn("nope.md: No such file", self.cli("plan", "nope.md").stderr)
+
+    def test_a_plan_with_a_picture_is_never_refused(self):
+        (self.work / "app.py").write_text("def start():\n    pass\n")
+        spec = picture(files=[{"path": "app.py", "symbols": {"start": "changed", "stop": "changed"}}])
+        (self.work / "plans" / "pic.md").write_text(with_block(spec))
+        r = self.cli("plan", "plans/pic.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("The page draws its picture from the whiteboard block;", r.stdout)
+        self.assertIn("stop is not defined in app.py", r.stdout)
+        (self.work / "plans" / "bad.md").write_text(with_block("{not json"))
+        r = self.cli("plan", "plans/bad.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("The page shows the text only; 1 warning", r.stdout)
+        self.assertIn("Plan P2 v1 is up for review", r.stdout)
 
     def test_a_message_on_stdin(self):
         r = self.cli("plan", "-", "--title", "Plan from the chat", stdin="1. Do it.\n")
@@ -1471,6 +1709,29 @@ class PlanServerTest(unittest.TestCase):
         r, out = self.decide({"v": 1, "decision": "approved", "notes": [{"kind": "general", "text": "Mind the tests."}]})
         self.assertEqual((out["via"], out["delivery"]["sent"]), ("hook", True))
         self.assertIn("Read my notes on it first.", self.handed[-1][1])
+
+    def test_the_plan_page_saves_a_thumbnail_for_the_card(self):
+        def post(v, body, write=True):
+            h = {"Content-Type": "image/png", **({"X-Screenshot-Inbox": "1"} if write else {})}
+            r, data = self.request("POST", f"/api/plans/P1/thumb?v={v}", body, h)
+            return r.status, json.loads(data)
+        # A plan with a picture: the card has no thumbnail until the page saves one.
+        self.store.plans.publish(with_block(picture()), {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "")
+        self.assertEqual(post(2, png(), write=False)[0], 403)
+        self.assertEqual(post(2, b"<svg/>"), (400, {"error": "a plan's thumbnail is a PNG"}))
+        self.assertEqual(post(2, png() + b"x" * si.MAX_PLAN_THUMB)[1], {"error": "a plan's thumbnail is at most 200 KB"})
+        self.assertEqual(post(3, png()), (400, {"error": "P1 has no v3"}))
+        self.assertEqual(self.request("POST", "/api/plans/P1/thumb", png(), {"X-Screenshot-Inbox": "1"})[0].status, 400)
+        self.assertEqual(post(2, png()), (200, {"thumb": "/api/plans/P1/thumb/2"}))
+        r, body = self.request("GET", "/api/plans/P1/thumb/2")
+        self.assertEqual((r.status, r.getheader("Content-Type"), body), (200, "image/png", png()))
+        self.assertEqual(self.request("GET", "/api/plans/P1/thumb/1")[0].status, 404)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "/api/plans/P1/thumb/2")
+        self.assertEqual([v["thumb"] for v in self.store.plans.full(self.folder)["versions"]], [False, True])
+        # A new version has no thumbnail until the page draws it.
+        self.store.plans.publish(with_block(picture(goal="Another goal.")), {"kind": "file", "path": str(self.tmp / "p.md"), "name": "p.md"}, self.ctx)
+        self.assertEqual(self.store.snapshot()[0]["plans"][0]["thumb"], "")
 
     def test_clear_plans_from_the_page(self):
         r, _ = self.request("POST", "/api/plans/clear", "", {"Content-Length": "0"})
