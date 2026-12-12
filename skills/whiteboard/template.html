@@ -378,11 +378,11 @@ body.can-ask .hunk-body :is(.d2h-code-linenumber, .d2h-code-side-linenumber):not
 .rv-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); white-space: nowrap; }
 .rv-kind.k-concern { color: var(--mod); } .rv-kind.k-nit { color: var(--muted); }
 .rv-note.k-concern { border-left-color: var(--mod); } .rv-note.k-nit { border-left-color: var(--border-strong); }
-.verdict { display: inline-flex; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; white-space: nowrap; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
-.verdict.v-done { color: var(--add); background: var(--add-soft); border-color: transparent; }
-.verdict.v-question { color: var(--mod); background: var(--mod-soft); border-color: transparent; }
-.verdict.v-will-change { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
-.verdict.v-open { font-weight: 500; text-transform: none; letter-spacing: normal; font-style: italic; background: transparent; border-color: transparent; }
+.rv-verdict { display: inline-flex; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; white-space: nowrap; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
+.rv-verdict.v-done { color: var(--add); background: var(--add-soft); border-color: transparent; }
+.rv-verdict.v-question { color: var(--mod); background: var(--mod-soft); border-color: transparent; }
+.rv-verdict.v-will-change { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.rv-verdict.v-open { font-weight: 500; text-transform: none; letter-spacing: normal; font-style: italic; background: transparent; border-color: transparent; }
 .rv-box { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--panel); font-family: var(--sans); }
 .rv-box textarea, #rv textarea { width: 100%; min-height: 60px; resize: vertical; font: inherit; font-size: 13.5px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg); color: var(--text); }
 .rv-box .row, #rv .row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); min-width: 0; flex-wrap: wrap; }
@@ -1251,7 +1251,7 @@ function rvCard(r, c) {
   const k = c.kind, show = r ? `${r.label}|${c.n}` : `draft|${c.id}`;
   return `<article class="qa-q rv-c s-${esc(c.status || "draft")}${r && c.waiting && c.status !== "open" ? " waiting" : ""}"><header><b>${r ? c.label : "C" + (RV.draft.indexOf(c) + 1)}</b>
       <span class="rv-kind k-${esc(k)}">${esc(KINDS[k]?.[0] || k)}</span><a href="#" class="where" data-rv-show="${esc(show)}" title="Show it on the page">${esc(rvWhere(c))}</a><span class="sp"></span>
-      ${r ? `<span class="verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>` : `<button class="ib" data-rv-del="${esc(c.id)}" title="Remove from the draft" aria-label="Remove">✕</button>`}</header>
+      ${r ? `<span class="rv-verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>` : `<button class="ib" data-rv-del="${esc(c.id)}" title="Remove from the draft" aria-label="Remove">✕</button>`}</header>
     ${r ? rvMsgs(c) : `<div class="qa-msg user"><div class="body">${esc(c.text)}</div></div>`}
     ${r && c.waiting && c.status !== "open" ? `<div class="qa-wait">Your reply is waiting for the agent…</div>` : ""}
     ${r ? `<footer><button class="ib" data-rv-reply="${c.n}">Reply</button></footer>` : ""}</article>`;
@@ -1413,7 +1413,7 @@ function rvItems() {
 function rvNote(c) {
   return `<div class="rv-note k-${esc(c.kind)}${c.draft ? " draft" : ""}" data-rv-note="${esc(c.show)}" title="Open it in your review">
     <span class="rv-kind k-${esc(c.kind)}">${esc(KINDS[c.kind]?.[0] || c.kind)}</span><span class="txt">${esc(c.text)}</span>
-    <span class="who">${c.draft ? `${c.label} · draft` : `${esc(c.label)} <span class="verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>`}</span>
+    <span class="who">${c.draft ? `${c.label} · draft` : `${esc(c.label)} <span class="rv-verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>`}</span>
     ${c.answer ? `<div class="ans">${md(c.answer)}</div>` : ""}</div>`;
 }
 function rvDecorate(card) {

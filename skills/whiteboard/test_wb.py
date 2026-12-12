@@ -693,6 +693,12 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         self.assertIn('class="rv-hint rv-only"', html)
         self.assertIn(".rv-only { display: none !important; }", (HERE / "template.html").read_text())
 
+    def test_review_verdict_badges_leave_the_verdict_strip_alone(self):
+        # The strip is .verdict; a second top-level .verdict rule restyles it.
+        css = (HERE / "template.html").read_text()
+        self.assertEqual(len(re.findall(r"^\.verdict \{", css, re.M)), 1)
+        self.assertIn('<span class="rv-verdict v-', css)
+
     def test_layout_puts_pictures_first_and_states_each_pin_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             spec = spec_fixture()
