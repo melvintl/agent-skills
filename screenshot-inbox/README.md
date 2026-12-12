@@ -47,9 +47,13 @@ approved. A section's pill filters to it. Each tab remembers its filters in the
 browser; the waiting counts and the Plans tab's dot ignore them, and **Clear**
 still clears everything.
 
-The server is one Python file, standard library only (Python 3.10+). The
-overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
-dependencies either. The agent side is the
+The server is Python, standard library only (Python 3.10+):
+`screenshot_inbox.py` is the command and the server, with plans in
+`inboxapp/plans.py` and the helpers they share in `inboxapp/util.py`. Its
+two pages, the inbox and a plan's review page, are plain HTML, CSS and JS in
+`web/`, read on every request: an edit shows on reload, without a build step
+or a restart. The overlay (`annotate/annotate.js`) and the Vite plugin
+(`annotate/`) have no dependencies either. The agent side is the
 [`screenshot-inbox` skill](../skills/screenshot-inbox/SKILL.md), and the
 [`inbox-plan` skill](../skills/inbox-plan/SKILL.md) for plans.
 

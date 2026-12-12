@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Screenshot Inbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='6' width='26' height='20' rx='5' fill='none' stroke='%2361afef' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%2361afef'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/web/inbox.css">
+</head>
+<body class="boot">
+<header class="top">
+  <div class="bar">
+    <nav class="seg tabs" role="tablist">
+      <button role="tab" data-tab="inbox" aria-selected="false"><span class="lg">Screenshot </span>Inbox</button>
+      <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span></button>
+      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
+      <button role="tab" data-tab="feedback" aria-selected="false">Feedback</button>
+      <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard</button>
+    </nav>
+    <span class="spacer"></span>
+    <div class="tools" id="t-inbox" hidden>
+      <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+      <span id="clear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="clear">Clear<span class="lg"> inbox</span></button></span>
+    </div>
+    <div class="tools" id="t-feedback" hidden>
+      <span id="fclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button></span>
+    </div>
+    <div class="tools" id="t-whiteboard" hidden><span class="wbwait" id="wbwait"></span></div>
+    <div class="tools" id="t-plans" hidden><span class="wbwait" id="plwait"></span>
+      <span id="plclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="plclear">Clear<span class="lg"> plans</span></button></span>
+    </div>
+    <span class="live" id="live"><i></i><span id="live-t">live</span></span>
+    <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
+  </div>
+  <!-- The filter rows of each tab that has them, made by filterBar(). -->
+</header>
+<main>
+  <section class="view off" id="v-agent">
+    <div id="sections"></div>
+    <div class="empty" id="a-none"><div><h2>No agent screenshots yet</h2><p>Agents publish them with <code>screenshot-inbox push shot.png --kind live --title "…"</code></p></div></div>
+    <div class="empty" id="a-empty" hidden></div>
+  </section>
+  <section class="view off" id="v-inbox">
+    <div class="paste" id="paste" role="button" tabindex="0" aria-label="Paste a screenshot from the clipboard">
+      <div class="paste-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 4.5V3.8c0-.7.6-1.3 1.3-1.3h3.4c.7 0 1.3.6 1.3 1.3v.7"/><path d="M9 11h6M9 15h4"/></svg></div>
+      <div><div class="paste-title" id="paste-title"></div><div class="paste-sub" id="paste-sub"></div></div>
+    </div>
+    <div class="grid" id="grid"></div>
+    <p class="inbox-tip">Screenshots are named A, B, C… so you can tell an agent “see screenshot B”.</p>
+  </section>
+  <section class="view off" id="v-whiteboard">
+    <div id="wbgrid"></div>
+    <div class="empty" id="wb-empty"><div><h2>No whiteboard reports yet</h2><p>Ask an agent to <b>whiteboard</b> a branch or PR. Its reports in <code id="wb-dir">~/.cache/whiteboard</code> show up here;<br>open one to ask the agent about a pin, the verdict or a chapter, and read its answers on the page.</p></div></div>
+    <div class="empty" id="wb-nomatch" hidden></div>
+  </section>
+  <section class="view off" id="v-plans">
+    <div id="plgrid"></div>
+    <div class="empty" id="pl-empty"><div><h2>No plans yet</h2><p>Ask an agent to write its plan to a file and put it up for review: <code>screenshot-inbox plan plans/x.md</code>.<br>Comment on or remove what you select, answer its questions, then request changes or approve. Your decision reaches the agent as a new turn.</p></div></div>
+    <div class="empty" id="pl-nomatch" hidden></div>
+  </section>
+  <section class="view off" id="v-feedback">
+    <div id="fgrid"></div>
+    <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
+    <div class="empty" id="f-nomatch" hidden></div>
+  </section>
+</main>
+<div class="viewer off" id="viewer">
+  <div class="stage" id="vstage">
+    <div class="frame" id="vframe"><img class="ph" id="vph" alt=""><img id="vimg" alt=""><span class="vnone" id="vnone" hidden>No screenshot</span></div>
+    <div class="descx" id="descx"></div>
+  </div>
+  <div class="vcap" id="vcap"></div>
+  <button class="nav prev" id="vprev" aria-label="Previous"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <button class="nav next" id="vnext" aria-label="Next"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button>
+  <div class="vtop"><button class="btn" id="vclose">Close <kbd>esc</kbd></button></div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<div class="drop" id="drop">Drop to add to the inbox</div>
+<div class="help" id="help" hidden><div class="help-card" id="help-card"></div></div>
+<script>window.__SI__ = null/*__BOOT__*/;</script>
+<script src="/web/inbox.js"></script>
+</body>
+</html>
