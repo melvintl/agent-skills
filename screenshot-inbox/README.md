@@ -31,7 +31,8 @@ tunnel.
   skill](../skills/whiteboard/SKILL.md) wrote, one section per repo, each
   with its verdict, risk and how many of your questions wait for the agent.
   A card opens the report, served by the inbox at `/wb/<repo>/<report>/`,
-  where you can [ask the agent about it](#ask-about-a-whiteboard-report).
+  where you can [ask the agent about it](#ask-about-a-whiteboard-report) or
+  [review it](#review-a-whiteboard-report).
 
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
@@ -74,6 +75,8 @@ no login; the tunnel is the access control.
 | `screenshot-inbox feedback F3 --pin 2 --status done\|question\|open --reply "..."` | Record the agent's answer to a pin; the overlay shows it |
 | `screenshot-inbox questions REPORT` | Print your questions on a whiteboard report as Markdown for an agent (`REPORT` is its folder or `<repo>/<report>`; `list` lists the reports) |
 | `screenshot-inbox questions REPORT --q 2 --reply "..."` | Record the agent's answer to Q2; the report's page shows it |
+| `screenshot-inbox review REPORT [R1]` | Print a review of a whiteboard report as Markdown for an agent (the latest without `R1`) |
+| `screenshot-inbox review REPORT R1 --c 2 --status will-change\|done\|not-a-bug\|question --reply "..."` | Record the agent's verdict on comment C2; the report's page shows it |
 | `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
 
 `push` reads the repo and worktree from git: the repo is named after the main
@@ -107,6 +110,40 @@ leave the page, and the next question moves them to
 `questions-<commit>.json` next to it. Made again from the same commit, a
 question stays on its pin only while the pin keeps its label; otherwise it is
 listed under Questions as gone.
+
+## Review a whiteboard report
+
+A question never changes code. A review can: it is a set of comments the
+agent gives a verdict on, then acts on. On a report opened from the
+Whiteboard tab:
+
+- **Comment on code**: click a line number in a key spot or a hunk, or drag
+  (or Shift-click) across several, then pick a kind and write the comment:
+  **Change** (do this), **Concern** (this may be wrong) or **Nit** (minor).
+  **Add to review** (⌘↵) puts it in the draft, shown under its lines.
+- **Comment on a pin**: its **Comment** button, next to Ask.
+- The **Review** button (or `r`) opens the draft. It is kept in this
+  browser until you press **Send review**, which sends every comment at once,
+  with an optional note on the whole review.
+
+1. The inbox adds the review to `reviews.json` next to the report, as R1,
+   R2…, each comment C1, C2… with its file and lines (new-file numbers, or
+   old ones for removed lines) and the lines you saw.
+2. It types `Use the whiteboard skill: address review R1 on the report in
+   <folder>` into the report's agent, or copies the prompt, as for a question.
+3. The agent reads it with `screenshot-inbox review <folder> R1` and gives
+   every comment a verdict before it changes any code: `will-change`,
+   `not-a-bug` (with evidence) or `question` (it needs your input). `done`
+   is refused until every comment has one. Once it has changed the code it
+   marks those `done`, naming the commit or a `file:line`.
+4. The page checks every 3 seconds. Each verdict and the agent's reply show
+   in the Review panel, under the comment's lines and on the Review button.
+   **Reply** on a comment answers a question or disputes a verdict; the agent
+   gets `answer my reply on comment C3 of review R1 …`.
+
+Reviews belong to the report's commit, like questions: made again from
+another commit, they leave the page, and the next review moves them to
+`reviews-<commit>.json`.
 
 ## Annotate a running app
 
@@ -243,7 +280,7 @@ cross-origin request, and only from `http://localhost:*`,
 Every other write still needs the `X-Screenshot-Inbox` header that other
 origins cannot send.
 
-`POST /api/wb/ask` answers only the inbox's own pages (the reports it
+`POST /api/wb/ask` and `POST /api/wb/review` answer only the inbox's own pages (the reports it
 serves), and only names reports in the whiteboard directory. A report's page
 is served from the inbox's origin, so the libraries it loads from CDNs
 (marked, DOMPurify, Mermaid, diff2html, highlight.js styles) run with the
@@ -294,7 +331,9 @@ feedback/F<n>/status.json               each pin's status and its conversation w
 ```
 
 Questions on a whiteboard report live with the report, not in this directory:
-`<whiteboard dir>/<repo>/<report>/questions.json`, each with its conversation.
+`<whiteboard dir>/<repo>/<report>/questions.json`, each with its conversation,
+and reviews in `reviews.json` next to it, each comment with its verdict and
+conversation.
 
 Feedback numbers continue after a delete and restart at F1 when you clear the
 feedback (it moves to `archive/<stamp>/feedback/`). Batches are not split by

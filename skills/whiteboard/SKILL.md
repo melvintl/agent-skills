@@ -215,7 +215,7 @@ Tell the user, briefly:
 - The word count per level (`30s N · deep +M`).
 - The coverage line (chapters / bulk / structurally unchanged / unexplained), explicitly an accounting check rather than proof of correctness, and the visible word count.
 - The top pins, one line each, by number.
-- If the Screenshot Inbox runs, its Whiteboard tab lists the report; opened from there (`http://localhost:8877/wb/<repo>/<report>/`), the page has Ask buttons that put questions to you. Say so on first use.
+- If the Screenshot Inbox runs, its Whiteboard tab lists the report; opened from there (`http://localhost:8877/wb/<repo>/<report>/`), the page has Ask buttons that put questions to you, and a Review panel (`r`) for comments on changed lines and pins, sent to you as one review. Say so on first use.
 - On first use, mention the page's keys: `z` switches between 30 s and Deep, `j`/`k` move between chapters, `←`/`→` open a chapter's key spots and step through them, `/` jumps to any file or symbol, `u` goes back after a jump, `c` recolors the change map by risk, and `?` lists the rest. Clicking a highlighted node reveals its detail.
 
 Don't paste the walkthrough into the terminal; the page is the deliverable.
@@ -232,4 +232,25 @@ screenshot-inbox questions <folder> --q 2 --reply "..."  # your answer; the page
 1. Read the question, its `About` line (`pin:3`, `verdict`, `ch:<id>` or `report`) and the quoted context. The context is what the user saw when they asked: if `pin:3` in `spec.json` is now a different pin, answer about the context. For a follow-up, read the whole conversation.
 2. Answer from evidence: the pin, chapter or verdict in `<folder>/spec.json`, the hunks it cites in `hunks.json`, and the code in the checkout the header names. Keep the report's rules: say what is observed, what is inferred and what is unknown; never present a guess as the author's intent. If you would need to run something to know, say so, or run it when it is cheap and read-only.
 3. Reply in a few sentences of markdown; `code` names that match a symbol or file become links to the code on the page. Answer every question marked waiting.
-4. Don't change code or the report because of a question. If the answer shows the report is wrong, or a change is needed, say so in the reply and leave the decision to the user.
+4. Don't change code or the report because of a question. If the answer shows the report is wrong, or a change is needed, say so in the reply and leave the decision to the user. A review is different: see below.
+
+## Addressing a review
+
+The user can also review the change from the report's page: comments on changed lines (a file and line range, with the lines they saw) and on pins, each a **Change** (do this), a **Concern** (this may be wrong) or a **Nit** (minor). They arrive together as R1, R2…: `Use the whiteboard skill: address review R1 on the report in <folder>`, or `answer my reply on comment C3 of review R1 …` when the user answers one of your verdicts. Unlike a question, a review may lead to code changes, but only after every comment has a verdict.
+
+```sh
+screenshot-inbox review <folder> R1                                     # the review: each comment, its lines and conversation
+screenshot-inbox review <folder> R1 --c 2 --status VERDICT --reply "..."  # your verdict on C2; the page shows it next to the comment
+```
+
+1. Read every comment before you touch anything. Read its lines in the checkout the header names, not only the quoted excerpt; for a pin, read the pin in `spec.json`.
+2. Give every comment a verdict, still without changing code:
+   - `will-change`: you agree and will change it. Say what you will do, in a sentence.
+   - `not-a-bug`: the code is right as it is. Give the evidence: a `file:line`, a test, or a command you ran and what it printed. A Concern often ends here.
+   - `question`: you need the user's input to decide. Ask one specific question.
+   `done` is refused while any comment still has no verdict.
+3. Then make the changes, for the `will-change` comments only, and verify them as the repository's own checks do. Commit if the user's workflow commits; otherwise point at the lines.
+4. Record each one: `--status done --reply "Done in <commit>: …"`, naming the commit or a `file:line`; the CLI refuses a done reply that names neither. Say what you changed in a sentence or two.
+5. When the user replies on a comment (`answer my reply on comment C3 …`), run `review <folder> R1`, read that comment's conversation and record a verdict again the same way. A reply on a `not-a-bug` that disagrees gets a fresh look, not a repeat.
+
+Don't re-run `collect` or `render` for a review: its comments belong to the report's commit, and remaking the report from a new commit moves them off the page.

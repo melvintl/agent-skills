@@ -9,6 +9,7 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox feedback F3         print annotations sent from the browser
   screenshot-inbox feedback list       list them (--here: from this checkout); also `feedback latest`
   screenshot-inbox questions REPORT    print the user's questions on a whiteboard report
+  screenshot-inbox review REPORT [R1]  print a review of a whiteboard report; --c N --status to answer
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
@@ -32,6 +33,8 @@ A whiteboard report keeps the user's questions about it, and the agent's
 answers, next to it: <whiteboard dir>/<repo>/<report>/questions.json. They
 belong to the commit the report was made from; when the report is made again
 from another, the next question moves them to questions-<commit>.json.
+Reviews (comments on its lines and pins, sent as R1, R2…) and the agent's
+verdicts live in reviews.json next to it, and move the same way.
 """
 
 from __future__ import annotations
@@ -532,6 +535,186 @@ def question_prompt(folder: Path, n: int, follow_up: bool = False) -> str:
     """What reaches the agent when the user asks about a report."""
     what = f"answer my follow-up on question Q{n}" if follow_up else f"answer question Q{n}"
     return f"Use the whiteboard skill: {what} on the report in {folder}"
+
+
+# ---------------------------------------------------------- whiteboard review
+# A review is a batch of comments on a report's code lines and pins, sent at
+# once as R1, R2… It lives in reviews.json next to questions.json, tied to the
+# report's commit the same way, and reaches the agent the same way. Unlike a
+# question, a review may lead to code changes, but only after the agent has
+# given every comment a verdict.
+
+REVIEW_KINDS = ("change", "concern", "nit")
+# will-change: agreed, not changed yet. The other three are what the reader
+# asked for: done (with a commit or file:line), not-a-bug (with evidence) and
+# question (the agent needs the user's input).
+VERDICTS = ("will-change", "done", "not-a-bug", "question")
+MAX_REVIEWS = 200
+MAX_COMMENTS = 100
+LINES_RE = re.compile(r"L([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?")
+PIN_TARGET_RE = re.compile(r"pin:[1-9][0-9]{0,3}")
+# What a done verdict must point at: a commit, or a file:line.
+CHANGE_REF_RE = re.compile(r"\b[0-9a-f]{7,40}\b|[\w./-]+\.[\w]+:L?[0-9]+")
+
+
+def _comment(raw: dict) -> dict:
+    thread = pin_thread(raw)
+    status = raw.get("status") if raw.get("status") in VERDICTS else "open"
+    n = raw["n"]
+    return {
+        "n": n,
+        "label": f"C{n}",
+        "kind": raw.get("kind") if raw.get("kind") in REVIEW_KINDS else "change",
+        "target": str(raw.get("target") or "lines"),
+        "file": str(raw.get("file") or ""),
+        "lines": str(raw.get("lines") or ""),
+        "side": "old" if raw.get("side") == "old" else "new",
+        "title": str(raw.get("title") or ""),
+        "context": str(raw.get("context") or ""),
+        "excerpt": str(raw.get("excerpt") or ""),
+        "status": status,
+        "thread": thread,
+        "waiting": bool(thread) and thread[-1]["from"] == "user",
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def _review(raw: dict) -> dict:
+    cs = raw.get("comments") if isinstance(raw.get("comments"), list) else []
+    comments = [_comment(c) for c in cs if isinstance(c, dict) and type(c.get("n")) is int]
+    return {
+        "n": raw["n"],
+        "label": f"R{raw['n']}",
+        "summary": str(raw.get("summary") or ""),
+        "comments": comments,
+        "waiting": sum(c["waiting"] for c in comments),
+        "created_at": str(raw.get("created_at") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def read_reviews(folder: Path) -> list[dict]:
+    """The user's reviews of the report as it is now, oldest first."""
+    data = _load_json(folder / "reviews.json")
+    rs = data.get("reviews")
+    if not isinstance(rs, list) or _stale(data, folder):
+        return []
+    return [_review(r) for r in rs if isinstance(r, dict) and type(r.get("n")) is int]
+
+
+def _write_reviews(folder: Path, rs: list[dict]) -> None:
+    keep_c = ("n", "kind", "target", "file", "lines", "side", "title", "context", "excerpt", "status", "thread", "updated_at")
+    out = [{"n": r["n"], "summary": r["summary"], "created_at": r["created_at"], "updated_at": r["updated_at"],
+            "comments": [{k: c[k] for k in keep_c} for c in r["comments"]]} for r in rs]
+    write_json(folder / "reviews.json", {"version": report_version(folder), "reviews": out})
+
+
+def _new_comment(raw, n: int, files: set[str]) -> dict:
+    """A comment as the page sends it, checked: on lines of a file in the
+    report's diff, or on a pin."""
+    if not isinstance(raw, dict):
+        raise UserError("a comment must be an object")
+    kind, text = str(raw.get("kind") or "").lower(), str(raw.get("text") or "").strip()[:MAX_FIELD]
+    if kind not in REVIEW_KINDS:
+        raise UserError(f"a comment's kind is one of {', '.join(REVIEW_KINDS)}")
+    if not text:
+        raise UserError("a comment is empty")
+    c = {"n": n, "kind": kind, "file": "", "lines": "", "side": "new", "title": str(raw.get("title") or "").strip()[:300],
+         "context": str(raw.get("context") or "").strip()[:MAX_FIELD], "excerpt": str(raw.get("excerpt") or "")[:MAX_FIELD],
+         "status": "open", "thread": [{"from": "user", "text": text, "at": now_iso()}], "updated_at": now_iso()}
+    target = str(raw.get("target") or "lines")
+    if target == "lines":
+        c["file"], c["lines"] = str(raw.get("file") or ""), str(raw.get("lines") or "")
+        c["side"] = "old" if raw.get("side") == "old" else "new"
+        m = LINES_RE.fullmatch(c["lines"])
+        if not m or (m[2] and int(m[2]) < int(m[1])):
+            raise UserError(f"lines are L12 or L12-18, not {c['lines'][:40]!r}")
+        if files and c["file"] not in files:
+            raise UserError(f"{c['file'][:200]!r} is not in the report's diff")
+    elif not PIN_TARGET_RE.fullmatch(target):
+        raise UserError('a comment is on "lines" or on "pin:N"')
+    c["target"] = target
+    return c
+
+
+def add_review(folder: Path, comments: list, summary: str = "") -> dict:
+    """Store the user's comments as review R<max+1>. Returns the review."""
+    if not isinstance(comments, list) or not comments:
+        raise UserError("a review needs at least one comment")
+    if len(comments) > MAX_COMMENTS:
+        raise UserError(f"a review has at most {MAX_COMMENTS} comments")
+    files = {str(f.get("path")) for f in _load_json(folder / "hunks.json").get("files") or [] if isinstance(f, dict)}
+    cs = [_new_comment(raw, i + 1, files) for i, raw in enumerate(comments)]
+    # One lock for the report's questions and reviews.
+    with questions_lock(folder):
+        path = folder / "reviews.json"
+        old = _load_json(path)
+        if _stale(old, folder):
+            path.rename(folder / f"reviews-{str(old['version'])[:12]}.json")
+        rs = read_reviews(folder)
+        if len(rs) >= MAX_REVIEWS:
+            raise UserError(f"this report has {MAX_REVIEWS} reviews already")
+        r = {"n": max((r["n"] for r in rs), default=0) + 1, "summary": str(summary or "").strip()[:MAX_FIELD],
+             "comments": [_comment(c) for c in cs], "created_at": now_iso(), "updated_at": now_iso()}
+        rs.append(r)
+        _write_reviews(folder, rs)
+        return _review(r)
+
+
+def _find_review(rs: list[dict], n: int) -> dict:
+    r = next((r for r in rs if r["n"] == n), None)
+    if not r:
+        raise UserError(f"the report has no review R{n} (reviews: {', '.join(r['label'] for r in rs) or 'none'})")
+    return r
+
+
+def review_reply(folder: Path, who: str, r: int, c: int, text: str, status: str | None = None) -> dict:
+    """Add the user's reply, or the agent's verdict and reply, to comment c
+    of review r. Returns the comment."""
+    text = text.strip()[:MAX_FIELD]
+    if not text:
+        raise UserError("the reply is empty")
+    if who == "agent" and status not in VERDICTS:
+        raise UserError(f"a verdict is one of {', '.join(VERDICTS)}")
+    with questions_lock(folder):
+        rs = read_reviews(folder)
+        review = _find_review(rs, r)
+        comment = next((x for x in review["comments"] if x["n"] == c), None)
+        if not comment:
+            raise UserError(f"review R{r} has no comment C{c} (comments: C1-C{len(review['comments'])})")
+        if who == "agent" and status == "done":
+            # Verdicts first: nothing is done while a comment still has none.
+            pending = [x["label"] for x in review["comments"] if x["status"] == "open" and x["n"] != c]
+            if pending:
+                raise UserError(f"give {', '.join(pending)} a verdict first (will-change, not-a-bug or question): "
+                                "a review gets every verdict before any code changes")
+            if not CHANGE_REF_RE.search(text):
+                raise UserError("a done reply names the change: a commit, or a file:line")
+        if who == "agent":
+            comment["status"] = status
+        comment["thread"] = [*comment["thread"], {"from": who, "text": text, "at": now_iso()}]
+        comment["updated_at"] = review["updated_at"] = now_iso()
+        _write_reviews(folder, rs)
+        return _comment(comment)
+
+
+def review_prompt(folder: Path, r: int, c: int | None = None) -> str:
+    """What reaches the agent when the user sends a review, or replies on one."""
+    what = f"answer my reply on comment C{c} of review R{r}" if c else f"address review R{r}"
+    return f"Use the whiteboard skill: {what} on the report in {folder}"
+
+
+def post_review(folder: Path, body: dict) -> tuple[int, dict]:
+    """POST /api/wb/review: {"comments": [...], "summary"} sends a new
+    review; {"r": N, "c": M, "text"} replies on a comment."""
+    r, c = body.get("r"), body.get("c")
+    if r is None:
+        review = add_review(folder, body.get("comments"), str(body.get("summary") or ""))
+        return 201, {"review": review, "prompt": review_prompt(folder, review["n"])}
+    if type(r) is not int or type(c) is not int:
+        raise UserError("a reply names its review and comment: r and c are numbers")
+    comment = review_reply(folder, "user", r, c, str(body.get("text") or ""))
+    return 200, {"review": _find_review(read_reviews(folder), r), "comment": comment, "prompt": review_prompt(folder, r, c)}
 
 
 # ------------------------------------------------------------------- store
@@ -1291,6 +1474,9 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
             if path == "/api/wb/questions":
                 folder = self._report(parse_qs(urlsplit(self.path).query).get("report", [""])[0])
                 return self._json(200, {"questions": read_questions(folder)})
+            if path == "/api/wb/reviews":
+                folder = self._report(parse_qs(urlsplit(self.path).query).get("report", [""])[0])
+                return self._json(200, {"reviews": read_reviews(folder)})
             raise _HTTPError(404, "not found")
 
         def _report(self, report_id: str) -> Path:
@@ -1425,6 +1611,18 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
                     out["delivery"] = d = deliver({"toplevel": report_meta(folder).get("repo") or ""}, prompt=out["prompt"])
                     print(f"  {report} {q['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
                 return self._json(201 if n is None else 200, out)
+            if path == "/api/wb/review":
+                # Same origin only, as /api/wb/ask.
+                try:
+                    body = json.loads(self._body(1024 * 1024))
+                    folder = self._report(str(body["report"]))
+                except (ValueError, KeyError, TypeError):
+                    raise _HTTPError(400, 'expected JSON {"report": ..., "comments": [...]} or {"report": ..., "r": N, "c": M, "text": ...}')
+                code, out = post_review(folder, body)
+                if deliver:
+                    out["delivery"] = d = deliver({"toplevel": report_meta(folder).get("repo") or ""}, prompt=out["prompt"])
+                    print(f"  {body['report']} {out['review']['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+                return self._json(code, out)
             if path == "/api/feedback/clear":
                 return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
@@ -2042,6 +2240,87 @@ def cmd_questions(args) -> None:
     print(questions_markdown(folder, qs), end="")
 
 
+def _fenced(text: str, lang: str = "") -> list[str]:
+    fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+    return [fence + lang, *text.rstrip("\n").splitlines(), fence]
+
+
+def review_markdown(folder: Path, review: dict, others: list[str]) -> str:
+    """A review of a report, for the agent to give verdicts on and address."""
+    spec, meta = _load_json(folder / "spec.json"), report_meta(folder)
+    cs = review["comments"]
+    out = [f"# Review {review['label']} on the whiteboard report: {spec.get('title') or folder.name}", ""]
+    out.append(f"Report: {folder} (spec.json holds its pins; hunks.json the diff)")
+    if meta:
+        sha = str(meta.get("head_sha") or "")[:9]
+        out.append(f"Change: {meta.get('repo_name', '')} · {meta.get('base', '')} → {meta.get('head', '')}" + (f" ({sha})" if sha else "")
+                   + (f", checkout {meta['repo']}" if meta.get("repo") else ""))
+    out.append(f"Sent {review['created_at']}, {len(cs)} comment{'s' if len(cs) != 1 else ''}"
+               + (f". Other reviews: {', '.join(others)}" if others else ""))
+    if review["summary"]:
+        out += ["", "The user's note on the whole review:", ""] + _quote(review["summary"])
+    for c in cs:
+        where = f"`{c['file']}:{c['lines']}`" + (" (old file)" if c["side"] == "old" else "") if c["target"] == "lines" else f"`{c['target']}` {c['title']}"
+        state = "needs your verdict" if c["status"] == "open" else c["status"] + (" — the user replied" if c["waiting"] else "")
+        out += ["", f"## {c['label']} · {c['kind'].capitalize()} · {where} — {state}", ""]
+        if c["excerpt"]:
+            out += _fenced(c["excerpt"], "diff") + [""]
+        elif c["context"]:
+            out += _quote(c["context"]) + [""]
+        for i, m in enumerate(c["thread"]):
+            out += ([""] if i else []) + [f"**{'User' if m['from'] == 'user' else 'You'}** · {m['at']}", "", m["text"]]
+    cmd = f"screenshot-inbox review {folder} {review['label']} --c N"
+    pending = [c["label"] for c in cs if c["status"] == "open"]
+    todo = [c["label"] for c in cs if c["status"] == "will-change" and not c["waiting"]]
+    replied = [c["label"] for c in cs if c["status"] != "open" and c["waiting"]]
+    asked = [c["label"] for c in cs if c["status"] == "question" and not c["waiting"]]
+    out.append("")
+    if pending:
+        out.append(
+            f"No verdict yet: {', '.join(pending)}. Give every comment a verdict before you change any code: "
+            f"`{cmd} --status will-change|not-a-bug|question --reply \"...\"`. "
+            "not-a-bug needs evidence (file:line, a test, a command you ran); question asks the user for input. "
+            "Change asks for a change, Concern says something may be wrong, Nit is minor."
+        )
+    if todo:
+        out.append(f"{'Then change' if pending else 'Change'} the code for {', '.join(todo)}, and record each: "
+                   f"`{cmd} --status done --reply \"Done in <commit>: ...\"` (name the commit or a file:line).")
+    if replied:
+        out.append(f"The user replied on {', '.join(replied)}: read the conversation and record a verdict again.")
+    if asked:
+        out.append(f"Waiting for the user's answer on {', '.join(asked)}; nothing to do there until they reply.")
+    if not (pending or todo or replied or asked):
+        out.append("Every comment has a verdict and nothing is left to change. The user reads them on the report's page.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_review(args) -> None:
+    store = Store(data_dir(), whiteboard_dir())
+    folder = store.report_folder(args.report)
+    rs = read_reviews(folder)
+    if args.c is not None or args.status or args.reply is not None:
+        if args.c is None or not args.status or not args.reply:
+            raise UserError("record a verdict with --c N, --status and --reply TEXT")
+    if not args.review and not rs:
+        if args.json:
+            print(json.dumps({"report": str(folder), "reviews": []}, indent=2, ensure_ascii=False))
+        else:
+            print(f"No reviews on {folder} yet. The user sends them from the report's page, served by the inbox at /wb/.")
+        return
+    m = re.fullmatch(r"R?([1-9][0-9]*)", (args.review or "").upper())
+    if args.review and not m:
+        raise UserError(f"a review is R1, R2…, not {args.review!r}")
+    review = _find_review(rs, int(m[1])) if m else rs[-1]
+    if args.c is not None:
+        c = review_reply(folder, "agent", review["n"], args.c, args.reply, args.status)
+        print(f"{review['label']} {c['label']}: {c['status']} — the user sees it on the report's page")
+        return
+    if args.json:
+        print(json.dumps({"report": str(folder), "review": review}, indent=2, ensure_ascii=False))
+        return
+    print(review_markdown(folder, review, [r["label"] for r in rs if r["n"] != review["n"]]), end="")
+
+
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
@@ -2104,6 +2383,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reply", help="your answer; the user reads it on the report's page")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_questions)
+
+    p = sub.add_parser("review", help="print a review the user sent on a whiteboard report, or record a verdict on a comment")
+    p.add_argument("report", metavar="REPORT", help="the report's folder, or <repo>/<report>")
+    p.add_argument("review", nargs="?", metavar="R1", help="the review (default: the latest)")
+    p.add_argument("--c", type=int, metavar="N", help="the comment to record a verdict on, e.g. 2 for C2")
+    p.add_argument("--status", choices=VERDICTS, help="will-change before any edit; done once changed; not-a-bug; question")
+    p.add_argument("--reply", help="why, with evidence; for done, the commit or file:line")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_review)
 
     p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")

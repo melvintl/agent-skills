@@ -978,5 +978,154 @@ class WhiteboardTest(unittest.TestCase):
         self.assertIn("--q N and --reply", r.stderr)
         self.assertIn("no whiteboard report at nope", cli("nope").stderr)
 
+
+class ReviewTest(unittest.TestCase):
+    """Reviews of whiteboard reports: comments on lines and pins, sent as one
+    batch, and the agent's verdicts on them."""
+
+    request = WhiteboardTest.request
+
+    def setUp(self):
+        WhiteboardTest.setUp(self)
+        data = json.loads((self.folder / "hunks.json").read_text())
+        data["files"] = [{"path": "app/server.py"}, {"path": "app/page.html"}]
+        si.write_json(self.folder / "hunks.json", data)
+
+    LINE = {"kind": "change", "target": "lines", "file": "app/server.py", "lines": "L14-15",
+            "excerpt": "+    body = read(64 * 1024)\n+    text = body['text']", "text": "Cap text at 4 KB."}
+    PIN = {"kind": "concern", "target": "pin:3", "title": "Pin 3 · Hands it to workmux",
+           "context": "medium risk: the wrong agent", "text": "Can this reach the wrong agent?"}
+    NIT = {"kind": "nit", "target": "lines", "file": "app/page.html", "lines": "L9", "side": "old", "text": "Poll less."}
+
+    def post(self, body):
+        r, data = self.request("POST", "/api/wb/review", json.dumps(body),
+                               {"X-Screenshot-Inbox": "1", "Content-Type": "application/json"})
+        return r, json.loads(data)
+
+    def cli(self, *args):
+        env = {**os.environ, "SCREENSHOT_INBOX_DIR": str(self.tmp / "data"), "WHITEBOARD_DIR": str(self.wb)}
+        return subprocess.run([sys.executable, str(SCRIPT), "review", *args], env=env, capture_output=True, text=True)
+
+    def test_a_review_is_numbered_and_its_comments_wait_for_a_verdict(self):
+        r = si.add_review(self.folder, [self.LINE, self.PIN], "Two things.")
+        self.assertEqual((r["label"], r["summary"], r["waiting"]), ("R1", "Two things.", 2))
+        c1, c2 = r["comments"]
+        self.assertEqual((c1["label"], c1["kind"], c1["file"], c1["lines"], c1["side"], c1["status"]),
+                         ("C1", "change", "app/server.py", "L14-15", "new", "open"))
+        self.assertEqual((c2["target"], c2["title"], c2["thread"][0]["text"]),
+                         ("pin:3", "Pin 3 · Hands it to workmux", "Can this reach the wrong agent?"))
+        self.assertEqual(si.add_review(self.folder, [self.NIT])["label"], "R2")
+        saved = json.loads((self.folder / "reviews.json").read_text())
+        self.assertEqual((saved["version"], [r["n"] for r in saved["reviews"]]), ("abc1234def", [1, 2]))
+
+    def test_comments_must_name_their_kind_and_place(self):
+        bad = [
+            ([], "at least one comment"),
+            ([{**self.LINE, "kind": "praise"}], "kind is one of change, concern, nit"),
+            ([{**self.LINE, "text": "  "}], "empty"),
+            ([{**self.LINE, "lines": "14-15"}], "L12 or L12-18"),
+            ([{**self.LINE, "lines": "L15-14"}], "L12 or L12-18"),
+            ([{**self.LINE, "file": "elsewhere.py"}], "not in the report's diff"),
+            ([{**self.PIN, "target": "verdict"}], '"lines" or on "pin:N"'),
+            ([self.LINE] * (si.MAX_COMMENTS + 1), "at most"),
+        ]
+        for comments, msg in bad:
+            with self.assertRaisesRegex(si.UserError, msg):
+                si.add_review(self.folder, comments)
+        self.assertFalse((self.folder / "reviews.json").exists())
+
+    def test_every_verdict_comes_before_any_done(self):
+        si.add_review(self.folder, [self.LINE, self.PIN, self.NIT])
+        with self.assertRaisesRegex(si.UserError, r"give C2, C3 a verdict first"):
+            si.review_reply(self.folder, "agent", 1, 1, "Done in abc1234: capped.", "done")
+        si.review_reply(self.folder, "agent", 1, 1, "Will cap it at 4 KB.", "will-change")
+        si.review_reply(self.folder, "agent", 1, 2, "The checkout is checked first, `app/server.py:L40`.", "not-a-bug")
+        c3 = si.review_reply(self.folder, "agent", 1, 3, "Stop polling when nothing waits?", "question")
+        self.assertEqual((c3["status"], c3["waiting"]), ("question", False))
+        with self.assertRaisesRegex(si.UserError, "names the change"):
+            si.review_reply(self.folder, "agent", 1, 1, "Capped it.", "done")
+        c1 = si.review_reply(self.folder, "agent", 1, 1, "Done in 3f2a9c1: a longer question gets a 413.", "done")
+        self.assertEqual([m["from"] for m in c1["thread"]], ["user", "agent", "agent"])
+        self.assertEqual(si.read_reviews(self.folder)[0]["waiting"], 0)
+        md = si.review_markdown(self.folder, si.read_reviews(self.folder)[0], [])
+        self.assertIn("Waiting for the user's answer on C3", md)
+        self.assertNotIn("nothing is left to change", md)
+        with self.assertRaisesRegex(si.UserError, "verdict is one of"):
+            si.review_reply(self.folder, "agent", 1, 1, "x", "fixed")
+        with self.assertRaisesRegex(si.UserError, r"no comment C9 \(comments: C1-C3\)"):
+            si.review_reply(self.folder, "agent", 1, 9, "x", "question")
+        with self.assertRaisesRegex(si.UserError, r"no review R4 \(reviews: R1\)"):
+            si.review_reply(self.folder, "agent", 4, 1, "x", "question")
+
+    def test_a_single_comment_can_be_done_at_once(self):
+        si.add_review(self.folder, [self.LINE])
+        c = si.review_reply(self.folder, "agent", 1, 1, "Done at app/server.py:L15.", "done")
+        self.assertEqual(c["status"], "done")
+
+    def test_reviews_belong_to_the_commit_the_report_was_made_from(self):
+        si.add_review(self.folder, [self.LINE])
+        meta = json.loads((self.folder / "hunks.json").read_text())
+        meta["meta"]["head_sha"] = "fff0000aaa"
+        si.write_json(self.folder / "hunks.json", meta)
+        self.assertEqual(si.read_reviews(self.folder), [])
+        self.assertEqual(si.add_review(self.folder, [self.LINE])["label"], "R1")
+        old = json.loads((self.folder / "reviews-abc1234def.json").read_text())
+        self.assertEqual(old["reviews"][0]["comments"][0]["thread"][0]["text"], "Cap text at 4 KB.")
+
+    def test_sending_a_review_hands_it_to_the_agent(self):
+        r, data = self.post({"report": "myrepo/feat-x", "comments": [self.LINE, self.PIN], "summary": "Two things."})
+        self.assertEqual(r.status, 201, data)
+        self.assertEqual(data["prompt"], f"Use the whiteboard skill: address review R1 on the report in {self.folder}")
+        self.assertEqual(self.handed, [({"toplevel": "/src/myrepo"}, data["prompt"])])
+        self.assertEqual(data["delivery"], {"sent": True, "worktree": "feat-x"})
+        si.review_reply(self.folder, "agent", 1, 2, "Should it?", "question")
+        r, data = self.post({"report": "myrepo/feat-x", "r": 1, "c": 2, "text": "Yes, stop it."})
+        self.assertEqual(r.status, 200, data)
+        self.assertEqual(data["prompt"], f"Use the whiteboard skill: answer my reply on comment C2 of review R1 on the report in {self.folder}")
+        self.assertEqual((data["comment"]["status"], data["comment"]["waiting"], data["review"]["waiting"]), ("question", True, 2))
+        r, body = self.request("GET", "/api/wb/reviews?report=myrepo/feat-x")
+        [review] = json.loads(body)["reviews"]
+        self.assertEqual([m["text"] for m in review["comments"][1]["thread"]], ["Can this reach the wrong agent?", "Should it?", "Yes, stop it."])
+
+    def test_sending_refuses_what_it_cannot_place(self):
+        self.assertEqual(self.post({"report": "myrepo/nope", "comments": [self.LINE]})[0].status, 404)
+        self.assertEqual(self.post({"report": "myrepo/feat-x", "comments": [{**self.LINE, "kind": "x"}]})[0].status, 400)
+        self.assertEqual(self.post({"report": "myrepo/feat-x", "r": 1, "c": 1, "text": "x"})[0].status, 400)
+        self.assertEqual(self.post({"report": "myrepo/feat-x", "r": "1", "c": 1, "text": "x"})[0].status, 400)
+        self.assertEqual(self.post({"comments": [self.LINE]})[0].status, 400)
+        r, _ = self.request("POST", "/api/wb/review", json.dumps({"report": "myrepo/feat-x", "comments": [self.LINE]}),
+                            {"Content-Type": "application/json"})
+        self.assertEqual(r.status, 403)
+        self.assertEqual(self.handed, [])
+
+    def test_cli_prints_a_review_and_records_verdicts(self):
+        self.assertIn("No reviews on", self.cli("myrepo/feat-x").stdout)
+        si.add_review(self.folder, [self.LINE, {**self.PIN, "text": "Fenced ```code``` inside."}], "Two things.")
+        out = self.cli(str(self.folder)).stdout
+        self.assertIn("# Review R1 on the whiteboard report: Feature X", out)
+        self.assertIn("## C1 · Change · `app/server.py:L14-15` — needs your verdict", out)
+        self.assertIn("```diff\n+    body = read(64 * 1024)\n+    text = body['text']\n```", out)
+        self.assertIn("## C2 · Concern · `pin:3` Pin 3 · Hands it to workmux — needs your verdict", out)
+        self.assertIn("> medium risk: the wrong agent", out)
+        self.assertIn("No verdict yet: C1, C2. Give every comment a verdict before you change any code", out)
+        r = self.cli("myrepo/feat-x", "R1", "--c", "1", "--status", "will-change", "--reply", "Will cap it.")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "R1 C1: will-change — the user sees it on the report's page"), r.stderr)
+        r = self.cli("myrepo/feat-x", "--c", "1", "--status", "done", "--reply", "Done in abc1234.")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("give C2 a verdict first", r.stderr)
+        self.cli("myrepo/feat-x", "--c", "2", "--status", "not-a-bug", "--reply", "Checked at app/server.py:L40.")
+        out = self.cli("myrepo/feat-x").stdout
+        self.assertIn("Change the code for C1, and record each", out)
+        self.cli("myrepo/feat-x", "--c", "1", "--status", "done", "--reply", "Done in abc1234.")
+        self.assertIn("Every comment has a verdict", self.cli("myrepo/feat-x").stdout)
+        si.review_reply(self.folder, "user", 1, 2, "Are you sure?")
+        self.assertIn("The user replied on C2", self.cli("myrepo/feat-x", "r1").stdout)
+        self.assertIn("--c N, --status and --reply", self.cli("myrepo/feat-x", "--c", "1").stderr)
+        self.assertIn("no review R5", self.cli("myrepo/feat-x", "R5").stderr)
+        self.assertIn("a review is R1", self.cli("myrepo/feat-x", "Q1").stderr)
+        data = json.loads(self.cli("myrepo/feat-x", "--json").stdout)
+        self.assertEqual([c["status"] for c in data["review"]["comments"]], ["done", "not-a-bug"])
+
+
 if __name__ == "__main__":
     unittest.main()
