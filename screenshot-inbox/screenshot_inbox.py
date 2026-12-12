@@ -2011,6 +2011,11 @@ span.wpill:hover{background:hsl(var(--h) 38% 52% / .17)}
 .fpins .pnote{color:var(--text);white-space:pre-wrap}
 .fpins .psrc{font:12px var(--mono);color:var(--faint);overflow-wrap:anywhere}
 .fpins .preply{color:var(--dim)}
+.fpins .pthread{display:grid;gap:4px;margin-top:2px}
+.fpins .pmsg{padding:5px 9px;border-radius:8px;background:var(--raise);color:var(--dim);white-space:pre-wrap;overflow-wrap:anywhere}
+.fpins .pmsg.user{margin-left:28px;background:var(--accent-soft);color:var(--text)}
+.fpins .pmsg b{display:block;font-size:11px;font-weight:600;color:var(--faint)}
+.fpins .pwait{font-size:12px;color:var(--faint)}
 .vnone{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint)}
 
 /* zoom view */
@@ -3186,10 +3191,24 @@ function feedbackCaption(it, i, n) {
     + `<div class="meta"><a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.url)}</a><span>${esc(captureWords(it))}</span></div>`;
 }
 const captureWords = it => ({'display-media': 'tab capture', 'modern-screenshot': 'page render (modern-screenshot)', html2canvas: 'page render (html2canvas)'})[it.capture] || 'no screenshot';
+// The conversation about a pin, oldest first; older batches have only the
+// agent's last reply.
+function pinThreadHtml(p) {
+  const thread = p.thread && p.thread.length ? p.thread : (p.reply ? [{from: 'agent', text: p.reply}] : []);
+  if (!thread.length) return `<span class="preply">${p.status === 'open' ? '' : esc(p.status)}</span>`;
+  const last = thread[thread.length - 1];
+  return '<div class="pthread">'
+    + thread.map(m => {
+      const t = Date.parse(m.at || '');
+      return `<div class="pmsg ${m.from === 'user' ? 'user' : 'agent'}"><b>${m.from === 'user' ? 'You' : 'Agent'}${isFinite(t) ? ` · <span data-t="${t}">${ago(t)}</span>` : ''}</b>${esc(m.text)}</div>`;
+    }).join('')
+    + (last.from === 'user' && p.status === 'open' ? '<span class="pwait">Waiting for the agent</span>' : '')
+    + '</div>';
+}
 function feedbackDetails(it) {
   const pins = it.pins.map(p => `<li><span class="n ${p.status}">${p.n}</span><span class="pnote">${esc(p.note || '(no note)')}</span>`
     + `<span class="psrc">${esc(p.source || p.selector || '')}</span>`
-    + `<span class="preply">${p.reply ? '↳ ' + esc(p.reply) : p.status === 'open' ? '' : esc(p.status)}</span></li>`).join('');
+    + pinThreadHtml(p) + '</li>').join('');
   return `<h3>Feedback ${esc(it.label)} · ${esc(it.title || pageOf(it))}</h3>${it.note ? `<p>${esc(it.note)}</p>` : ''}`
     + (pins ? `<ol class="fpins">${pins}</ol>` : `<p>No pins; ${it.shapes} drawing${it.shapes === 1 ? '' : 's'}.</p>`)
     + `<p></p><dl><dt>Page</dt><dd>${esc(it.url)}</dd>${it.project ? `<dt>Where</dt><dd>${esc(fWhere(it))}</dd>` : ''}`
