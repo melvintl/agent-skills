@@ -875,6 +875,13 @@ def _ref_file(ref) -> tuple[str, str, bool]:
     return path.strip(), re.sub(r":L?\d+(?:-\d+)?$", "", sym).strip(), new
 
 
+def _option_label(o) -> str:
+    """A question pin's option is its label, or {"label", "description"}."""
+    if isinstance(o, dict):
+        o = o.get("label")
+    return o.strip() if isinstance(o, str) else ""
+
+
 def open_questions(body: str) -> list[str]:
     """The items listed under a heading that names questions, in order: what
     the page gives an answer box, and what a question pin's `ask` counts."""
@@ -933,6 +940,12 @@ def plan_spec(text: str) -> tuple[dict | None, list[str]]:
             if p.get("kind") == "question" and "ask" in p and not (type(p["ask"]) is int and 1 <= p["ask"] <= len(questions)):
                 warnings.append(f"{where}: question “{name}” has ask {p['ask']!r}, but the plan lists "
                                 f"{len(questions)} open question{'s' if len(questions) != 1 else ''}")
+            if p.get("kind") == "question":
+                labels = [_option_label(o) for o in p.get("options") or [] if _option_label(o)]
+                if len(labels) != len(p.get("options") or []):
+                    warnings.append(f"{where}: question “{name}” has an option that is neither text nor an object with a label")
+                if p.get("recommended") and " ".join(str(p["recommended"]).split()).lower() not in {" ".join(x.split()).lower() for x in labels}:
+                    warnings.append(f"{where}: question “{name}” recommends “{p['recommended']}”, which is not one of its options")
 
     for key, d in _spec_diagrams(spec):
         if not str(d.get("mermaid") or "").strip():
@@ -5989,9 +6002,16 @@ body[data-view=glance] .arch .canvas svg{max-height:360px}
 .qc .on{font-size:12px;color:var(--ghost);margin:2px 0 6px 31px}
 .qc .on code{font:12px var(--font);background:var(--panel-2);padding:0 5px;border-radius:4px;color:var(--muted)}
 .qc .body{margin-left:31px;font-size:13.5px;color:var(--muted)}
-.opts{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 0 31px}
-.opt{font-size:12.5px;padding:2px 10px;border-radius:999px;border:1px solid var(--border-strong);background:var(--panel);color:var(--text)}
-.opt[aria-pressed=true]{background:color-mix(in srgb,var(--c4) 16%,var(--panel));border-color:var(--c4);font-weight:600}
+.opts{display:grid;gap:5px;margin:2px 0 0 31px}
+.opt{display:grid;grid-template-columns:16px minmax(0,1fr);gap:9px;align-items:start;text-align:left;padding:6px 10px 7px;border-radius:9px;border:1px solid var(--border-strong);background:var(--panel);color:var(--text)}
+.opt:not(:disabled):hover{background:var(--panel-2)}.opt:disabled{cursor:default}
+.opt .r{width:14px;height:14px;margin-top:3px;border-radius:50%;border:1.5px solid var(--ghost)}
+.opt .l{display:block;font-size:13px;font-weight:600;line-height:1.35}
+.opt .d{display:block;font-size:12px;color:var(--muted);line-height:1.4;margin-top:2px}
+.opt.rec{border-color:color-mix(in srgb,var(--c4) 55%,transparent)}
+.opt .rec-tag{display:inline-block;margin-left:6px;padding:0 7px;border-radius:999px;font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;vertical-align:1px;background:color-mix(in srgb,var(--c4) 20%,transparent);color:var(--c4)}
+.opt[aria-pressed=true]{background:color-mix(in srgb,var(--c4) 14%,var(--panel));border-color:var(--c4)}
+.opt[aria-pressed=true] .r{border-color:var(--c4);background:radial-gradient(circle,var(--c4) 0 3.5px,transparent 4px)}
 .qc input{margin:8px 0 0 31px;width:calc(100% - 31px);height:30px;font:13px var(--font);padding:0 9px;border:1px solid var(--border-strong);border-radius:7px;background:var(--bg);color:var(--text)}
 .qc input:focus{border-color:var(--c4)}
 .qc .ans{margin:8px 0 0 31px;font-size:13px;color:var(--text)}.qc .ans span{color:var(--ghost)}
@@ -6643,6 +6663,12 @@ function riskCard(p) {
     <div class="on"><span class="k" style="margin:0">${esc(pinKind(p))}</span>${p.node ? ` on <code>${esc(p.node)}</code>` : ''}</div><div class="body">${inline(p.text || '')}${revTag(p)}${noteMark('pin', pinKey(p))}</div></div>`;
 }
 const questionQuote = p => (Number.isInteger(p.ask) && PIC.oq[p.ask - 1]) || p.label || '';
+// A question's options as {label, description, rec}, the recommended one first.
+function questionOptions(p) {
+  const opts = (Array.isArray(p.options) ? p.options : []).map(o => typeof o === 'string' ? {label: o} : o && typeof o === 'object' ? {label: String(o.label || ''), description: String(o.description || '')} : {label: ''})
+    .filter(o => o.label.trim()).map(o => ({...o, rec: !!p.recommended && norm(o.label) === norm(p.recommended)}));
+  return [...opts.filter(o => o.rec), ...opts.filter(o => !o.rec)];
+}
 function qCard(p) {
   const key = pinKey(p), tier = PIC.shown30.has(key) ? '' : ' data-tier="deep"';
   if (pinRev(p) === 'answered') {
@@ -6651,8 +6677,9 @@ function qCard(p) {
       <div class="on">was: ${esc(was.label || '')}</div><div class="body">${inline(p.text || '')}${revTag(p)}</div></div>`;
   }
   const quote = questionQuote(p), mine = visibleNotes().find(n => n.kind === 'answer' && norm(n.quote) === norm(quote));
-  const opts = (Array.isArray(p.options) ? p.options : []).map(o => `<button class="opt" data-opt="${esc(o)}" aria-pressed="${!!mine && norm(mine.text).startsWith(norm(o))}"${editable() ? '' : ' disabled'}>${esc(o)}</button>`).join('');
-  const box = editable() ? `<input type="text" data-q="${esc(key)}" placeholder="${p.options && p.options.length ? 'Or answer in your own words…' : 'Your answer…'}" aria-label="Your answer to ${esc(PIC.B[key])}" value="${esc(mine ? mine.text : '')}">`
+  const opts = questionOptions(p).map(o => `<button class="opt${o.rec ? ' rec' : ''}" data-opt="${esc(o.label)}" aria-pressed="${!!mine && norm(mine.text).startsWith(norm(o.label))}"${editable() ? '' : ' disabled'}><span class="r"></span>
+    <span><span class="l">${inline(o.label)}${o.rec ? '<span class="rec-tag">Recommended</span>' : ''}</span>${o.description ? `<span class="d">${inline(o.description)}</span>` : ''}</span></button>`).join('');
+  const box = editable() ? `<input type="text" data-q="${esc(key)}" placeholder="${opts ? 'Or answer in your own words…' : 'Your answer…'}" aria-label="Your answer to ${esc(PIC.B[key])}" value="${esc(mine ? mine.text : '')}">`
     : mine ? `<div class="ans"><span>Your answer:</span> ${esc(mine.text)}</div>` : '';
   return `<div class="pcard qc pc-question"${tier} data-pin="${esc(key)}"><div class="qh">${pinBadge(p)}<b>${inline(p.label || '')}</b></div>
     <div class="on">${p.node ? `on <code>${esc(p.node)}</code> in the picture` : 'open question'}</div>${opts ? `<div class="opts">${opts}</div>` : ''}${box}</div>`;
@@ -6923,7 +6950,7 @@ function openPinPop(key, rect) {
 function answerQuestion(key, text) {
   const p = pinsOf(PIC.spec).find(x => pinKey(x) === key); if (!p) return;
   setAnswer(questionQuote(p), text, {type: 'question', pin: key, ...(Number.isInteger(p.ask) ? {ask: p.ask} : {}), label: p.label || ''});
-  for (const b of $('vis').querySelectorAll(`.qc[data-pin="${CSS.escape(key)}"] .opt`)) b.setAttribute('aria-pressed', String(!!text && norm(text).startsWith(norm(b.dataset.opt))));
+  for (const b of $('vis').querySelectorAll(`.qc[data-pin="${CSS.escape(key)}"] [data-opt]`)) b.setAttribute('aria-pressed', String(!!text && norm(text).startsWith(norm(b.dataset.opt))));
 }
 function showAnchor(a) {
   const deep = a.type === 'node' ? a.diagram.startsWith('step:') : !PIC || !PIC.shown30.has(a.pin);

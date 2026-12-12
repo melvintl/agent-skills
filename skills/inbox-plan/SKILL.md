@@ -15,7 +15,7 @@ Command: `screenshot-inbox` (on PATH). If it is not found, run the `screenshot-i
 
 ## Putting a plan up for review
 
-1. Write the plan as markdown to a file in the repo, for example `plans/<slug>.md` (or wherever the repo keeps plans or specs). The first heading is its title. Put what you need the user to decide as items under a heading named `Open questions`: the page gives each one an answer box.
+1. Write the plan as markdown to a file in the repo, for example `plans/<slug>.md` (or wherever the repo keeps plans or specs). The first heading is its title. Put what you need the user to decide as items under a heading named `Open questions`: the page gives each one an answer box. End each item with the answer you recommend and why, in one sentence ("Recommended: 8h, because a review that outlasts a working day is usually forgotten."). Leave it out only when you have no real preference.
 2. Publish it, and end your turn:
 
    ```sh
@@ -54,7 +54,9 @@ For a plan that changes how parts of the system fit together, end the markdown w
         {"id": "stale", "node": "Delivery router", "kind": "risk", "level": "high", "top": true,
          "label": "≤8 words", "text": "≤20 words: the consequence, and what to do"},
         {"id": "who", "node": "Delivery router", "kind": "question", "ask": 1,
-         "label": "the question, short", "options": ["one answer", "another"]}
+         "label": "the question, short", "recommended": "one answer",
+         "options": [{"label": "one answer", "description": "≤15 words: what it costs, and why you'd pick it"},
+                     {"label": "another", "description": "≤15 words: its trade-off"}]}
       ]
     }
   },
@@ -67,10 +69,11 @@ For a plan that changes how parts of the system fit together, end the markdown w
 
 - **Diagrams**: Mermaid, as in the whiteboard skill. Mark nodes `:::added`, `:::changed` or `:::removed`, and keep labels plain and on one line. `before` is optional; `after` is required.
 - **Pins** sit on a node, named by its label or its Mermaid id: `risk` (with `level`), `decision`, or `question`. A question's `ask` is its number under `## Open questions` in the markdown, so its answer is the same note in the Text tab. Give every pin an `id`. At most 3 questions show at first; mark the 1-2 worst risks `"top": true`.
+- **Question options**: give each option a `description` of its trade-off, so the user can choose without reading the plan, and name your pick in `recommended` (its `label`); the page lists it first and tags it. Make the recommended option's description say why it wins. Omit `recommended` when you have no real preference rather than guessing.
 - **Files and symbols** replace a diff: refs are `path`, `path::symbol` or `path:120`; a leading `+` marks something the plan adds. The command checks them against the checkout with one `git grep`: a changed symbol must exist, a new one must not. The footprint sizes each file by how many steps touch it.
 - **Steps** are optional, one per step under `section`, the heading they illustrate. A step can have its own `diagram`; without one the page shows its text, files and `pins`.
 
-**When you revise**, update the block with the text: keep each pin's `id`, turn an answered question into a `decision` pin with the same `id`, and keep a node's Mermaid id when you rename it. The page then shows what changed on the picture, and checks the user's notes on nodes and pins against it.
+**When you revise**, update the block with the text: keep each pin's `id`, turn an answered question into a `decision` pin with the same `id` (when the user chose against your recommendation, its text says so), and keep a node's Mermaid id when you rename it. The page then shows what changed on the picture, and checks the user's notes on nodes and pins against it.
 
 A plan you already wrote in the chat: when the user asks to review it in the inbox, publish the text from stdin, and revise it the same way with `--plan`:
 
