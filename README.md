@@ -40,6 +40,7 @@ make link
 | `bin/check.sh` | The checks behind `make check` |
 | `tests/` | Tests for the linker |
 | `UPSTREAM.md` | Where vendored skills came from, and local changes to them |
+| `ROADMAP.md` | Ideas worked out but not built yet |
 
 ## Which agent gets which skill
 

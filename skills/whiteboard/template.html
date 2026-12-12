@@ -358,6 +358,54 @@ header.top button.ask { font-size: 12.5px; padding: 5px 10px; margin: 0 2px; }
 .qa-chip button { padding: 2px 6px; color: inherit; }
 #pop .prose p { margin: .3em 0; }
 #pop .pins { padding: 6px 0; }
+/* ---------- review: comments on lines and pins, sent to the agent at once */
+.rv-only { display: none !important; }
+body.can-ask .rv-only { display: block !important; }
+.rv-hint { margin: 0 2px 8px; font-size: 12.5px; color: var(--muted); }
+body.can-ask .hunk-body :is(.d2h-code-linenumber, .d2h-code-side-linenumber):not(.d2h-info) { cursor: pointer; user-select: none; }
+body.can-ask .hunk-body :is(.d2h-code-linenumber, .d2h-code-side-linenumber):not(.d2h-info):hover { background: var(--accent-soft) !important; color: var(--accent); }
+.hunk-body tr.rv-sel > td { background: color-mix(in srgb, var(--accent-soft) 75%, transparent) !important; }
+.hunk-body tr.rv-sel > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.hunk-body tr.rv-row > td { padding: 6px 10px 8px 3.6em; background: var(--panel-2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-family: var(--sans); white-space: normal; position: static; }
+.hunk-body .rv-below { padding: 6px 10px 8px; display: grid; gap: 6px; background: var(--panel-2); border-top: 1px solid var(--border); }
+.rv-note { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; align-items: baseline; padding: 6px 10px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; background: var(--panel); font-size: 13px; line-height: 1.45; cursor: pointer; }
+.rv-note.draft { border-style: dashed; border-left-style: solid; }
+.rv-note .txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rv-note .who { font-size: 11.5px; color: var(--faint); white-space: nowrap; }
+.rv-note .ans { grid-column: 2 / 4; color: var(--muted); font-size: 12.5px; }
+.rv-note .ans > :first-child { margin-top: 0; } .rv-note .ans > :last-child { margin-bottom: 0; }
+.rv-note + .rv-note { margin-top: 6px; }
+.rv-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); white-space: nowrap; }
+.rv-kind.k-concern { color: var(--mod); } .rv-kind.k-nit { color: var(--muted); }
+.rv-note.k-concern { border-left-color: var(--mod); } .rv-note.k-nit { border-left-color: var(--border-strong); }
+.rv-verdict { display: inline-flex; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px; white-space: nowrap; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); }
+.rv-verdict.v-done { color: var(--add); background: var(--add-soft); border-color: transparent; }
+.rv-verdict.v-question { color: var(--mod); background: var(--mod-soft); border-color: transparent; }
+.rv-verdict.v-will-change { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.rv-verdict.v-open { font-weight: 500; text-transform: none; letter-spacing: normal; font-style: italic; background: transparent; border-color: transparent; }
+.rv-box { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 8px; background: var(--panel); font-family: var(--sans); }
+.rv-box textarea, #rv textarea { width: 100%; min-height: 60px; resize: vertical; font: inherit; font-size: 13.5px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg); color: var(--text); }
+.rv-box .row, #rv .row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); min-width: 0; flex-wrap: wrap; }
+.rv-box .row .sp, #rv .row .sp { flex: 1; }
+.rv-kinds { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; }
+.rv-kinds button { border: 0; border-radius: 0; padding: 3px 10px; font-size: 12px; color: var(--muted); background: transparent; border-right: 1px solid var(--border); }
+.rv-kinds button:last-child { border-right: 0; }
+.rv-kinds button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+#rv { position: fixed; top: var(--top-h); right: 0; bottom: 0; z-index: 66; width: min(460px, 100vw); display: none; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
+#rv.open { display: flex; }
+.rv-tabs { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; }
+.rv-tabs button { font-size: 12.5px; padding: 3px 9px; white-space: nowrap; }
+.rv-tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.rv-tally { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: var(--muted); }
+.rv-c header .where { font-family: var(--mono); font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-c.s-question { border-color: var(--mod); }
+.rv-c footer { display: flex; gap: 6px; margin-top: 8px; }
+.rv-c footer button { font-size: 12px; padding: 2px 8px; }
+.rv-c .qa-msg.user .body { white-space: pre-wrap; }
+button.rv-pin { margin-left: 4px; }
+#rv .qa-list > * { min-width: 0; }
+:is(#rv .qa-msg .body, .rv-note .ans) code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rv-note.flash { animation: flash 1.8s ease-out; }
 #pop > button.primary { margin-top: 6px; }
 
 /* change map */
@@ -532,10 +580,12 @@ details.code.all .hunks { border-top: 1px solid var(--border); border-radius: 10
   <tr><td><kbd>c</kbd></td><td>Change map: color by role / risk</td></tr>
   <tr><td><kbd>t</kbd></td><td>Theme: auto / light / dark</td></tr>
   <tr class="ask"><td><kbd>q</kbd></td><td>Questions to the agent</td></tr>
+  <tr class="ask"><td><kbd>r</kbd></td><td>Your review: click or drag line numbers to comment, then send it</td></tr>
   <tr><td><kbd>Esc</kbd></td><td>Close dialogs</td></tr>
 </table></div></div></div>
 <div id="pop" role="dialog" aria-label="Node detail"></div>
 <aside id="qa" aria-label="Questions to the agent"></aside>
+<aside id="rv" aria-label="Your review"></aside>
 <div id="modal"><div class="bar"><button data-z="1.25">+</button><button data-z="0.8">−</button><button data-z="0">Fit</button><button id="modal-close">Close <kbd>Esc</kbd></button></div><div class="stage"><div></div></div><div class="help">Scroll to zoom · drag to pan · click a highlighted node to jump to its code</div></div>
 <script>
 const D = /*__DATA__*/null;
@@ -575,6 +625,7 @@ const ICON = {
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>',
   code: '<path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/>',
   chat: '<path d="M21 12a8 8 0 0 1-11.8 7L4 20l1.2-4.6A8 8 0 1 1 21 12z"/>',
+  review: '<path d="M4 4h16v12H9l-5 4z"/><path d="M8 8h8M8 12h5"/>',
   split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
   unified: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h10M7 17h6"/>',
 };
@@ -619,6 +670,7 @@ function renderTop() {
     <button class="ib hide-sm" id="mode-btn" title="Diff layout (d)"></button>
     <button class="ib hide-sm" id="expand-btn" title="Show / hide code in this section (e)" aria-label="Toggle code">${icon("code")}</button>
     <button class="ask" data-ask="*" title="Questions to the agent (q)">${icon("chat")}<span class="hide-sm">Questions</span><span class="n"></span></button>
+    <button class="ask" id="rv-btn" data-rv-open title="Your review of this change (r)">${icon("review")}<span class="hide-sm">Review</span><span class="n"></span></button>
     <button class="ib" id="theme-btn" aria-label="Theme"></button>
     <button class="ib hide-sm" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("help")}</button>
     <div class="readbar" id="readbar"></div>`;
@@ -708,6 +760,7 @@ function drawHunk(el, force) {
   const xc = el.classList.contains("xc");
   drawDiff(body, xc ? X[el.dataset.x] : H[el.dataset.id], xc ? "line-by-line" : diffMode);
   if (xc) hangIndent(body);
+  rvDecorate(el);
 }
 // A wrapped line's continuation rows start under its own indentation, two columns in.
 function hangIndent(body) {
@@ -952,7 +1005,7 @@ function pinList(pins) {
   const to = p => pinSpot[p.n] ? ` data-spotsel="${esc(pinSpot[p.n])}" title="Show its code"`
     : p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : "";
   return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${to(p)}>${pinBadge(p)}
-    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span>${askBtn("pin:" + p.n)}</div></li>`).join("")}</ul>`;
+    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span>${askBtn("pin:" + p.n)}${rvBtn("pin:" + p.n)}</div></li>`).join("")}</ul>`;
 }
 async function goPin(n) {
   pushBack(); closePop(); closeOverlays();
@@ -1020,6 +1073,7 @@ async function initQA() {
   document.body.classList.add("can-ask");
   updateAsk();
   setInterval(qaPoll, 3000);
+  initRV();
 }
 async function qaPoll() {
   if (document.hidden || QA.sending) return;
@@ -1043,6 +1097,7 @@ function updateAsk() {
   }
 }
 function openQA(target, n) {
+  closeRV();
   QA.scope = target && target !== "*" ? target : null;
   const mine = QA.scope ? about(QA.scope) : [];
   QA.follow = n || (mine.length ? mine[mine.length - 1].n : null);
@@ -1119,6 +1174,306 @@ function qaClick(e, t) {
   return true;
 }
 
+// ----------------------------------------------------------------- review
+// Served by the inbox, the page also takes a review: comments on changed
+// lines (click or drag line numbers in a key spot or hunk) and on pins, each
+// a Change, Concern or Nit. They collect in a draft kept in this browser and
+// go to the agent at once as R1, R2…: the inbox keeps them in reviews.json
+// next to the report and hands them over like a question. The agent gives
+// every comment a verdict with `screenshot-inbox review` before it changes
+// code; the verdicts show in the review panel and under the lines.
+const RV = { list: [], stamp: "", draft: [], view: "draft", pin: null, reply: null, sending: false, sel: null, drag: false };
+const KINDS = { change: ["Change", "asks for a change"], concern: ["Concern", "something may be wrong: the agent checks first"], nit: ["Nit", "minor, take it or leave it"] };
+const VERDICTS = { open: "waiting for a verdict", "will-change": "will change", done: "✓ done", "not-a-bug": "not a bug", question: "? question" };
+const rvBtn = target => `<button class="ask rv-pin" data-rv-pin="${esc(target)}" title="Comment on this in your review (r)">Comment<span class="n"></span></button>`;
+const rvStampOf = rs => rs.map(r => r.n + ":" + r.comments.map(c => c.status + c.thread.length).join(".")).join(",");
+const rvSeenKey = () => "rv:seen:" + QA.report;
+const rvAgent = r => r.comments.reduce((s, c) => s + c.thread.filter(m => m.from === "agent").length, 0);
+const rvUnseen = r => rvAgent(r) > ((store.get(rvSeenKey()) || {})[r.n] || 0);
+const rvSave = () => store.set("rv:draft:" + QA.report, RV.draft);
+const rvLines = c => (c.lines || "").replace(/^L/, "").replace("-L", "-").replace("-", "–");
+const rvWhere = c => c.target === "lines" ? `${c.file.split("/").pop()}:${rvLines(c)}${c.side === "old" ? " (old)" : ""}` : (c.title || c.target);
+function rvTally(r) {
+  const n = {}; for (const c of r.comments) n[c.status] = (n[c.status] || 0) + 1;
+  return Object.keys(VERDICTS).filter(s => n[s]).map(s => `${n[s]} ${s === "open" ? "waiting" : VERDICTS[s].replace(/^[✓?] /, "")}`).join(", ");
+}
+async function rvFetch() {
+  const r = await fetch(`/api/wb/reviews?report=${encodeURIComponent(QA.report)}`, { cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()).reviews;
+}
+async function initRV() {
+  const d = store.get("rv:draft:" + QA.report); RV.draft = Array.isArray(d) ? d : [];
+  try { RV.list = await rvFetch(); } catch { RV.list = []; }
+  RV.stamp = rvStampOf(RV.list); updateRV(); rvDecorateAll();
+  setInterval(rvPoll, 3000);
+}
+async function rvPoll() {
+  if (document.hidden || RV.sending) return;
+  let rs; try { rs = await rvFetch(); } catch { return; }
+  const stamp = rvStampOf(rs); if (stamp === RV.stamp) return;
+  const before = new Map(RV.list.map(r => [r.n, rvAgent(r)]));
+  RV.list = rs; RV.stamp = stamp;
+  const open = $("#rv").classList.contains("open");
+  if (open) renderRV();
+  updateRV(); rvDecorateAll();
+  const fresh = rs.filter(r => rvAgent(r) > (before.get(r.n) || 0) && !(open && RV.view === r.label));
+  if (fresh.length) toast(`The agent answered ${fresh[0].label}: ${rvTally(fresh[0])}`, "Show", () => openRV(fresh[0].label));
+}
+// The Review button counts the draft, or says where the latest review stands.
+function updateRV() {
+  const b = $("#rv-btn"); if (!b) return;
+  const last = RV.list[RV.list.length - 1];
+  const waiting = last ? last.waiting : 0, asks = last ? last.comments.filter(c => c.status === "question" && !c.waiting).length : 0;
+  $(".n", b).textContent = RV.draft.length ? `· ${RV.draft.length}` : last ? ` ${last.label}` + (waiting ? ` · ${waiting} waiting` : asks ? ` · ${asks} for you` : " · answered") : "";
+  b.classList.toggle("has", !!(RV.draft.length || last)); b.classList.toggle("new", RV.list.some(rvUnseen));
+  for (const p of $$("[data-rv-pin]")) {
+    const t = p.dataset.rvPin, n = RV.draft.filter(c => c.target === t).length + RV.list.reduce((s, r) => s + r.comments.filter(c => c.target === t).length, 0);
+    $(".n", p).textContent = n ? " · " + n : ""; p.classList.toggle("has", n > 0);
+  }
+}
+function openRV(view) {
+  closeQA(); RV.view = view || RV.view;
+  if (RV.view !== "draft" && !RV.list.some(r => r.label === RV.view)) RV.view = "draft";
+  renderRV(true); $("#rv").classList.add("open");
+  $("#rv textarea")?.focus({ preventScroll: true });
+}
+function closeRV() { $("#rv").classList.remove("open"); }
+function kindPicker(kind) {
+  return `<span class="rv-kinds" role="radiogroup" aria-label="Kind">${Object.entries(KINDS).map(([k, [name]]) =>
+    `<button role="radio" data-rv-kind="${k}" aria-checked="${k === kind}">${name}</button>`).join("")}</span><span class="kh">${esc(KINDS[kind][1])}</span>`;
+}
+function rvMsgs(c) {
+  return c.thread.map(m => `<div class="qa-msg ${m.from === "agent" ? "agent" : "user"}"><div class="who">${m.from === "agent" ? "Agent" : "You"} · ${esc(hhmm(m.at))}</div>
+    <div class="body">${m.from === "agent" ? md(m.text) : esc(m.text)}</div></div>`).join("");
+}
+function rvCard(r, c) {
+  const k = c.kind, show = r ? `${r.label}|${c.n}` : `draft|${c.id}`;
+  return `<article class="qa-q rv-c s-${esc(c.status || "draft")}${r && c.waiting && c.status !== "open" ? " waiting" : ""}"><header><b>${r ? c.label : "C" + (RV.draft.indexOf(c) + 1)}</b>
+      <span class="rv-kind k-${esc(k)}">${esc(KINDS[k]?.[0] || k)}</span><a href="#" class="where" data-rv-show="${esc(show)}" title="Show it on the page">${esc(rvWhere(c))}</a><span class="sp"></span>
+      ${r ? `<span class="rv-verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>` : `<button class="ib" data-rv-del="${esc(c.id)}" title="Remove from the draft" aria-label="Remove">✕</button>`}</header>
+    ${r ? rvMsgs(c) : `<div class="qa-msg user"><div class="body">${esc(c.text)}</div></div>`}
+    ${r && c.waiting && c.status !== "open" ? `<div class="qa-wait">Your reply is waiting for the agent…</div>` : ""}
+    ${r ? `<footer><button class="ib" data-rv-reply="${c.n}">Reply</button></footer>` : ""}</article>`;
+}
+function renderRV(top) {
+  const p = $("#rv"), r = RV.list.find(x => x.label === RV.view);
+  const keep = {}; for (const id of ["rv-summary", "rv-reply", "rv-pin-text"]) { const t = $("#" + id); if (t) keep[id] = t.value; }
+  const list = $(".qa-list", p), scroll = list && !top ? list.scrollTop : null;
+  const tabs = [`<button role="tab" data-rv-view="draft" aria-selected="${!r}">Draft${RV.draft.length ? " · " + RV.draft.length : ""}</button>`,
+    ...RV.list.slice().reverse().map(x => `<button role="tab" data-rv-view="${x.label}" aria-selected="${x === r}">${x.label}</button>`)].join("");
+  let body, foot;
+  if (!r) {
+    body = (RV.draft.length ? RV.draft.map(c => rvCard(null, c)).join("") : "")
+      + `<p class="qa-empty">${RV.draft.length ? "" : "Nothing in the draft. "}Click or drag line numbers in a key spot or a hunk to comment on code; a pin's Comment button comments on the pin. The agent gives every comment a verdict before it changes code.</p>`;
+    const pin = RV.pin && qaTarget(RV.pin);
+    foot = pin ? `<div class="row"><span class="qa-chip">Comment on ${esc(pin.title)}<button class="ib" data-rv-pin-x title="Cancel">✕</button></span></div>
+        <div class="row">${kindPicker(RV.pinKind || "concern")}</div>
+        <textarea id="rv-pin-text" placeholder="Your comment…" aria-label="Your comment"></textarea>
+        <div class="row"><span class="sp"></span><button class="primary" data-rv-pin-add>Add to review</button></div>`
+      : `<textarea id="rv-summary" placeholder="A note on the whole review (optional)" aria-label="Note on the whole review"></textarea>
+        <div class="row"><span class="sp">${/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"} Enter sends</span><button class="primary" data-rv-send${RV.draft.length ? "" : " disabled"}>Send review${RV.draft.length ? ` · ${RV.draft.length}` : ""}</button></div>`;
+  } else {
+    body = `<div class="rv-tally"><b>${r.label}</b> · sent ${esc(hhmm(r.created_at))} · ${esc(rvTally(r))}</div>`
+      + (r.summary ? `<div class="qa-msg user"><div class="who">Your note</div><div class="body">${esc(r.summary)}</div></div>` : "")
+      + r.comments.map(c => rvCard(r, c)).join("");
+    foot = RV.reply ? `<div class="row"><span class="qa-chip">Reply to ${r.label} C${RV.reply}<button class="ib" data-rv-reply-x title="Cancel">✕</button></span></div>
+        <textarea id="rv-reply" placeholder="Answer the agent…" aria-label="Your reply"></textarea>
+        <div class="row"><span class="sp">${/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"} Enter sends</span><button class="primary" data-rv-reply-send>Send</button></div>`
+      : `<div class="row"><span>Reply on a comment to answer the agent, or disagree with its verdict.</span></div>`;
+    const seen = { ...(store.get(rvSeenKey()) || {}) }; seen[r.n] = rvAgent(r); store.set(rvSeenKey(), seen);
+  }
+  p.innerHTML = `<div class="qa-head"><h4 style="flex:none">Review</h4><div class="rv-tabs" role="tablist">${tabs}</div>
+      <button class="ib" data-rv-close aria-label="Close" title="Close (Esc)">✕</button></div>
+    <div class="qa-list">${body}</div><div class="qa-compose">${foot}</div>`;
+  for (const [id, v] of Object.entries(keep)) { const t = $("#" + id); if (t) t.value = v; }
+  const nl = $(".qa-list", p); linkInline(nl); nl.scrollTop = scroll ?? 0;
+  updateRV();
+}
+async function rvPost(body) {
+  const r = await fetch("/api/wb/review", { method: "POST", headers: { "Content-Type": "application/json", "X-Screenshot-Inbox": "1" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+  const i = RV.list.findIndex(x => x.n === out.review.n);
+  if (i >= 0) RV.list[i] = out.review; else RV.list.push(out.review);
+  RV.stamp = rvStampOf(RV.list);
+  return out;
+}
+async function rvHandOff(out, what) {
+  const d = out.delivery;
+  if (d?.sent) toast(`Sent ${what} to the agent in ${d.worktree}`);
+  else { await copy(out.prompt); toast(`Saved ${what}; paste the copied prompt to the agent` + (d ? ` (${d.reason})` : "")); }
+}
+async function rvSend() {
+  if (!RV.draft.length || RV.sending) return;
+  RV.sending = true; const b = $("[data-rv-send]"); if (b) b.disabled = true;
+  try {
+    const comments = RV.draft.map(({ id, ...c }) => c);
+    const out = await rvPost({ report: QA.report, comments, summary: $("#rv-summary")?.value || "" });
+    RV.draft = []; rvSave(); RV.view = out.review.label;
+    renderRV(true); rvDecorateAll();
+    await rvHandOff(out, out.review.label);
+  } catch (e) { toast("Could not send the review: " + e.message); }
+  finally { RV.sending = false; const b2 = $("[data-rv-send]"); if (b2) b2.disabled = !RV.draft.length; }
+}
+async function rvReplySend() {
+  const r = RV.list.find(x => x.label === RV.view), text = $("#rv-reply")?.value.trim();
+  if (!r || !RV.reply || !text || RV.sending) return;
+  RV.sending = true;
+  try {
+    const out = await rvPost({ report: QA.report, r: r.n, c: RV.reply, text });
+    RV.reply = null; $("#rv-reply").value = ""; renderRV(); rvDecorateAll();
+    await rvHandOff(out, `your reply on ${r.label} ${out.comment.label}`);
+  } catch (e) { toast("Could not send: " + e.message); }
+  finally { RV.sending = false; }
+}
+function rvAdd(c) {
+  RV.draft.push({ id: Math.random().toString(36).slice(2, 10), ...c }); rvSave();
+  updateRV(); rvDecorateAll(); if ($("#rv").classList.contains("open")) renderRV();
+  toast(`Added to your review (${RV.draft.length} in the draft)`, "Review", () => openRV("draft"));
+}
+
+// Line comments. A row of a drawn diff gives its old and new line numbers
+// (one of them in a split diff, by side) and its text with the +/- sign.
+function rvRowInfo(tr) {
+  const ln = tr.querySelector(":scope > :is(.d2h-code-linenumber, .d2h-code-side-linenumber)");
+  if (!ln || ln.classList.contains("d2h-info")) return null;
+  let o = null, n = null;
+  if (ln.classList.contains("d2h-code-side-linenumber")) {
+    const sides = $$(".d2h-file-side-diff", tr.closest(".d2h-files-diff")), v = parseInt(ln.textContent) || null;
+    if (tr.closest(".d2h-file-side-diff") === sides[0]) o = v; else n = v;
+  } else { o = parseInt($(".line-num1", ln)?.textContent) || null; n = parseInt($(".line-num2", ln)?.textContent) || null; }
+  if (!o && !n) return null;
+  const code = tr.querySelector(".d2h-code-line, .d2h-code-side-line");
+  const sign = ($(".d2h-code-line-prefix", code)?.textContent || " ").trim() || " ";
+  return { o, n, text: sign + ($(".d2h-code-line-ctn", code)?.textContent ?? "") };
+}
+const rvCardOf = el => el.closest(".xc, .hunk");
+const rvFileOf = card => (card.classList.contains("xc") ? X[card.dataset.x] : H[card.dataset.id])?.file;
+function rvSelect(tr, extend) {
+  const rows = $$(":scope > tr", tr.parentElement).filter(x => rvRowInfo(x));
+  const anchor = extend && RV.sel && RV.sel.tbody === tr.parentElement ? RV.sel.anchor : tr;
+  const [a, b] = [rows.indexOf(anchor), rows.indexOf(tr)].sort((x, y) => x - y);
+  $$("tr.rv-sel").forEach(x => x.classList.remove("rv-sel"));
+  RV.sel = { tbody: tr.parentElement, anchor, rows: rows.slice(a, b + 1) };
+  RV.sel.rows.forEach(x => x.classList.add("rv-sel"));
+}
+function rvSelection() {
+  const s = RV.sel; if (!s?.rows.length) return null;
+  const card = rvCardOf(s.tbody), info = s.rows.map(rvRowInfo), news = info.map(i => i.n).filter(Boolean);
+  const side = news.length ? "new" : "old", nums = news.length ? news : info.map(i => i.o).filter(Boolean);
+  const lo = Math.min(...nums), hi = Math.max(...nums);
+  return { card, file: rvFileOf(card), side, lines: lo === hi ? `L${lo}` : `L${lo}-${hi}`, excerpt: info.map(i => i.text).join("\n") };
+}
+function rvCompose() {
+  $$(".rv-compose").forEach(x => x.remove());
+  const sel = rvSelection(); if (!sel) return;
+  const last = RV.sel.rows[RV.sel.rows.length - 1], split = !!last.closest(".d2h-file-side-diff");
+  const box = `<div class="rv-box" data-kind="change"><div class="row">${kindPicker("change")}</div>
+    <textarea class="rv-text" placeholder="Your comment on these lines…" aria-label="Your comment"></textarea>
+    <div class="row"><span>on ${esc(sel.file.split("/").pop())}:${esc(rvLines(sel))}${sel.side === "old" ? " (old file)" : ""}</span><span class="sp"></span>
+      <button data-rv-cancel>Cancel</button><button class="primary" data-rv-add>Add to review <kbd>${/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"}↵</kbd></button></div></div>`;
+  if (split) $(".hunk-body", sel.card).insertAdjacentHTML("beforeend", `<div class="rv-below rv-compose">${box}</div>`);
+  else last.insertAdjacentHTML("afterend", `<tr class="rv-row rv-compose"><td colspan="2">${box}</td></tr>`);
+  RV.sel.pending = sel;
+  $(".rv-compose textarea").focus({ preventScroll: true });
+}
+function rvCancel() { $$(".rv-compose").forEach(x => x.remove()); $$("tr.rv-sel").forEach(x => x.classList.remove("rv-sel")); RV.sel = null; }
+function rvAddLines() {
+  const box = $(".rv-compose .rv-box"), text = $(".rv-text", box)?.value.trim(), sel = RV.sel?.pending;
+  if (!box || !text || !sel) return;
+  rvCancel();
+  rvAdd({ kind: box.dataset.kind, target: "lines", file: sel.file, lines: sel.lines, side: sel.side, excerpt: sel.excerpt, text });
+}
+function rvAddPin() {
+  const text = $("#rv-pin-text")?.value.trim(); if (!text || !RV.pin) return;
+  const info = qaTarget(RV.pin), target = RV.pin, kind = RV.pinKind || "concern";
+  RV.pin = null; $("#rv-pin-text").value = "";
+  rvAdd({ kind, target, title: info.title, context: info.context, text });
+}
+document.addEventListener("mousedown", e => {
+  if (!QA.on || e.button !== 0) return;
+  const ln = e.target.closest(".hunk-body :is(.d2h-code-linenumber, .d2h-code-side-linenumber)"); if (!ln) return;
+  const tr = ln.closest("tr"); if (!rvRowInfo(tr)) return;
+  e.preventDefault(); RV.drag = true; rvSelect(tr, e.shiftKey);
+});
+document.addEventListener("mouseover", e => {
+  if (!RV.drag) return;
+  const tr = e.target.closest(".hunk-body tr"); if (tr && tr.parentElement === RV.sel?.tbody && rvRowInfo(tr)) rvSelect(tr, true);
+});
+document.addEventListener("mouseup", () => { if (RV.drag) { RV.drag = false; rvCompose(); } });
+
+// Comments, drafted and sent, show under the last line they are on, in every
+// drawn key spot and hunk that has that line; in a split diff, under the diff.
+function rvItems() {
+  return [...RV.draft.map((c, i) => ({ ...c, label: "C" + (i + 1), draft: true, show: `draft|${c.id}` })),
+    ...RV.list.flatMap(r => r.comments.map(c => ({ ...c, text: c.thread[0]?.text || "", label: `${r.label} ${c.label}`, show: `${r.label}|${c.n}`,
+      answer: [...c.thread].reverse().find(m => m.from === "agent")?.text })))];
+}
+function rvNote(c) {
+  return `<div class="rv-note k-${esc(c.kind)}${c.draft ? " draft" : ""}" data-rv-note="${esc(c.show)}" title="Open it in your review">
+    <span class="rv-kind k-${esc(c.kind)}">${esc(KINDS[c.kind]?.[0] || c.kind)}</span><span class="txt">${esc(c.text)}</span>
+    <span class="who">${c.draft ? `${c.label} · draft` : `${esc(c.label)} <span class="rv-verdict v-${esc(c.status)}">${esc(VERDICTS[c.status] || c.status)}</span>`}</span>
+    ${c.answer ? `<div class="ans">${md(c.answer)}</div>` : ""}</div>`;
+}
+function rvDecorate(card) {
+  const body = $(".hunk-body", card); if (!QA.on || !body?.dataset.drawn) return;
+  $$(".rv-row:not(.rv-compose), .rv-below:not(.rv-compose)", body).forEach(x => x.remove());
+  const file = rvFileOf(card), mine = rvItems().filter(c => c.target === "lines" && c.file === file); if (!mine.length) return;
+  const rows = $$("tr", body).map(tr => [tr, rvRowInfo(tr)]).filter(([, i]) => i), below = [];
+  for (const c of mine) {
+    const m = /^L(\d+)(?:-(\d+))?$/.exec(c.lines); if (!m) continue;
+    const end = +(m[2] || m[1]), hit = rows.find(([, i]) => (c.side === "old" ? i.o : i.n) === end); if (!hit) continue;
+    if (hit[0].closest(".d2h-file-side-diff")) below.push(c);
+    else hit[0].insertAdjacentHTML("afterend", `<tr class="rv-row"><td colspan="2">${rvNote(c)}</td></tr>`);
+  }
+  if (below.length) body.insertAdjacentHTML("beforeend", `<div class="rv-below">${below.map(rvNote).join("")}</div>`);
+  linkInline(body);
+}
+function rvDecorateAll() { for (const el of $$(".hunk, .xc")) rvDecorate(el); }
+// Show a comment where it lives: its pin, or its lines in a drawn diff (else the hunk that has them).
+async function rvShow(key) {
+  const [v, k] = key.split("|"), r = RV.list.find(x => x.label === v);
+  const c = r ? r.comments.find(x => x.n === +k) : RV.draft.find(x => x.id === k); if (!c) return;
+  if (c.target.startsWith("pin:")) { closeRV(); return goPin(c.target.slice(4)); }
+  const find = () => $$(`[data-rv-note="${CSS.escape(key)}"]`).find(shown);
+  let el = find();
+  if (!el) {
+    const m = /^L(\d+)/.exec(c.lines), line = m ? +m[1] : 0, start = h => c.side === "old" ? h.old_start : h.new_start;
+    const h = Object.values(H).filter(h => h.file === c.file && start(h) <= line).sort((a, b) => start(b) - start(a))[0]
+      || Object.values(H).find(h => h.file === c.file);
+    if (h) { await jump(h.id); el = find(); }
+  }
+  if (el) { el.scrollIntoView({ behavior: motion(), block: "center" }); el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
+}
+function rvClick(e, t) {
+  const b = t.closest("[data-rv-open], [data-rv-pin], [data-rv-close], [data-rv-view], [data-rv-kind], [data-rv-cancel], [data-rv-add], [data-rv-pin-add], [data-rv-pin-x], [data-rv-del], [data-rv-send], [data-rv-reply], [data-rv-reply-x], [data-rv-reply-send], [data-rv-show], [data-rv-note]");
+  if (!b || ("rvNote" in b.dataset && t.closest("a, [data-hunk]"))) return false;
+  e.preventDefault(); e.stopPropagation();
+  const d = b.dataset;
+  if ("rvOpen" in d) $("#rv").classList.contains("open") ? closeRV() : openRV(RV.draft.length || !RV.list.length ? "draft" : RV.list[RV.list.length - 1].label);
+  else if ("rvPin" in d) { closePop(); RV.pin = d.rvPin; openRV("draft"); $("#rv-pin-text")?.focus(); }
+  else if ("rvClose" in d) closeRV();
+  else if ("rvView" in d) { RV.view = d.rvView; RV.reply = null; renderRV(true); }
+  else if ("rvKind" in d) {
+    const box = b.closest(".rv-box");
+    if (box) { box.dataset.kind = d.rvKind; $(".rv-kinds", box).parentElement.innerHTML = kindPicker(d.rvKind); $(".rv-text", box)?.focus(); }
+    else { RV.pinKind = d.rvKind; renderRV(); $("#rv-pin-text")?.focus(); }
+  }
+  else if ("rvCancel" in d) rvCancel();
+  else if ("rvAdd" in d) rvAddLines();
+  else if ("rvPinAdd" in d) rvAddPin();
+  else if ("rvPinX" in d) { RV.pin = null; renderRV(); }
+  else if ("rvDel" in d) { RV.draft = RV.draft.filter(c => c.id !== d.rvDel); rvSave(); renderRV(); updateRV(); rvDecorateAll(); }
+  else if ("rvSend" in d) rvSend();
+  else if ("rvReply" in d) { RV.reply = +d.rvReply; renderRV(); $("#rv-reply")?.focus(); }
+  else if ("rvReplyX" in d) { RV.reply = null; renderRV(); }
+  else if ("rvReplySend" in d) rvReplySend();
+  else if ("rvShow" in d) rvShow(d.rvShow);
+  else if ("rvNote" in d) { const [v, k] = d.rvNote.split("|"); if (v !== "draft") RV.reply = +k; openRV(v); $(`#rv [data-rv-show="${CSS.escape(d.rvNote)}"]`)?.closest("article")?.scrollIntoView({ block: "center" }); }
+  return true;
+}
+
 // ------------------------------------------------------------- key spots
 // A dock lists one or more diagrams' key spots, most severe pin first, and
 // shows the selected spot's changed lines: sliced from the diff by wb.py,
@@ -1147,7 +1502,7 @@ function dockBlock(id, ds, where = "here") {
       // Why these lines: the pins on the node, by number, label and kind; their text stays under the diagram.
       const pins = pinsOf(sp), why = pins.map(p => `<div class="spin ${pinClass(p)}">${pinBadge(p)}<b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span></div>`).join("");
       const badge = x => PINS.find(p => p.n === (sp.badges || {})[x]);
-      return `<div class="spot-pane${pins.length ? " pinned " + pinClass(pins[0]) : ""}" data-pane="${k}"${k ? " hidden" : ""}>${why}${note ? `<div class="snote prose">${md(note)}</div>` : ""}${
+      return `<div class="spot-pane${pins.length ? " pinned " + pinClass(pins[0]) : ""}" data-pane="${k}"${k ? " hidden" : ""}>${why}${note ? `<div class="snote prose">${md(note)}</div>` : ""}<p class="rv-hint rv-only">Click or drag line numbers to comment; comments collect into a review you send at once.</p>${
         sp.excerpts.map(x => excerptCard(x, badge(x))).join("")}</div>`; }).join("")}</div></div></aside>`;
 }
 function excerptCard(x, pin) {  // pin: the pin whose own lines these are
@@ -1415,7 +1770,7 @@ function pinIndex(id, title, lede, list, empty) {
   return `<section class="block" id="${id}" data-label="${title}"><div class="eyebrow">Index of pins</div><h3 class="ch">${title}</h3><p class="lede">${lede}</p>
     ${list.length ? `<div class="card"><table class="pinindex">${list.map(p => { const [sec, label] = where(p);
       return `<tr class="${pinClass(p)}"><td>${pinBadge(p)}</td><td title="${esc(plain(p.text))}"><b>${tx(p.label)}</b></td><td class="k">${esc(pinKind(p))}</td>
-        <td class="w"><a href="#${sec}" data-goto="${sec}">${label}</a></td><td class="a">${askBtn("pin:" + p.n)}</td></tr>`; }).join("")}</table></div>` : `<p class="lede">${empty}</p>`}</section>`;
+        <td class="w"><a href="#${sec}" data-goto="${sec}">${label}</a></td><td class="a">${askBtn("pin:" + p.n)}${rvBtn("pin:" + p.n)}</td></tr>`; }).join("")}</table></div>` : `<p class="lede">${empty}</p>`}</section>`;
 }
 function evidenceBlock() {
   const v = S.verdict, nb = bulk.reduce((s, b) => s + b.hunks.length, 0), nc = new Set(chapters.flatMap(c => c.hunks)).size;
@@ -1485,6 +1840,7 @@ document.addEventListener("click", e => {
   if (t.closest("#modal .bar")) return;
   const ak = t.closest("[data-ask]"); if (ak) { e.preventDefault(); closePop(); return openQA(ak.dataset.ask); }
   if (t.closest("#qa") && qaClick(e, t)) return;
+  if (rvClick(e, t)) return;
   if (t.closest("#pop .x")) return closePop();
   const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock, .chips") }); }
   if (t.closest("[data-shut]")) return shutDock();
@@ -1524,7 +1880,12 @@ function toggleMode() { diffMode = diffMode === "side-by-side" ? "line-by-line" 
 document.addEventListener("change", e => { const id = e.target.dataset.done; if (id) setDone(id, e.target.checked); });
 document.addEventListener("keydown", e => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.id === "qa-text") { e.preventDefault(); return qaSend(); }
-  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); shutDock(); closeQA(); if (narrow()) toggleSide(false); return; }
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.matches(".rv-text, #rv textarea")) {
+    e.preventDefault(); const id = e.target.id;
+    return e.target.matches(".rv-text") ? rvAddLines() : id === "rv-pin-text" ? rvAddPin() : id === "rv-reply" ? rvReplySend() : rvSend();
+  }
+  if (e.key === "Escape" && $(".rv-compose")) return rvCancel();
+  if (e.key === "Escape") { closePop(); closeModal(); closeOverlays(); shutDock(); closeQA(); closeRV(); if (narrow()) toggleSide(false); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
   if (e.target.matches("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($(".overlay.open") || $("#modal.open")) return;
@@ -1545,6 +1906,7 @@ document.addEventListener("keydown", e => {
   else if (k === "c") setMapMode(mapMode === "role" ? "risk" : "role");
   else if (k === "?") $("#help").classList.add("open");
   else if (k === "q" && QA.on) { e.preventDefault(); openQA("*"); }
+  else if (k === "r" && QA.on) { e.preventDefault(); $("#rv").classList.contains("open") ? closeRV() : $("#rv-btn").click(); }
   else if (k === "x") { const s = sections[currentIndex()]; const c = s?.el.dataset.ch; if (c) { setDone(c, !store.get("done:" + c)); toast(store.get("done:" + c) ? "Marked reviewed" : "Marked not reviewed"); } }
 });
 addEventListener("scroll", () => { onScroll(); closePop(); const o = openDock(); if (o && offView(picOf(o)) && offView(o.closest(".board"))) shutDock(o); }, { passive: true });

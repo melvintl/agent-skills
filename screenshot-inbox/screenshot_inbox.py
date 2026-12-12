@@ -9,6 +9,8 @@ remote dev box, through a small web page you open over an SSH tunnel.
   screenshot-inbox feedback F3         print annotations sent from the browser
   screenshot-inbox feedback list       list them (--here: from this checkout); also `feedback latest`
   screenshot-inbox questions REPORT    print the user's questions on a whiteboard report
+  screenshot-inbox review REPORT [R1]  print a review of a whiteboard report; --c N --status to answer
+  screenshot-inbox plan FILE [--gate]  put a plan up for review; `plan P7` prints the user's notes
   screenshot-inbox prune --older-than 7d
 
 Standard library only (Python 3.10+). Data lives in $SCREENSHOT_INBOX_DIR,
@@ -20,18 +22,23 @@ Layout of the data directory:
 
   inbox/<label>.<ext> + <label>.json      what you pasted: A, B, C...
   inbox/.next                             the next label's index
-  archive/<stamp>/                        cleared inboxes (and cleared feedback)
+  archive/<stamp>/                        cleared inboxes (and cleared feedback and plans)
   agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
   feedback/F<n>/batch.json + screenshot.png   annotations sent by annotate.js
   feedback/F<n>/status.json               the agent's status and reply per pin, and
                                           the conversation with the user about it
   feedback/.next                          the next batch's number
+  plans/P<n>/plan.json + v<k>.md          a plan under review: its source, versions,
+                                          and the user's decision and notes per version
+  plans/.next                             the next plan's number
   .thumbs/<id>                            thumbnails, made by the browser
 
 A whiteboard report keeps the user's questions about it, and the agent's
 answers, next to it: <whiteboard dir>/<repo>/<report>/questions.json. They
 belong to the commit the report was made from; when the report is made again
 from another, the next question moves them to questions-<commit>.json.
+Reviews (comments on its lines and pins, sent as R1, R2…) and the agent's
+verdicts live in reviews.json next to it, and move the same way.
 """
 
 from __future__ import annotations
@@ -534,6 +541,590 @@ def question_prompt(folder: Path, n: int, follow_up: bool = False) -> str:
     return f"Use the whiteboard skill: {what} on the report in {folder}"
 
 
+# ---------------------------------------------------------- whiteboard review
+# A review is a batch of comments on a report's code lines and pins, sent at
+# once as R1, R2… It lives in reviews.json next to questions.json, tied to the
+# report's commit the same way, and reaches the agent the same way. Unlike a
+# question, a review may lead to code changes, but only after the agent has
+# given every comment a verdict.
+
+REVIEW_KINDS = ("change", "concern", "nit")
+# will-change: agreed, not changed yet. The other three are what the reader
+# asked for: done (with a commit or file:line), not-a-bug (with evidence) and
+# question (the agent needs the user's input).
+VERDICTS = ("will-change", "done", "not-a-bug", "question")
+MAX_REVIEWS = 200
+MAX_COMMENTS = 100
+LINES_RE = re.compile(r"L([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?")
+PIN_TARGET_RE = re.compile(r"pin:[1-9][0-9]{0,3}")
+# What a done verdict must point at: a commit, or a file:line.
+CHANGE_REF_RE = re.compile(r"\b[0-9a-f]{7,40}\b|[\w./-]+\.[\w]+:L?[0-9]+")
+
+
+def _comment(raw: dict) -> dict:
+    thread = pin_thread(raw)
+    status = raw.get("status") if raw.get("status") in VERDICTS else "open"
+    n = raw["n"]
+    return {
+        "n": n,
+        "label": f"C{n}",
+        "kind": raw.get("kind") if raw.get("kind") in REVIEW_KINDS else "change",
+        "target": str(raw.get("target") or "lines"),
+        "file": str(raw.get("file") or ""),
+        "lines": str(raw.get("lines") or ""),
+        "side": "old" if raw.get("side") == "old" else "new",
+        "title": str(raw.get("title") or ""),
+        "context": str(raw.get("context") or ""),
+        "excerpt": str(raw.get("excerpt") or ""),
+        "status": status,
+        "thread": thread,
+        "waiting": bool(thread) and thread[-1]["from"] == "user",
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def _review(raw: dict) -> dict:
+    cs = raw.get("comments") if isinstance(raw.get("comments"), list) else []
+    comments = [_comment(c) for c in cs if isinstance(c, dict) and type(c.get("n")) is int]
+    return {
+        "n": raw["n"],
+        "label": f"R{raw['n']}",
+        "summary": str(raw.get("summary") or ""),
+        "comments": comments,
+        "waiting": sum(c["waiting"] for c in comments),
+        "created_at": str(raw.get("created_at") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def read_reviews(folder: Path) -> list[dict]:
+    """The user's reviews of the report as it is now, oldest first."""
+    data = _load_json(folder / "reviews.json")
+    rs = data.get("reviews")
+    if not isinstance(rs, list) or _stale(data, folder):
+        return []
+    return [_review(r) for r in rs if isinstance(r, dict) and type(r.get("n")) is int]
+
+
+def _write_reviews(folder: Path, rs: list[dict]) -> None:
+    keep_c = ("n", "kind", "target", "file", "lines", "side", "title", "context", "excerpt", "status", "thread", "updated_at")
+    out = [{"n": r["n"], "summary": r["summary"], "created_at": r["created_at"], "updated_at": r["updated_at"],
+            "comments": [{k: c[k] for k in keep_c} for c in r["comments"]]} for r in rs]
+    write_json(folder / "reviews.json", {"version": report_version(folder), "reviews": out})
+
+
+def _new_comment(raw, n: int, files: set[str]) -> dict:
+    """A comment as the page sends it, checked: on lines of a file in the
+    report's diff, or on a pin."""
+    if not isinstance(raw, dict):
+        raise UserError("a comment must be an object")
+    kind, text = str(raw.get("kind") or "").lower(), str(raw.get("text") or "").strip()[:MAX_FIELD]
+    if kind not in REVIEW_KINDS:
+        raise UserError(f"a comment's kind is one of {', '.join(REVIEW_KINDS)}")
+    if not text:
+        raise UserError("a comment is empty")
+    c = {"n": n, "kind": kind, "file": "", "lines": "", "side": "new", "title": str(raw.get("title") or "").strip()[:300],
+         "context": str(raw.get("context") or "").strip()[:MAX_FIELD], "excerpt": str(raw.get("excerpt") or "")[:MAX_FIELD],
+         "status": "open", "thread": [{"from": "user", "text": text, "at": now_iso()}], "updated_at": now_iso()}
+    target = str(raw.get("target") or "lines")
+    if target == "lines":
+        c["file"], c["lines"] = str(raw.get("file") or ""), str(raw.get("lines") or "")
+        c["side"] = "old" if raw.get("side") == "old" else "new"
+        m = LINES_RE.fullmatch(c["lines"])
+        if not m or (m[2] and int(m[2]) < int(m[1])):
+            raise UserError(f"lines are L12 or L12-18, not {c['lines'][:40]!r}")
+        if files and c["file"] not in files:
+            raise UserError(f"{c['file'][:200]!r} is not in the report's diff")
+    elif not PIN_TARGET_RE.fullmatch(target):
+        raise UserError('a comment is on "lines" or on "pin:N"')
+    c["target"] = target
+    return c
+
+
+def add_review(folder: Path, comments: list, summary: str = "") -> dict:
+    """Store the user's comments as review R<max+1>. Returns the review."""
+    if not isinstance(comments, list) or not comments:
+        raise UserError("a review needs at least one comment")
+    if len(comments) > MAX_COMMENTS:
+        raise UserError(f"a review has at most {MAX_COMMENTS} comments")
+    files = {str(f.get("path")) for f in _load_json(folder / "hunks.json").get("files") or [] if isinstance(f, dict)}
+    cs = [_new_comment(raw, i + 1, files) for i, raw in enumerate(comments)]
+    # One lock for the report's questions and reviews.
+    with questions_lock(folder):
+        path = folder / "reviews.json"
+        old = _load_json(path)
+        if _stale(old, folder):
+            path.rename(folder / f"reviews-{str(old['version'])[:12]}.json")
+        rs = read_reviews(folder)
+        if len(rs) >= MAX_REVIEWS:
+            raise UserError(f"this report has {MAX_REVIEWS} reviews already")
+        r = {"n": max((r["n"] for r in rs), default=0) + 1, "summary": str(summary or "").strip()[:MAX_FIELD],
+             "comments": [_comment(c) for c in cs], "created_at": now_iso(), "updated_at": now_iso()}
+        rs.append(r)
+        _write_reviews(folder, rs)
+        return _review(r)
+
+
+def _find_review(rs: list[dict], n: int) -> dict:
+    r = next((r for r in rs if r["n"] == n), None)
+    if not r:
+        raise UserError(f"the report has no review R{n} (reviews: {', '.join(r['label'] for r in rs) or 'none'})")
+    return r
+
+
+def review_reply(folder: Path, who: str, r: int, c: int, text: str, status: str | None = None) -> dict:
+    """Add the user's reply, or the agent's verdict and reply, to comment c
+    of review r. Returns the comment."""
+    text = text.strip()[:MAX_FIELD]
+    if not text:
+        raise UserError("the reply is empty")
+    if who == "agent" and status not in VERDICTS:
+        raise UserError(f"a verdict is one of {', '.join(VERDICTS)}")
+    with questions_lock(folder):
+        rs = read_reviews(folder)
+        review = _find_review(rs, r)
+        comment = next((x for x in review["comments"] if x["n"] == c), None)
+        if not comment:
+            raise UserError(f"review R{r} has no comment C{c} (comments: C1-C{len(review['comments'])})")
+        if who == "agent" and status == "done":
+            # Verdicts first: nothing is done while a comment still has none.
+            pending = [x["label"] for x in review["comments"] if x["status"] == "open" and x["n"] != c]
+            if pending:
+                raise UserError(f"give {', '.join(pending)} a verdict first (will-change, not-a-bug or question): "
+                                "a review gets every verdict before any code changes")
+            if not CHANGE_REF_RE.search(text):
+                raise UserError("a done reply names the change: a commit, or a file:line")
+        if who == "agent":
+            comment["status"] = status
+        comment["thread"] = [*comment["thread"], {"from": who, "text": text, "at": now_iso()}]
+        comment["updated_at"] = review["updated_at"] = now_iso()
+        _write_reviews(folder, rs)
+        return _comment(comment)
+
+
+def review_prompt(folder: Path, r: int, c: int | None = None) -> str:
+    """What reaches the agent when the user sends a review, or replies on one."""
+    what = f"answer my reply on comment C{c} of review R{r}" if c else f"address review R{r}"
+    return f"Use the whiteboard skill: {what} on the report in {folder}"
+
+
+def post_review(folder: Path, body: dict) -> tuple[int, dict]:
+    """POST /api/wb/review: {"comments": [...], "summary"} sends a new
+    review; {"r": N, "c": M, "text"} replies on a comment."""
+    r, c = body.get("r"), body.get("c")
+    if r is None:
+        review = add_review(folder, body.get("comments"), str(body.get("summary") or ""))
+        return 201, {"review": review, "prompt": review_prompt(folder, review["n"])}
+    if type(r) is not int or type(c) is not int:
+        raise UserError("a reply names its review and comment: r and c are numbers")
+    comment = review_reply(folder, "user", r, c, str(body.get("text") or ""))
+    return 200, {"review": _find_review(read_reviews(folder), r), "comment": comment, "prompt": review_prompt(folder, r, c)}
+
+
+# ------------------------------------------------------------------- plans
+
+# A plan, or any markdown doc, the user reviews before the agent goes on:
+# plans/P<n>/plan.json holds its source, versions and the user's decisions,
+# and plans/P<n>/v<k>.md each version's text. The CLI (publish, the hooks)
+# and the server (the user's decision) both write plan.json, under a lock.
+PLAN_RE = re.compile(r"P([1-9][0-9]{0,5})")
+MAX_PLAN = 1024 * 1024
+MAX_PLAN_NOTES = 200
+PLAN_SOURCES = ("file", "message", "plan-mode")
+NOTE_KINDS = ("comment", "remove", "answer", "general")
+PLAN_DECISIONS = ("changes", "approved")
+
+
+@contextlib.contextmanager
+def _plan_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def plan_title(text: str, fallback: str) -> str:
+    """The doc's first heading, else the fallback (a file name)."""
+    for line in text.splitlines():
+        m = re.match(r"\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if m:
+            return m[1].strip()[:120]
+    return fallback.strip()[:120] or "Untitled plan"
+
+
+def plan_status(plan: dict) -> str:
+    """waiting (for the user), changes (requested; the agent revises) or approved."""
+    v = len(plan.get("versions") or [])
+    review = next((r for r in reversed(plan.get("reviews") or []) if r.get("v") == v), None)
+    return review["decision"] if review else "waiting"
+
+
+def plan_review(plan: dict, v: int) -> dict | None:
+    return next((r for r in reversed(plan.get("reviews") or []) if r.get("v") == v), None)
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def plan_hook_waiting(plan: dict) -> bool:
+    """Whether a plan-mode hook still waits on the newest version, so the
+    decision goes back as its answer rather than as a new turn."""
+    hook = plan.get("hook") if isinstance(plan.get("hook"), dict) else {}
+    return hook.get("v") == len(plan.get("versions") or []) and _pid_alive(hook.get("pid"))
+
+
+def _clean_note(raw, n: int) -> dict:
+    if not isinstance(raw, dict) or raw.get("kind") not in NOTE_KINDS:
+        raise UserError(f"note {n}: kind must be one of {', '.join(NOTE_KINDS)}")
+    note = {"n": n, "kind": raw["kind"], "quote": " ".join(str(raw.get("quote") or "").split())[:MAX_FIELD],
+            "text": str(raw.get("text") or "").strip()[:MAX_FIELD]}
+    if note["kind"] != "general" and not note["quote"]:
+        raise UserError(f"note {n}: a {note['kind']} needs the text it is about")
+    if note["kind"] != "remove" and not note["text"]:
+        raise UserError(f"note {n}: the note is empty")
+    return note
+
+
+class Plans:
+    """plans/P<n>/ in the data directory. Numbers continue after a delete,
+    like feedback batches."""
+
+    def __init__(self, root: Path):
+        self.dir = root / "plans"
+        self.archive = root / "archive"
+        self._cache: dict[Path, tuple[int, dict]] = {}
+
+    def names(self) -> list[str]:
+        try:
+            names = [p.name for p in self.dir.iterdir() if PLAN_RE.fullmatch(p.name)]
+        except OSError:
+            return []
+        return sorted(names, key=lambda n: int(n[1:]))
+
+    def read(self, folder: Path) -> dict:
+        plan = json.loads((folder / "plan.json").read_text())
+        if not (isinstance(plan, dict) and ID_RE.fullmatch(str(plan.get("id", ""))) and isinstance(plan.get("versions"), list)):
+            raise ValueError(f"{folder / 'plan.json'} is not a plan")
+        plan["reviews"] = [r for r in plan.get("reviews") or [] if isinstance(r, dict) and r.get("decision") in PLAN_DECISIONS]
+        return plan
+
+    def text(self, folder: Path, v: int) -> str:
+        return (folder / f"v{v}.md").read_text(errors="replace")
+
+    def _plans(self):
+        """(folder, plan) for every readable plan, cached by mtime."""
+        seen = set()
+        for name in self.names():
+            folder = self.dir / name
+            try:
+                mtime = (folder / "plan.json").stat().st_mtime_ns
+            except OSError:
+                continue
+            seen.add(folder)
+            cached = self._cache.get(folder)
+            if not cached or cached[0] != mtime:
+                try:
+                    cached = (mtime, self.read(folder))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue
+                self._cache[folder] = cached
+            yield folder, cached[1]
+        for folder in list(self._cache):
+            if folder not in seen:
+                del self._cache[folder]
+
+    def folder(self, ref: str, here: Path | None = None) -> Path:
+        """plans/P<n>/ for "P7", "7", "latest" (from the checkout `here`
+        first), or the path of a plan's folder."""
+        if "/" in ref:
+            p = Path(ref).expanduser()
+            p = p.parent if p.name == "plan.json" else p
+            if (p / "plan.json").is_file():
+                return p
+            raise UserError(f"no plan at {ref}")
+        names = self.names()
+        if is_latest(ref) and names:
+            plans = sorted(self._plans(), key=lambda fp: fp[1].get("updated_at", ""))
+            mine = [f for f, p in plans if here and Path(str(p.get("context", {}).get("toplevel") or "/nonexistent")) == here]
+            return (mine or [f for f, _ in plans])[-1]
+        key = ref.strip().upper()
+        key = key if key.startswith("P") else "P" + key
+        if key in names and (self.dir / key / "plan.json").is_file():
+            return self.dir / key
+        raise UserError(f"no plan {ref.strip()} (current: {', '.join(names) or 'none yet'})")
+
+    def _match(self, source: dict, context: dict, session: str) -> Path | None:
+        """The plan a new version belongs to: the same file in the same
+        checkout, or the same plan-mode session."""
+        for folder, plan in reversed(list(self._plans())):
+            src = plan.get("source") or {}
+            if source["kind"] == "file" and src.get("kind") == "file" and src.get("path") == source["path"] \
+                    and (plan.get("context") or {}).get("toplevel") == context.get("toplevel"):
+                return folder
+            if source["kind"] == "plan-mode" and session and plan.get("session") == session:
+                return folder
+        return None
+
+    def publish(self, text: str, source: dict, context: dict, agent: str = "", title: str = "",
+                gate: bool = False, label: str = "", session: str = "") -> tuple[Path, dict]:
+        """Store text as the next version of its plan (see _match, or the plan
+        `label`), or as v1 of a new P<n>. Returns (folder, plan)."""
+        if not text.strip():
+            raise UserError("the plan is empty")
+        if len(text.encode()) > MAX_PLAN:
+            raise UserError(f"the plan is larger than {MAX_PLAN // 1024} KB")
+        sha = hashlib.sha256(text.encode()).hexdigest()[:16]
+        with _plan_lock(self.dir / ".lock"):
+            folder = self.folder(label) if label else self._match(source, context, session)
+            if folder:
+                with _plan_lock(folder / ".lock"):
+                    plan = self.read(folder)
+                    last = plan["versions"][-1] if plan["versions"] else {}
+                    if last.get("sha") == sha:
+                        raise UserError(f"{plan['label']} v{last['v']} already has this text; revise it before publishing again")
+                    v = len(plan["versions"]) + 1
+                    write_atomic(folder / f"v{v}.md", text.encode())
+                    plan["versions"].append({"v": v, "at": now_iso(), "sha": sha})
+                    plan["title"] = title or plan_title(text, plan.get("title") or "")
+                    plan["gate"] = bool(plan.get("gate")) or gate
+                    plan["updated_at"] = now_iso()
+                    if agent:
+                        plan["agent"] = agent
+                    write_json(folder / "plan.json", plan)
+                    return folder, plan
+            n = self._next()
+            folder = self.dir / f"P{n}"
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True)
+            write_atomic(folder / "v1.md", text.encode())
+            at = now_iso()
+            plan = {
+                "id": new_id(), "label": f"P{n}", "title": title or plan_title(text, source.get("name") or ""),
+                "source": source, "context": context, "agent": agent, "session": session, "gate": gate,
+                "created_at": at, "updated_at": at, "versions": [{"v": 1, "at": at, "sha": sha}], "reviews": [],
+            }
+            write_json(folder / "plan.json", plan)
+            (self.dir / ".next").write_text(str(n + 1))
+            return folder, plan
+
+    def decide(self, folder: Path, v: int, decision: str, notes: list) -> dict:
+        """Record the user's decision on version v (the newest) with their
+        numbered notes. Returns the review."""
+        if decision not in PLAN_DECISIONS:
+            raise UserError("the decision is changes or approved")
+        if not isinstance(notes, list) or len(notes) > MAX_PLAN_NOTES:
+            raise UserError(f"expected at most {MAX_PLAN_NOTES} notes")
+        notes = [_clean_note(raw, i) for i, raw in enumerate(notes, 1)]
+        if decision == "changes" and not notes:
+            raise UserError("say what to change: add a note before requesting changes")
+        with _plan_lock(folder / ".lock"):
+            plan = self.read(folder)
+            if v != len(plan["versions"]):
+                raise UserError(f"{plan['label']} has a newer version, v{len(plan['versions'])}; review that one")
+            if plan_review(plan, v):
+                raise UserError(f"{plan['label']} v{v} is decided already")
+            review = {"v": v, "decision": decision, "at": now_iso(), "notes": notes}
+            plan["reviews"].append(review)
+            plan["updated_at"] = review["at"]
+            write_json(folder / "plan.json", plan)
+            return review
+
+    def _next(self) -> int:
+        try:
+            return int((self.dir / ".next").read_text())
+        except (OSError, ValueError):
+            return max((int(x[1:]) for x in self.names()), default=0) + 1
+
+    def clear(self) -> tuple[int, int]:
+        """Move every plan to archive/<stamp>/plans/. Numbers keep counting,
+        so a prompt that names an old plan's folder never reaches a newer one.
+        Returns (plans moved, the next plan's number)."""
+        with _plan_lock(self.dir / ".lock"):
+            names, n = self.names(), self._next()
+            if names:
+                dest = self.archive / datetime.now().strftime("%Y%m%d-%H%M%S-%f") / "plans"
+                dest.mkdir(parents=True)
+                for name in names:
+                    shutil.move(str(self.dir / name), str(dest / name))
+            (self.dir / ".next").write_text(str(n))
+            self._cache.clear()
+            return len(names), n
+
+    def prune(self, older_than: float, dry_run: bool = False) -> list[dict]:
+        """Delete approved plans unchanged for older_than seconds; plans that
+        wait for the user or the agent stay. Returns their summaries."""
+        cutoff = time.time() - older_than
+        old = [(f, p) for f, p in self._plans() if plan_status(p) == "approved"
+               and epoch_ms(p.get("updated_at") or p["created_at"]) / 1000 < cutoff]
+        gone = [self.summary(f, p) for f, p in old]
+        if not dry_run:
+            with _plan_lock(self.dir / ".lock"):
+                for folder, _ in old:
+                    shutil.rmtree(folder, ignore_errors=True)
+        return gone
+
+    def update(self, folder: Path, **fields) -> dict:
+        """Set top-level fields of plan.json (gate, hook) under the lock."""
+        with _plan_lock(folder / ".lock"):
+            plan = self.read(folder)
+            plan.update(fields)
+            write_json(folder / "plan.json", plan)
+            return plan
+
+    def summary(self, folder: Path, plan: dict) -> dict:
+        """What the Plans tab needs; the review page reads /api/plans/P<n>."""
+        ctx = plan.get("context") if isinstance(plan.get("context"), dict) else {}
+        src = plan.get("source") if isinstance(plan.get("source"), dict) else {}
+        n = len(plan["versions"])
+        try:
+            excerpt = next((ln.strip() for ln in self.text(folder, n).splitlines()
+                            if ln.strip() and not ln.lstrip().startswith(("#", "```", "|", "---"))), "")
+        except OSError:
+            excerpt = ""
+        latest = plan_review(plan, n - 1) if n > 1 else None
+        return {
+            "id": plan["id"], "label": plan["label"], "n": int(plan["label"][1:]), "title": str(plan.get("title") or ""),
+            "status": plan_status(plan), "v": n,
+            "decisions": [(plan_review(plan, k) or {}).get("decision", "waiting") for k in range(1, n + 1)],
+            "notes_before": len(latest["notes"]) if latest else 0,
+            "source": str(src.get("kind") or "file"), "source_name": str(src.get("name") or ""),
+            "gate": bool(plan.get("gate")), "agent": str(plan.get("agent") or ""),
+            "hook": plan_hook_waiting(plan),
+            "project": str(ctx.get("project") or ""), "worktree": str(ctx.get("worktree") or ""),
+            "branch": str(ctx.get("branch") or ""), "toplevel": str(ctx.get("toplevel") or ""),
+            "excerpt": re.sub(r"`|\*\*", "", re.sub(r"^([-*+]|\d+\.)\s+", "", excerpt))[:240],
+            "created_at": plan.get("created_at", ""), "t": epoch_ms(plan.get("updated_at") or plan["created_at"]),
+            "path": str(folder), "url": f"/plan/{plan['label']}",
+        }
+
+    def summaries(self):
+        """(folder, mtime, summary) per plan, for the snapshot."""
+        for folder, plan in self._plans():
+            yield folder, self._cache[folder][0], self.summary(folder, plan)
+
+    def full(self, folder: Path) -> dict:
+        """The plan with every version's text, for the review page."""
+        plan = self.read(folder)
+        out = {**self.summary(folder, plan), "reviews": plan["reviews"], "versions": []}
+        for ver in plan["versions"]:
+            try:
+                out["versions"].append({**ver, "text": self.text(folder, ver["v"])})
+            except OSError:
+                out["versions"].append({**ver, "text": ""})
+        return out
+
+
+def plan_prompt(plan: dict, folder: Path, decision: str) -> str:
+    """What reaches the agent when the user decides on a plan."""
+    v = len(plan["versions"])
+    if decision == "changes":
+        return f"Use the screenshot-inbox skill and address the notes on plan {plan['label']} ({folder})"
+    review = plan_review(plan, v) or {}
+    tail = " Read my notes on it first." if review.get("notes") else ""
+    return f"Use the screenshot-inbox skill: plan {plan['label']} v{v} is approved ({folder}). Go ahead.{tail}"
+
+
+def _note_lines(notes: list) -> list[str]:
+    out = []
+    for note in notes:
+        what = {"comment": f"Comment on “{note['quote']}”", "remove": f"Remove “{note['quote']}”",
+                "answer": f"Answer to “{note['quote']}”", "general": "On the whole plan"}[note["kind"]]
+        out.append(f"{note['n']}. {what}")
+        if note["text"]:
+            out += ["   " + line for line in _quote(note["text"])]
+    return out
+
+
+def plan_notes_text(plan: dict, v: int) -> str:
+    review = plan_review(plan, v)
+    return "\n".join(_note_lines(review["notes"])) if review else ""
+
+
+def plan_markdown(folder: Path, plan: dict, here: Path | None = None) -> str:
+    """A plan's state and the user's notes, for the agent."""
+    v, status = len(plan["versions"]), plan_status(plan)
+    src, ctx = plan.get("source") or {}, plan.get("context") or {}
+    where = (ctx.get("project") or "") + (f" › {ctx['worktree']}" if ctx.get("worktree") else "")
+    out = [f"# Plan {plan['label']}: {plan.get('title') or ''}", ""]
+    name = src.get("name") or ""
+    kind = {"message": "the agent's message", "plan-mode": "plan mode (ExitPlanMode)"}.get(src.get("kind"), "file")
+    out.append(f"Source: {kind}" + (f" {name}" if kind == "file" and name else "")
+               + (f" · checkout {ctx['toplevel']}" if ctx.get("toplevel") else "") + (f" ({where})" if where else ""))
+    state = {"waiting": "waiting for the user's review", "changes": "changes requested", "approved": "approved"}[status]
+    out.append(f"Version: v{v} · {state}" + (" · edits in the checkout are held until it is approved (gate)" if plan.get("gate") and status != "approved" else ""))
+    out.append(f"Text of v{v}: {folder / f'v{v}.md'}")
+    if here and ctx.get("toplevel") and Path(ctx["toplevel"]) != here:
+        out += ["", f"Heads up: this plan belongs to {ctx['toplevel']}, not the checkout you are in ({here})."]
+    review = plan_review(plan, v)
+    if review:
+        label = "Changes requested" if review["decision"] == "changes" else "Approved"
+        out += ["", f"## {label} on v{v} · {review['at']}", ""]
+        out += _note_lines(review["notes"]) or ["No notes."]
+    earlier = [r for r in plan["reviews"] if r["v"] < v]
+    if earlier:
+        out += ["", "Earlier: " + "; ".join(f"v{r['v']} {'changes requested' if r['decision'] == 'changes' else 'approved'} ({len(r['notes'])} notes)" for r in earlier)]
+    out += ["", "## What to do", ""]
+    again = {"file": f"`screenshot-inbox plan {src.get('path') or name}`",
+             "message": f"`screenshot-inbox plan - --plan {plan['label']}` with the revised text on stdin",
+             "plan-mode": "ExitPlanMode"}.get(src.get("kind"), f"`screenshot-inbox plan {name}`")
+    if status == "changes":
+        out.append(f"Revise the plan to address every note, then publish it again with {again}. "
+                   "Do not publish it unchanged, and keep the title. Turn each answered question into a decision. "
+                   "Do not start on the work until the user approves.")
+    elif status == "approved":
+        out.append("The user approved this version. Go ahead with it" + (", and take the notes above into account." if review and review["notes"] else "."))
+    else:
+        out.append("Wait for the user's review: their notes or approval reach you as a new turn. Do not start on the work yet.")
+    return "\n".join(out) + "\n"
+
+
+def plan_context(cwd: Path) -> dict:
+    ctx = git_context(cwd)
+    top = checkout_of(cwd)
+    return {"project": ctx.get("project") or top.name, "worktree": ctx.get("worktree", ""),
+            "branch": ctx.get("branch", ""), "toplevel": str(top)}
+
+
+def plan_guard(event: dict, plans: Plans) -> str | None:
+    """Why an Edit or Write must wait (a gated plan from this checkout is not
+    approved yet), or None to let it through."""
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    target = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+    cwd = Path(str(event.get("cwd") or os.getcwd()))
+    top = checkout_of(cwd)
+    if target:
+        path = Path(target) if os.path.isabs(target) else cwd / target
+        path = path.resolve()
+        if path != top and not path.is_relative_to(top):
+            return None
+    else:
+        path = None
+    for folder, plan in plans._plans():
+        if not plan.get("gate") or plan_status(plan) == "approved":
+            continue
+        if (plan.get("context") or {}).get("toplevel") != str(top):
+            continue
+        src = plan.get("source") or {}
+        if path and src.get("path") and Path(src["path"]).resolve() == path:
+            continue
+        state = "waiting for the user's review" if plan_status(plan) == "waiting" else "not approved yet (changes requested)"
+        return (f"Plan {plan['label']} ({plan.get('title') or ''}) is {state} in the Screenshot Inbox, and edits in this "
+                f"checkout are held until it is approved. Reading and searching are fine"
+                + (f", and so is editing the plan file {src.get('name')}" if src.get("path") else "")
+                + f". See it with: screenshot-inbox plan {plan['label']}. The user can lift the hold from the plan's page, "
+                f"or with: screenshot-inbox plan {plan['label']} --release")
+    return None
+
+
 # ------------------------------------------------------------------- store
 
 
@@ -550,6 +1141,7 @@ class Store:
         self.archive = root / "archive"
         self.feedback = root / "feedback"
         self.thumbs = root / ".thumbs"
+        self.plans = Plans(root)
         self.lock = threading.RLock()
         self._cache: dict[Path, tuple[int, dict]] = {}
         # feedback/F<n>/ -> ((batch.json mtime, status.json mtime), summary)
@@ -618,6 +1210,11 @@ class Store:
                 out["whiteboard"].append(item)
                 sig.append(f"{folder}:{mtimes}")
             out["whiteboard"].sort(key=lambda i: i["t"], reverse=True)
+            out["plans"] = []
+            for folder, mtime, item in self.plans.summaries():
+                out["plans"].append(item)
+                sig.append(f"{folder}:{mtime}")
+            out["plans"].sort(key=lambda i: (i["t"], i["n"]), reverse=True)
             # Ties: later labels first in the inbox, and a group's images in
             # the order they were pushed.
             out["inbox"].sort(key=lambda i: (i["t"], label_index(i.get("label", "A"))), reverse=True)
@@ -1291,6 +1888,11 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
             if path == "/api/wb/questions":
                 folder = self._report(parse_qs(urlsplit(self.path).query).get("report", [""])[0])
                 return self._json(200, {"questions": read_questions(folder)})
+            if path == "/api/wb/reviews":
+                folder = self._report(parse_qs(urlsplit(self.path).query).get("report", [""])[0])
+                return self._json(200, {"reviews": read_reviews(folder)})
+            if path == "/plan" or path.startswith(("/plan/", "/api/plans/")):
+                return plans_get(self, path, store.plans)
             raise _HTTPError(404, "not found")
 
         def _report(self, report_id: str) -> Path:
@@ -1425,6 +2027,20 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
                     out["delivery"] = d = deliver({"toplevel": report_meta(folder).get("repo") or ""}, prompt=out["prompt"])
                     print(f"  {report} {q['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
                 return self._json(201 if n is None else 200, out)
+            if path == "/api/wb/review":
+                # Same origin only, as /api/wb/ask.
+                try:
+                    body = json.loads(self._body(1024 * 1024))
+                    folder = self._report(str(body["report"]))
+                except (ValueError, KeyError, TypeError):
+                    raise _HTTPError(400, 'expected JSON {"report": ..., "comments": [...]} or {"report": ..., "r": N, "c": M, "text": ...}')
+                code, out = post_review(folder, body)
+                if deliver:
+                    out["delivery"] = d = deliver({"toplevel": report_meta(folder).get("repo") or ""}, prompt=out["prompt"])
+                    print(f"  {body['report']} {out['review']['label']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+                return self._json(code, out)
+            if path.startswith("/api/plans/"):
+                return plans_post(self, path, store.plans, deliver)
             if path == "/api/feedback/clear":
                 return self._json(200, {"cleared": store.clear_feedback()})
             if path == "/api/inbox":
@@ -2042,11 +2658,312 @@ def cmd_questions(args) -> None:
     print(questions_markdown(folder, qs), end="")
 
 
+def _fenced(text: str, lang: str = "") -> list[str]:
+    fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+    return [fence + lang, *text.rstrip("\n").splitlines(), fence]
+
+
+def review_markdown(folder: Path, review: dict, others: list[str]) -> str:
+    """A review of a report, for the agent to give verdicts on and address."""
+    spec, meta = _load_json(folder / "spec.json"), report_meta(folder)
+    cs = review["comments"]
+    out = [f"# Review {review['label']} on the whiteboard report: {spec.get('title') or folder.name}", ""]
+    out.append(f"Report: {folder} (spec.json holds its pins; hunks.json the diff)")
+    if meta:
+        sha = str(meta.get("head_sha") or "")[:9]
+        out.append(f"Change: {meta.get('repo_name', '')} · {meta.get('base', '')} → {meta.get('head', '')}" + (f" ({sha})" if sha else "")
+                   + (f", checkout {meta['repo']}" if meta.get("repo") else ""))
+    out.append(f"Sent {review['created_at']}, {len(cs)} comment{'s' if len(cs) != 1 else ''}"
+               + (f". Other reviews: {', '.join(others)}" if others else ""))
+    if review["summary"]:
+        out += ["", "The user's note on the whole review:", ""] + _quote(review["summary"])
+    for c in cs:
+        where = f"`{c['file']}:{c['lines']}`" + (" (old file)" if c["side"] == "old" else "") if c["target"] == "lines" else f"`{c['target']}` {c['title']}"
+        state = "needs your verdict" if c["status"] == "open" else c["status"] + (" — the user replied" if c["waiting"] else "")
+        out += ["", f"## {c['label']} · {c['kind'].capitalize()} · {where} — {state}", ""]
+        if c["excerpt"]:
+            out += _fenced(c["excerpt"], "diff") + [""]
+        elif c["context"]:
+            out += _quote(c["context"]) + [""]
+        for i, m in enumerate(c["thread"]):
+            out += ([""] if i else []) + [f"**{'User' if m['from'] == 'user' else 'You'}** · {m['at']}", "", m["text"]]
+    cmd = f"screenshot-inbox review {folder} {review['label']} --c N"
+    pending = [c["label"] for c in cs if c["status"] == "open"]
+    todo = [c["label"] for c in cs if c["status"] == "will-change" and not c["waiting"]]
+    replied = [c["label"] for c in cs if c["status"] != "open" and c["waiting"]]
+    asked = [c["label"] for c in cs if c["status"] == "question" and not c["waiting"]]
+    out.append("")
+    if pending:
+        out.append(
+            f"No verdict yet: {', '.join(pending)}. Give every comment a verdict before you change any code: "
+            f"`{cmd} --status will-change|not-a-bug|question --reply \"...\"`. "
+            "not-a-bug needs evidence (file:line, a test, a command you ran); question asks the user for input. "
+            "Change asks for a change, Concern says something may be wrong, Nit is minor."
+        )
+    if todo:
+        out.append(f"{'Then change' if pending else 'Change'} the code for {', '.join(todo)}, and record each: "
+                   f"`{cmd} --status done --reply \"Done in <commit>: ...\"` (name the commit or a file:line).")
+    if replied:
+        out.append(f"The user replied on {', '.join(replied)}: read the conversation and record a verdict again.")
+    if asked:
+        out.append(f"Waiting for the user's answer on {', '.join(asked)}; nothing to do there until they reply.")
+    if not (pending or todo or replied or asked):
+        out.append("Every comment has a verdict and nothing is left to change. The user reads them on the report's page.")
+    return "\n".join(out) + "\n"
+
+
+def cmd_review(args) -> None:
+    store = Store(data_dir(), whiteboard_dir())
+    folder = store.report_folder(args.report)
+    rs = read_reviews(folder)
+    if args.c is not None or args.status or args.reply is not None:
+        if args.c is None or not args.status or not args.reply:
+            raise UserError("record a verdict with --c N, --status and --reply TEXT")
+    if not args.review and not rs:
+        if args.json:
+            print(json.dumps({"report": str(folder), "reviews": []}, indent=2, ensure_ascii=False))
+        else:
+            print(f"No reviews on {folder} yet. The user sends them from the report's page, served by the inbox at /wb/.")
+        return
+    m = re.fullmatch(r"R?([1-9][0-9]*)", (args.review or "").upper())
+    if args.review and not m:
+        raise UserError(f"a review is R1, R2…, not {args.review!r}")
+    review = _find_review(rs, int(m[1])) if m else rs[-1]
+    if args.c is not None:
+        c = review_reply(folder, "agent", review["n"], args.c, args.reply, args.status)
+        print(f"{review['label']} {c['label']}: {c['status']} — the user sees it on the report's page")
+        return
+    if args.json:
+        print(json.dumps({"report": str(folder), "review": review}, indent=2, ensure_ascii=False))
+        return
+    print(review_markdown(folder, review, [r["label"] for r in rs if r["n"] != review["n"]]), end="")
+
+
+# ------------------------------------------------------------------- plans
+
+
+def plans_get(handler, path: str, plans: Plans) -> None:
+    """/plan/P<n> is the review page; /api/plans/P<n> its data."""
+    m = re.fullmatch(r"/(plan|api/plans)/(P[1-9][0-9]{0,5})", path)
+    if path in ("/plan", "/plan/"):
+        handler.send_response(302)
+        handler.send_header("Location", "/#p")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
+    if not m or not (plans.dir / m[2] / "plan.json").is_file():
+        raise _HTTPError(404, "no such plan")
+    try:
+        data = plans.full(plans.dir / m[2])
+    except (OSError, ValueError) as e:
+        raise _HTTPError(500, f"cannot read {m[2]}: {e}")
+    if m[1] == "api/plans":
+        return handler._json(200, data)
+    boot = json.dumps({"plan": data, "port": handler.server.server_address[1]}, separators=(",", ":"), ensure_ascii=False)
+    body = PLAN_PAGE.replace("null/*__PLAN__*/", boot.replace("</", "<\\/"))
+    handler._send(200, body.encode(), "text/html; charset=utf-8", {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+def plans_post(handler, path: str, plans: Plans, deliver) -> None:
+    """The user's decision on a plan, or lifting its edit guard. Same origin
+    only: not in CORS_PATHS, so no other page can add the write header."""
+    if path == "/api/plans/clear":
+        cleared, n = plans.clear()
+        return handler._json(200, {"cleared": cleared, "next": f"P{n}"})
+    m = re.fullmatch(r"/api/plans/(P[1-9][0-9]{0,5})/(decide|gate)", path)
+    if not m or not (plans.dir / m[1] / "plan.json").is_file():
+        raise _HTTPError(404, "no such plan")
+    folder = plans.dir / m[1]
+    try:
+        body = json.loads(handler._body(MAX_PLAN))
+        if not isinstance(body, dict):
+            raise TypeError
+    except (ValueError, TypeError):
+        raise _HTTPError(400, "expected a JSON object")
+    if m[2] == "gate":
+        plan = plans.update(folder, gate=bool(body.get("gate")))
+        return handler._json(200, plans.summary(folder, plan))
+    if type(body.get("v")) is not int:
+        raise _HTTPError(400, 'expected JSON {"v": N, "decision": "changes" | "approved", "notes": [...]}')
+    review = plans.decide(folder, body["v"], str(body.get("decision") or ""), body.get("notes") or [])
+    plan = plans.read(folder)
+    out = {"review": review, "plan": plans.summary(folder, plan), "prompt": plan_prompt(plan, folder, review["decision"])}
+    # A plan-mode hook still waiting gets the decision as its answer; approval
+    # carries no message there, so notes on it still go as a new turn.
+    out["via"] = "hook" if plan_hook_waiting(plan) else "turn"
+    if out["via"] == "hook" and not (review["decision"] == "approved" and review["notes"]):
+        return handler._json(200, out)
+    if deliver:
+        ctx = plan.get("context") or {}
+        out["delivery"] = d = deliver({"toplevel": ctx.get("toplevel") or ""}, prompt=out["prompt"])
+        print(f"  {plan['label']} v{review['v']} {review['decision']} " + (f"handed to the agent in {d['worktree']}" if d["sent"] else f"not handed to an agent: {d['reason']}"), flush=True)
+    return handler._json(200, out)
+
+
+def _is_plan_ref(target: str) -> bool:
+    return bool(re.fullmatch(r"(?i)p?[1-9][0-9]{0,5}", target.strip())) or is_latest(target) \
+        or ("/" in target and (Path(target).expanduser() / "plan.json").is_file())
+
+
+def cmd_plan(args) -> None:
+    here = checkout_of(Path.cwd())
+    if args.target == "list":
+        plans = Plans(data_dir())
+        items = sorted((plans.summary(f, p) for f, p in plans._plans()), key=lambda i: i["t"], reverse=True)
+        for i in items:
+            i["here"] = i["toplevel"] == str(here)
+        total = len(items)
+        if args.here:
+            items = [i for i in items if i["here"]]
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print("No plans yet. Publish one with: screenshot-inbox plan FILE" if not total else f"No plans from this checkout ({here}); `plan list` shows all {total}.")
+            return
+        now = time.time()
+        for i in items:
+            state = {"waiting": "waiting for review", "changes": "changes requested", "approved": "approved"}[i["status"]]
+            where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
+            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} v{i['v']:<3} {state:<18} {i['title']}" + (f"  ({where})" if where else ""))
+        return
+    if args.target == "clear":
+        plans = Plans(data_dir())
+        cleared, n = plans.clear()
+        print(f"Moved {cleared} plan{'s' if cleared != 1 else ''} to {plans.archive}/<stamp>/plans/; the next plan is P{n}.")
+        return
+    if args.target != "-" and _is_plan_ref(args.target):
+        if args.gate or args.title or args.plan:
+            raise UserError("--gate, --title and --plan go with publishing a file (or - for stdin)")
+        plans = Plans(data_dir())
+        folder = plans.folder(args.target, here)
+        if args.release:
+            plan = plans.update(folder, gate=False)
+            print(f"{plan['label']}: edits are no longer held")
+            return
+        plan = plans.read(folder)
+        if args.json:
+            print(json.dumps(plans.full(folder), indent=2, ensure_ascii=False))
+            return
+        print(plan_markdown(folder, plan, here), end="")
+        return
+    if args.release:
+        raise UserError("--release takes a plan, e.g. `plan P7 --release`")
+    if args.target == "-":
+        text = sys.stdin.read()
+        source = {"kind": "message", "path": "", "name": "message"}
+        ctx = plan_context(Path.cwd())
+    else:
+        p = Path(args.target).expanduser()
+        try:
+            text = p.read_text()
+        except (OSError, UnicodeDecodeError) as e:
+            raise UserError(f"{args.target}: {getattr(e, 'strerror', None) or e}") from e
+        p = p.resolve()
+        ctx = plan_context(p.parent)
+        top = Path(ctx["toplevel"])
+        source = {"kind": "file", "path": str(p), "name": str(p.relative_to(top)) if p.is_relative_to(top) else p.name}
+    plans = Plans(ensure_root(data_dir()))
+    folder, plan = plans.publish(text, source, ctx, agent=args.agent if args.agent is not None else detect_agent(),
+                                 title=" ".join((args.title or "").split()), gate=args.gate, label=args.plan or "")
+    v, port = len(plan["versions"]), default_port()
+    link = f"http://localhost:{port}/plan/{plan['label']}"
+    if args.json:
+        print(json.dumps({"link": link, **plans.summary(folder, plan)}, indent=2, ensure_ascii=False))
+        return
+    print(f"Plan {plan['label']} v{v} is up for review: {link}")
+    print("The user's notes or approval reach you as a new turn (through workmux; otherwise the user pastes the prompt). "
+          "End your turn now and do not start on the work.")
+    if plan.get("gate"):
+        print(f"Edits in this checkout are held until {plan['label']} is approved (if the plan-guard hook is installed).")
+    if not server_running(port):
+        print("  (the viewer is not running; start it with: screenshot-inbox)")
+
+
+def cmd_plan_guard(args) -> None:
+    """PreToolUse hook on Edit|Write|MultiEdit|NotebookEdit. A broken or
+    unreadable event never blocks: the guard is opt-in help, not a lock."""
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(event, dict) or event.get("tool_name") not in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            return
+        reason = plan_guard(event, Plans(data_dir()))
+    except (OSError, ValueError, TypeError):
+        return
+    if reason:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                 "permissionDecisionReason": reason}}))
+
+
+def plan_hook_answer(plan: dict, v: int, tool_input: dict) -> dict:
+    """The PermissionRequest decision for a decided version v."""
+    review = plan_review(plan, v) or {}
+    if review.get("decision") == "approved":
+        decision = {"behavior": "allow", "updatedInput": tool_input}
+    else:
+        decision = {"behavior": "deny", "message": (
+            f"Plan {plan['label']} v{v} was not approved. Revise it to address every note below, then call "
+            "ExitPlanMode again. Do not resubmit it unchanged, and keep the title. Turn each answered question into a decision.\n\n"
+            + plan_notes_text(plan, v) + f"\n\nThe notes with the plan as you sent it: screenshot-inbox plan {plan['label']}")}
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+
+
+def cmd_plan_hook(args) -> None:
+    """PermissionRequest hook on ExitPlanMode: the plan goes up for review and
+    the user's decision becomes the answer. With no inbox running, or no
+    decision in time, it prints nothing, so Claude Code asks as usual."""
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+        tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+        text = str(tool_input.get("plan") or "")
+    except (OSError, ValueError, AttributeError):
+        return
+    port = default_port()
+    if not text.strip() or not server_running(port):
+        return
+    plans = Plans(ensure_root(data_dir()))
+    source, session = {"kind": "plan-mode", "path": "", "name": "ExitPlanMode"}, str(event.get("session_id") or "")
+    ctx = plan_context(Path(str(event.get("cwd") or os.getcwd())))
+    try:
+        folder, plan = plans.publish(text, source, ctx, agent="claude", session=session)
+    except UserError:
+        # The same text again: answer from its decision, or wait on it.
+        folder = plans._match(source, ctx, session)
+        if not folder:
+            return
+        plan = plans.read(folder)
+        if plan["versions"][-1].get("sha") != hashlib.sha256(text.encode()).hexdigest()[:16]:
+            return
+    v = len(plan["versions"])
+    if plan_review(plan, v):
+        print(json.dumps(plan_hook_answer(plan, v, tool_input)))
+        return
+    plans.update(folder, hook={"pid": os.getpid(), "v": v})
+    print(f"Plan {plan['label']} v{v} is waiting for review: http://localhost:{port}/plan/{plan['label']}", file=sys.stderr, flush=True)
+    deadline = time.time() + args.timeout
+    try:
+        while time.time() < deadline:
+            time.sleep(args.poll)
+            plan = plans.read(folder)
+            if len(plan["versions"]) != v:
+                return
+            if plan_review(plan, v):
+                print(json.dumps(plan_hook_answer(plan, v, tool_input)))
+                return
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            if (plans.read(folder).get("hook") or {}).get("pid") == os.getpid():
+                plans.update(folder, hook=None)
+
+
 def cmd_prune(args) -> None:
     store = Store(data_dir())
     old, archives = store.prune(parse_duration(args.older_than), dry_run=args.dry_run)
+    plans = store.plans.prune(parse_duration(args.older_than), dry_run=args.dry_run)
     verb = "Would delete" if args.dry_run else "Deleted"
-    print(f"{verb} {len(old)} agent screenshot(s) and {len(archives)} archived inbox(es) older than {args.older_than}.")
+    print(f"{verb} {len(old)} agent screenshot(s), {len(archives)} archived inbox(es) and {len(plans)} approved plan(s) older than {args.older_than}.")
+    for i in plans:
+        print(f"  {i['label']}  {i['title']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2105,7 +3022,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_questions)
 
-    p = sub.add_parser("prune", help="delete old agent screenshots and archived inboxes")
+    p = sub.add_parser("review", help="print a review the user sent on a whiteboard report, or record a verdict on a comment")
+    p.add_argument("report", metavar="REPORT", help="the report's folder, or <repo>/<report>")
+    p.add_argument("review", nargs="?", metavar="R1", help="the review (default: the latest)")
+    p.add_argument("--c", type=int, metavar="N", help="the comment to record a verdict on, e.g. 2 for C2")
+    p.add_argument("--status", choices=VERDICTS, help="will-change before any edit; done once changed; not-a-bug; question")
+    p.add_argument("--reply", help="why, with evidence; for done, the commit or file:line")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("plan", help="put a plan or doc up for the user's review, or read their notes on it")
+    p.add_argument("target", nargs="?", default="list", metavar="FILE|-|P7|latest|list|clear",
+                   help="a markdown file (or - for stdin) to publish; a plan to print with the user's notes; list shows every plan; clear archives them all")
+    p.add_argument("--gate", action="store_true", help="hold Edit and Write in this checkout until the user approves (needs the plan-guard hook)")
+    p.add_argument("--title", help="override the title (default: the doc's first heading)")
+    p.add_argument("--plan", metavar="P7", help="publish as the next version of this plan (needed for stdin)")
+    p.add_argument("--release", action="store_true", help="with a plan: stop holding edits for it")
+    p.add_argument("--agent", help="the agent's name (detected for Claude Code)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--here", action="store_true", help="with list: only plans from the checkout you are in")
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("plan-guard", help="Claude Code PreToolUse hook: refuse edits while a gated plan waits for review")
+    p.set_defaults(func=cmd_plan_guard)
+
+    p = sub.add_parser("plan-hook", help="Claude Code PermissionRequest hook on ExitPlanMode: review the plan in the inbox")
+    p.add_argument("--timeout", type=float, default=86400, help="seconds to wait for a decision (default a day)")
+    p.add_argument("--poll", type=float, default=1, help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_plan_hook)
+
+    p = sub.add_parser("prune", help="delete old agent screenshots, archived inboxes and approved plans")
     p.add_argument("--older-than", required=True, metavar="AGE", help="e.g. 12h, 7d")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_prune)
@@ -2343,6 +3289,38 @@ a.wbcard{display:block;color:inherit;text-decoration:none}
 .fst .waiting,.wbwait b{color:var(--accent)}
 .wbwait{color:var(--faint);font-size:12px}
 
+/* plans under review */
+.plgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+a.plcard{display:grid;gap:8px;padding:13px 15px 12px;border-radius:12px;background:var(--card);box-shadow:inset 0 0 0 1px var(--line2);color:inherit;text-decoration:none;transition:background-color .12s,box-shadow .12s}
+a.plcard:hover{background:var(--card-hi);box-shadow:inset 0 0 0 1px var(--line3)}
+a.plcard.waiting{box-shadow:0 0 0 2px var(--accent),inset 0 0 0 1px var(--line2)}
+body.keys a.plcard.sel{box-shadow:0 0 0 2px var(--accent),0 0 0 5px var(--accent-soft)}
+.plrow{display:flex;align-items:center;gap:9px;min-width:0}
+.pllabel{font:700 12px/1 var(--mono);color:var(--dim)}
+.plst{flex:none;display:inline-flex;align-items:center;gap:6px;height:20px;padding:0 8px;border-radius:10px;font:700 10.5px/1 var(--font);letter-spacing:.06em;text-transform:uppercase}
+.plst.waiting{background:var(--accent-soft);color:var(--accent)}
+.plst.waiting::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.plst.changes{background:var(--mock-soft);color:var(--mock)}
+.plst.approved{background:var(--live-soft);color:var(--live)}
+.plst.held{background:rgba(224,108,117,.14);color:var(--danger)}
+.plver{color:var(--faint);font-size:12px;white-space:nowrap}
+.pltime{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap}
+.pltitle{font-size:15px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plsrc{display:flex;align-items:center;gap:7px;min-width:0;font-size:12px;color:var(--dim)}
+.plsrc .s{flex:none;font:700 10.5px/1 var(--font);letter-spacing:.06em;text-transform:uppercase;padding:4px 6px;border-radius:5px;background:var(--raise);box-shadow:inset 0 0 0 1px var(--line2)}
+.plsrc .s.pm{color:var(--mock)}
+.plsrc code{font:12px var(--mono);color:var(--dim);background:var(--raise);padding:2px 6px;border-radius:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.plex{color:var(--dim);font-size:12.5px;line-height:1.55;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;border-left:2px solid var(--line3);padding-left:10px;min-height:1.55em}
+.plfoot{display:flex;gap:10px;color:var(--faint);font-size:12px;align-items:center;min-width:0}
+.plfoot b{color:var(--dim);font-weight:600}
+.plfoot .ret{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.plfoot .go{margin-left:auto;color:var(--accent);font-weight:600;white-space:nowrap}
+.plvers{display:flex;gap:4px;flex:none}
+.plvers i{width:16px;height:5px;border-radius:3px;background:var(--accent)}
+.plvers i.changes{background:var(--danger)}.plvers i.approved{background:var(--live)}
+.tabs button.dot{position:relative}
+.tabs button.dot::after{content:"";position:absolute;top:5px;right:4px;width:7px;height:7px;border-radius:50%;background:var(--accent)}
+
 /* feedback from the annotate.js overlay */
 .fcard .cimg{position:relative}
 span.wpill{cursor:default}
@@ -2466,6 +3444,7 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
       <button role="tab" data-tab="agent" aria-selected="false">Agent<span class="lg"> Screenshots</span></button>
       <button role="tab" data-tab="feedback" aria-selected="false">Feedback</button>
       <button role="tab" data-tab="whiteboard" aria-selected="false">Whiteboard</button>
+      <button role="tab" data-tab="plans" aria-selected="false">Plans</button>
     </nav>
     <span class="spacer"></span>
     <div class="tools" id="t-inbox" hidden>
@@ -2476,6 +3455,9 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
       <span id="fclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="fclear">Clear<span class="lg"> feedback</span></button></span>
     </div>
     <div class="tools" id="t-whiteboard" hidden><span class="wbwait" id="wbwait"></span></div>
+    <div class="tools" id="t-plans" hidden><span class="wbwait" id="plwait"></span>
+      <span id="plclear-wrap" style="display:flex;align-items:center;gap:2px"><button class="btn" id="plclear">Clear<span class="lg"> plans</span></button></span>
+    </div>
     <span class="live" id="live"><i></i><span id="live-t">live</span></span>
     <button class="icon" id="help-btn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
   </div>
@@ -2511,6 +3493,10 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
     <div id="wbgrid"></div>
     <div class="empty" id="wb-empty"><div><h2>No whiteboard reports yet</h2><p>Ask an agent to <b>whiteboard</b> a branch or PR. Its reports in <code id="wb-dir">~/.cache/whiteboard</code> show up here;<br>open one to ask the agent about a pin, the verdict or a chapter, and read its answers on the page.</p></div></div>
   </section>
+  <section class="view off" id="v-plans">
+    <div id="plgrid"></div>
+    <div class="empty" id="pl-empty"><div><h2>No plans yet</h2><p>Ask an agent to write its plan to a file and put it up for review: <code>screenshot-inbox plan plans/x.md</code>.<br>Comment on or remove what you select, answer its questions, then request changes or approve. Your decision reaches the agent as a new turn.</p></div></div>
+  </section>
   <section class="view off" id="v-feedback">
     <div id="fgrid"></div>
     <div class="empty" id="f-empty"><div><h2>No feedback yet</h2><p>In an app served with the <code>inbox-annotate</code> Vite plugin (or <code>vite-annotate</code>), press <kbd>Alt</kbd> <kbd>A</kbd>,<br>pin what should change, add a note to each pin and press Send. Batches land here as F1, F2…</p></div></div>
@@ -2539,7 +3525,7 @@ const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const TIMES = [['5m', '5m', 3e5], ['15m', '15m', 9e5], ['1h', '1h', 36e5], ['4h', '4h', 144e5], ['today', 'Today', -1], ['any', 'Any', 0]];
-const TABS = ['inbox', 'agent', 'feedback', 'whiteboard'];
+const TABS = ['inbox', 'agent', 'feedback', 'whiteboard', 'plans'];
 const TIME_WORDS = {'5m': 'in the last 5 minutes', '15m': 'in the last 15 minutes', '1h': 'in the last hour', '4h': 'in the last 4 hours', today: 'today', any: ''};
 
 const saved = {
@@ -2548,7 +3534,7 @@ const saved = {
 };
 
 const S = {
-  tab: ['inbox', 'feedback', 'whiteboard'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
+  tab: ['inbox', 'feedback', 'whiteboard', 'plans'].includes(saved.get('tab')) ? saved.get('tab') : 'agent',
   data: {inbox: [], agent: [], feedback: [], whiteboard: []},
   etag: BOOT.etag,
   time: TIMES.some(t => t[0] === saved.get('time')) ? saved.get('time') : 'today',
@@ -2565,6 +3551,7 @@ const S = {
   fSel: null,      // selected feedback batch
   fList: [],       // feedback in the order shown: grouped by worktree, newest first
   wbSel: null,     // selected whiteboard report
+  plSel: null,     // selected plan
   viewer: null,    // the zoom view: {tab: 'agent' | 'inbox' | 'feedback', id}
   fit: true,
   expanded: false,
@@ -2572,6 +3559,7 @@ const S = {
   uploading: 0,
   clearing: false,
   fClearing: false,
+  plClearing: false,
 };
 
 const E = {
@@ -2579,6 +3567,7 @@ const E = {
   live: $('live'), liveT: $('live-t'), tAgent: $('t-agent'), tAgent2: $('t-agent2'), tInbox: $('t-inbox'),
   search: $('search'), q: $('q'), times: $('times'), proj: $('proj'), chips: $('chips'), summary: $('summary'),
   tWhiteboard: $('t-whiteboard'), vWhiteboard: $('v-whiteboard'), wbgrid: $('wbgrid'), wbwait: $('wbwait'),
+  tPlans: $('t-plans'), vPlans: $('v-plans'), plgrid: $('plgrid'), plwait: $('plwait'), plClearWrap: $('plclear-wrap'),
   tFeedback: $('t-feedback'), vFeedback: $('v-feedback'), fgrid: $('fgrid'), fClearWrap: $('fclear-wrap'), vnone: $('vnone'),
   vAgent: $('v-agent'), vInbox: $('v-inbox'), sections: $('sections'), aEmpty: $('a-empty'),
   grid: $('grid'), paste: $('paste'), pasteTitle: $('paste-title'), pasteSub: $('paste-sub'),
@@ -2791,6 +3780,7 @@ function prep(data) {
   data.feedback = data.feedback || [];
   for (const it of data.feedback) { it.w = it.width || 0; it.h = it.height || 0; it.key = it.project + '/' + (it.worktree || ''); }
   data.whiteboard = data.whiteboard || [];
+  data.plans = data.plans || [];
   return data;
 }
 
@@ -2813,6 +3803,7 @@ function apply(data, fromPoll) {
   renderInbox();
   renderFeedback();
   renderWhiteboard();
+  renderPlans();
   if (v) {
     const list = viewList();
     if (follow && list[0]) v.id = list[0].id;
@@ -3534,6 +4525,81 @@ function whiteboardKeys(e, key) {
   e.preventDefault();
 }
 
+/* --------------------------------------------------------------- plans */
+
+// Plans and docs agents put up for review, one section per worktree. A card
+// opens the plan's review page, /plan/P<n>.
+const PL_STATE = {waiting: 'waiting for you', changes: 'changes requested', approved: 'approved'};
+const PL_SOURCE = {file: 'file', message: 'message', 'plan-mode': 'plan mode'};
+function plCard(it) {
+  const who = it.agent === 'claude' ? 'Claude' : it.agent || 'the agent';
+  const ret = it.source === 'plan-mode' ? (it.hook ? `<b>${esc(who)}</b> is waiting in plan mode` : 'answered through the plan-mode hook')
+    : it.status === 'changes' ? `<b>${esc(who)}</b> is revising` : it.status === 'approved' ? 'approved as a new turn' : `<b>${esc(who)}</b> · notes go back as a new turn`;
+  const src = it.source === 'plan-mode' ? '<span>ExitPlanMode</span>' : it.source === 'file' ? `<code title="${esc(it.source_name)}">${esc(it.source_name)}</code>` : '<span>the agent\'s message</span>';
+  return `<a class="plcard${it.status === 'waiting' ? ' waiting' : ''}" data-id="${esc(it.id)}" href="${esc(it.url)}">`
+    + `<div class="plrow"><span class="pllabel">${esc(it.label)}</span><span class="plst ${it.status}">${PL_STATE[it.status]}</span>`
+    + `<span class="plver">v${it.v}${it.notes_before ? ` · ${it.notes_before} note${it.notes_before === 1 ? '' : 's'} on v${it.v - 1}` : ''}</span>`
+    + (it.gate && it.status !== 'approved' ? '<span class="plst held">edits held</span>' : '')
+    + `<span class="pltime" data-t="${it.t}">${ago(it.t)}</span></div>`
+    + `<div class="pltitle">${esc(it.title)}</div>`
+    + `<div class="plsrc"><span class="s${it.source === 'plan-mode' ? ' pm' : ''}">${PL_SOURCE[it.source] || esc(it.source)}</span>${src}</div>`
+    + `<div class="plex">${esc(it.excerpt)}</div>`
+    + `<div class="plfoot"><span class="plvers">${it.decisions.map(d => `<i class="${d}"></i>`).join('')}</span><span class="ret">${ret}</span>${it.status === 'waiting' ? '<span class="go">Review ↵</span>' : ''}</div></a>`;
+}
+function renderPlans() {
+  const items = S.data.plans, groups = new Map();
+  for (const it of items) { const k = it.project + '/' + (it.worktree || ''); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(it); }
+  E.plgrid.innerHTML = [...groups].map(([key, list]) => `<section class="wsec"><header class="whead"><span class="wpill" style="--h:${hue(key)}" title="${esc(list[0].toplevel)}">${esc(list[0].project + (list[0].worktree ? ' / ' + list[0].worktree : ''))}</span>`
+    + `<span class="wcount">${list.length} plan${list.length === 1 ? '' : 's'}</span><span class="wwhen">latest <span data-t="${list[0].t}">${ago(list[0].t)}</span></span></header>`
+    + `<div class="plgrid">${list.map(plCard).join('')}</div></section>`).join('');
+  E.vPlans.classList.toggle('is-empty', !items.length);
+  E.plClearWrap.style.visibility = items.length ? '' : 'hidden';
+  const waiting = items.filter(i => i.status === 'waiting').length;
+  E.plwait.innerHTML = waiting ? `<b>${waiting}</b> plan${waiting === 1 ? '' : 's'} waiting for you` : '';
+  const tab = E.tabs.find(b => b.dataset.tab === 'plans');
+  if (tab) tab.classList.toggle('dot', waiting > 0);
+  if (!items.some(i => i.id === S.plSel)) S.plSel = items[0] ? items[0].id : null;
+  markPlCard();
+}
+// Clear plans asks in place, like Clear feedback; numbers keep counting.
+function startPlClear() {
+  const n = S.data.plans.length, w = S.data.plans.filter(i => i.status === 'waiting').length;
+  if (!n) return;
+  S.plClearing = true;
+  E.plClearWrap.innerHTML = `<span class="q">Clear ${n} plan${n > 1 ? 's' : ''}?${w ? ` ${w} still wait${w > 1 ? '' : 's'} for you.` : ''}</span><button class="btn danger" id="plclear-yes">Clear</button><button class="btn" id="plclear-no">Cancel</button>`;
+  $('plclear-yes').onclick = doPlClear;
+  $('plclear-no').onclick = endPlClear;
+  clearTimeout(startPlClear.t); startPlClear.t = setTimeout(endPlClear, 8000);
+}
+function endPlClear() {
+  S.plClearing = false; clearTimeout(startPlClear.t);
+  E.plClearWrap.innerHTML = '<button class="btn" id="plclear">Clear<span class="lg"> plans</span></button>';
+  $('plclear').onclick = startPlClear;
+}
+async function doPlClear() {
+  endPlClear();
+  try {
+    const r = await api('POST', '/api/plans/clear');
+    S.data.plans = [];
+    renderPlans();
+    toast(`Cleared ${r.cleared} — next plan is ${r.next}`);
+  } catch (e) { toast('Could not clear: ' + e.message); }
+}
+function markPlCard(scroll) {
+  const cards = [...E.plgrid.querySelectorAll('.plcard')];
+  for (const n of cards) n.classList.toggle('sel', n.dataset.id === S.plSel);
+  const n = cards.find(n => n.dataset.id === S.plSel);
+  if (n && scroll) n.scrollIntoView({block: 'nearest'});
+}
+function plansKeys(e, key) {
+  const cur = [...E.plgrid.querySelectorAll('.plcard')].find(n => n.dataset.id === S.plSel);
+  const dir = {ArrowRight: 'right', ArrowLeft: 'left', ArrowDown: 'down', ArrowUp: 'up'}[key];
+  if (dir) { const n = spatial(E.plgrid, cur, dir, '.plcard'); if (n) { S.plSel = n.dataset.id; markPlCard(true); } }
+  else if ((key === 'Enter' || key === ' ') && cur) cur.click();
+  else return;
+  e.preventDefault();
+}
+
 /* ----------------------------------------------------------- zoom view */
 
 // Previous / next stay inside the worktree the zoom view is showing.
@@ -3725,12 +4791,15 @@ function setTab(t) {
   E.vFeedback.classList.toggle('off', t !== 'feedback');
   E.vWhiteboard.classList.toggle('off', t !== 'whiteboard');
   E.tWhiteboard.hidden = t !== 'whiteboard';
+  E.vPlans.classList.toggle('off', t !== 'plans');
+  E.tPlans.hidden = t !== 'plans';
   E.tAgent.hidden = E.tAgent2.hidden = t !== 'agent';
   E.tInbox.hidden = t !== 'inbox';
   E.tFeedback.hidden = t !== 'feedback';
-  history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w'}[t]);
+  history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w', plans: '#p'}[t]);
   if (S.clearing && t !== 'inbox') endClear();
   if (S.fClearing && t !== 'feedback') endFClear();
+  if (S.plClearing && t !== 'plans') endPlClear();
 }
 
 function fromHash(hash = location.hash) {
@@ -3753,6 +4822,7 @@ function fromHash(hash = location.hash) {
   if (hash === '#i') { if (S.viewer) closeViewer(); setTab('inbox'); return true; }
   if (hash === '#f') { if (S.viewer) closeViewer(); setTab('feedback'); return true; }
   if (hash === '#w') { if (S.viewer) closeViewer(); setTab('whiteboard'); return true; }
+  if (hash === '#p') { if (S.viewer) closeViewer(); setTab('plans'); return true; }
   if (hash.startsWith('#a')) { if (S.viewer) closeViewer(); setTab('agent'); return true; }
   return false;
 }
@@ -3803,8 +4873,9 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Tab') { e.preventDefault(); setTab(TABS[(TABS.indexOf(S.tab) + (e.shiftKey ? TABS.length - 1 : 1)) % TABS.length]); return; }
   if (S.clearing && e.key === 'Escape') { e.preventDefault(); endClear(); return; }
   if (S.fClearing && e.key === 'Escape') { e.preventDefault(); endFClear(); return; }
+  if (S.plClearing && e.key === 'Escape') { e.preventDefault(); endPlClear(); return; }
   if (S.tab === 'agent') agentKeys(e, key); else if (S.tab === 'feedback') feedbackKeys(e, key);
-  else if (S.tab === 'whiteboard') whiteboardKeys(e, key); else inboxKeys(e, key);
+  else if (S.tab === 'whiteboard') whiteboardKeys(e, key); else if (S.tab === 'plans') plansKeys(e, key); else inboxKeys(e, key);
 });
 
 function agentKeys(e, key) {
@@ -3973,6 +5044,7 @@ E.fgrid.addEventListener('click', e => {
   openViewer('feedback', it.id);
 });
 $('fclear').onclick = startFClear;
+$('plclear').onclick = startPlClear;
 
 E.vprev.addEventListener('click', () => go(viewIndex() - 1, false));
 E.vnext.addEventListener('click', () => go(viewIndex() + 1, false));
@@ -4066,6 +5138,9 @@ E.helpCard.innerHTML =
   `</div><div class="help-col"><h3>Whiteboard</h3>` +
   helpRow(['←', '↑', '↓', '→'], 'Move') +
   helpRow(['↵'], 'Open the report in a new tab (or click)') +
+  `</div><div class="help-col"><h3>Plans</h3>` +
+  helpRow(['←', '↑', '↓', '→'], 'Move') +
+  helpRow(['↵'], 'Review the plan (or click)') +
   `</div><div class="help-foot"><span>${kbd('Tab')}&nbsp; Next tab</span><span>${kbd('?')}&nbsp; This help</span><span>${kbd('esc')}&nbsp; Close</span></div>`;
 
 /* --------------------------------------------------------------- boot */
@@ -4093,6 +5168,649 @@ addEventListener('hashchange', () => fromHash());
 </body>
 </html>
 """
+
+# The review page of one plan, served at /plan/P<n>. Self-contained like PAGE:
+# no libraries, its own small markdown renderer (the text is escaped first).
+PLAN_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plan review · Screenshot Inbox</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='4' width='20' height='24' rx='4' fill='none' stroke='%2361afef' stroke-width='2.5'/%3E%3Cpath d='M11 12h10M11 17h10M11 22h6' stroke='%2361afef' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{
+  color-scheme:dark;
+  /* One Dark, as the inbox */
+  --bg:#282c34;--bg2:#2c313a;--raise:#21252b;--raise2:#1d2026;--hi:#3a3f4b;
+  --line:#21252b;--line2:#3b4048;--line3:#4b5263;
+  --text:#dcdfe4;--dim:#abb2bf;--faint:#959ba6;--ghost:#5c6370;
+  --accent:#61afef;--accent-soft:rgba(97,175,239,.18);--on-accent:#0f1520;
+  --mock:#e5c07b;--mock-soft:rgba(229,192,123,.14);
+  --live:#98c379;--live-soft:rgba(152,195,121,.14);--on-live:#14200d;
+  --danger:#e06c75;--danger-soft:rgba(224,108,117,.14);
+  --panel:#353b45;--card:#343a46;--shadow:0 18px 50px rgba(0,0,0,.45);
+  --hl-comment:rgba(97,175,239,.28);--hl-remove:rgba(224,108,117,.3);--hl-sel:rgba(97,175,239,.42);
+  --pill-l:77%;
+  --font:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,"JetBrains Mono",Consolas,monospace;
+}
+@media (prefers-color-scheme:light){:root{
+  color-scheme:light;
+  /* One Light */
+  --bg:#f6f7f9;--bg2:#fff;--raise:#eceef2;--raise2:#e4e7ec;--hi:#fff;
+  --line:#e3e5ea;--line2:#d0d4db;--line3:#b9bec7;
+  --text:#24292f;--dim:#454b57;--faint:#5f6572;--ghost:#9aa0aa;
+  --accent:#2563c9;--accent-soft:rgba(37,99,201,.14);--on-accent:#fff;
+  --mock:#8a5d00;--mock-soft:rgba(138,93,0,.12);
+  --live:#2b7130;--live-soft:rgba(43,113,48,.12);--on-live:#fff;
+  --danger:#c0313c;--danger-soft:rgba(192,49,60,.1);
+  --panel:#fff;--card:#fff;--shadow:0 12px 32px rgba(20,30,50,.14);
+  --hl-comment:rgba(37,99,201,.2);--hl-remove:rgba(192,49,60,.2);--hl-sel:rgba(37,99,201,.3);
+  --pill-l:26%;
+}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.45 var(--font);-webkit-font-smoothing:antialiased}
+body{display:grid;grid-template-rows:auto 1fr;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}
+button:disabled{cursor:default;opacity:.5}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+kbd{display:inline-block;min-width:19px;text-align:center;font:500 11px/1 var(--font);color:var(--faint);border:1px solid var(--line2);border-bottom-width:2px;border-radius:5px;padding:3px 5px 2px;background:var(--bg2)}
+code{font:12.5px var(--mono);color:var(--dim);background:var(--raise);padding:1px 5px;border-radius:5px}
+a{color:var(--accent)}
+.bar{display:flex;align-items:center;gap:10px;height:50px;padding:0 14px 0 12px;background:var(--raise);border-bottom:1px solid var(--line);min-width:0}
+.back{color:var(--dim);text-decoration:none;white-space:nowrap;padding:5px 8px;border-radius:7px}
+.back:hover{background:var(--bg2);color:var(--text)}
+.lbl{font:700 12px/1 var(--mono);color:var(--dim);background:var(--bg2);padding:5px 7px;border-radius:6px}
+.ptitle{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.seg{display:inline-flex;flex:none;gap:2px;padding:3px;border-radius:10px;background:var(--bg)}
+.seg button{height:24px;padding:0 9px;border-radius:7px;color:var(--faint);font-size:12px;font-weight:500}
+.seg button[aria-pressed=true]{background:var(--hi);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.35)}
+.srcb{flex:none;display:inline-flex;align-items:center;gap:7px;height:22px;padding:0 8px;border-radius:6px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2);font:12px var(--mono);color:var(--dim);max-width:280px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.srcb b{font:700 10.5px/1 var(--font);letter-spacing:.06em;text-transform:uppercase;color:var(--text)}
+.srcb.pm b{color:var(--mock)}
+.wpill{--h:220;flex:none;height:22px;line-height:22px;padding:0 10px;border-radius:11px;white-space:nowrap;background:hsl(var(--h) 38% 52% / .17);color:hsl(var(--h) 62% var(--pill-l));font-size:12px;font-weight:600;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.state{display:flex;align-items:center;gap:8px;margin-left:auto;color:var(--dim);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.state i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.state.ok i{background:var(--live);box-shadow:0 0 0 3px var(--live-soft)}
+.state.no i{background:var(--mock);box-shadow:0 0 0 3px var(--mock-soft)}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 380px;min-height:0}
+.docw{overflow:auto;padding:22px 40px 120px;position:relative}
+.dbar{max-width:740px;margin:0 auto 10px;display:flex;align-items:center;gap:10px;color:var(--faint);font-size:12.5px;min-height:28px}
+.dbar .sp{flex:1}
+.dbadge{font:600 12px/1 var(--mono);padding:6px 8px;border-radius:7px;background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2);color:var(--dim)}
+.dbadge[aria-pressed=true]{box-shadow:inset 0 0 0 1.5px var(--accent);color:var(--text)}
+.dbadge b{color:var(--live);font-weight:600}.dbadge s{color:var(--danger);text-decoration:none}
+.md{max-width:740px;margin:0 auto;font-size:14.5px;line-height:1.65}
+.md h1{font-size:24px;line-height:1.25;margin:4px 0 14px;letter-spacing:-.01em}
+.md h2{font-size:16px;margin:24px 0 6px}
+.md h3,.md h4,.md h5,.md h6{font-size:14.5px;margin:18px 0 4px}
+.md p{margin:8px 0;color:var(--dim)}
+.md ul,.md ol{margin:6px 0;padding-left:24px;color:var(--dim)}
+.md li{margin:4px 0}
+.md li::marker{color:var(--faint)}
+.md blockquote{margin:10px 0;padding:2px 0 2px 14px;border-left:3px solid var(--line3);color:var(--faint)}
+.md pre{background:var(--raise);border-radius:8px;padding:12px 14px;overflow:auto;font:12.5px/1.55 var(--mono)}
+.md pre code{background:none;padding:0}
+.md hr{border:0;border-top:1px solid var(--line2);margin:18px 0}
+.md table{border-collapse:collapse;margin:10px 0;font-size:13.5px;display:block;overflow-x:auto}
+.md th,.md td{border:1px solid var(--line2);padding:5px 9px;text-align:left;vertical-align:top}
+.md th{background:var(--raise)}
+.md strong{color:var(--text)}
+.md .cb{color:var(--faint);margin-right:4px}
+.md.editable{cursor:text}
+::highlight(pn-comment){background-color:var(--hl-comment)}
+::highlight(pn-remove){background-color:var(--hl-remove);text-decoration:line-through;text-decoration-color:var(--danger)}
+::highlight(pn-sel){background-color:var(--hl-sel)}
+.qans{display:flex;gap:8px;align-items:center;margin:6px 0 10px}
+.qans input{flex:1;min-width:0;height:30px;border-radius:7px;border:1px solid var(--line2);background:var(--bg2);color:var(--text);font:13px var(--font);padding:0 9px}
+.qans input:focus{border-color:var(--accent)}
+.qans .qn{font:700 10.5px/1 var(--font);letter-spacing:.06em;text-transform:uppercase;color:var(--mock)}
+.qans.ro{color:var(--text);font-size:13px}
+.diff{max-width:900px;margin:0 auto;font:13px/1.6 var(--mono);border:1px solid var(--line2);border-radius:10px;overflow:hidden;background:var(--bg2)}
+.dl{display:grid;grid-template-columns:22px 1fr;white-space:pre-wrap;overflow-wrap:anywhere;padding:0 12px 0 0}
+.dl::before{content:" ";text-align:center;color:var(--faint)}
+.dl.add{background:var(--live-soft)}.dl.add::before{content:"+";color:var(--live)}
+.dl.del{background:var(--danger-soft);color:var(--dim)}.dl.del::before{content:"−";color:var(--danger)}
+.dl.mod{background:color-mix(in srgb,var(--mock-soft) 60%,transparent)}.dl.mod::before{content:"~";color:var(--mock)}
+.dl ins{background:var(--live-soft);color:var(--text);text-decoration:none;box-shadow:inset 0 -2px 0 var(--live)}
+.dl del{color:var(--danger);text-decoration-color:var(--danger)}
+.dgap{padding:2px 12px 2px 22px;color:var(--faint);background:var(--raise);font:12px var(--font)}
+.side{border-left:1px solid var(--line2);background:var(--raise);display:grid;grid-template-rows:minmax(0,1fr) auto;min-height:0}
+.notes{overflow:auto;padding:12px;display:grid;gap:9px;align-content:start}
+.notes h3{margin:4px 4px 0;font-size:13px;display:flex;gap:8px;align-items:baseline}
+.notes h3 span{color:var(--faint);font-weight:500}
+.hint{color:var(--faint);font-size:12.5px;margin:0 4px;line-height:1.5}
+.sum{display:flex;gap:10px;margin:0 4px;font-size:12px}
+.sum .ok{color:var(--live)}.sum .chk{color:var(--mock)}
+.note{background:var(--bg2);border-radius:10px;box-shadow:inset 0 0 0 1px var(--line2);padding:9px 11px;cursor:pointer}
+.note:hover{box-shadow:inset 0 0 0 1px var(--line3)}
+.note .h{display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--faint);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+.note .h .x{margin-left:auto;color:var(--faint);font-size:15px;line-height:1;padding:0 3px;border-radius:5px;text-transform:none}
+.note .h .x:hover{color:var(--danger);background:var(--danger-soft)}
+.n{display:inline-grid;place-items:center;min-width:18px;height:18px;border-radius:9px;background:var(--accent);color:var(--on-accent);font:700 10.5px/1 var(--font);padding:0 4px}
+.n.remove{background:var(--danger);color:#fff}.n.answer{background:var(--mock);color:var(--on-live)}.n.general{background:var(--line3);color:var(--text)}
+.k.comment{color:var(--accent)}.k.remove{color:var(--danger)}.k.answer{color:var(--mock)}
+.note .q{margin:6px 0 3px;color:var(--faint);font-size:12px;border-left:2px solid var(--line3);padding-left:8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.note .t{font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
+.note .res{margin-top:6px;font-size:12px;font-weight:600}
+.res.ok{color:var(--live)}.res.chk{color:var(--mock)}.res.na{color:var(--faint);font-weight:500}
+.decide{border-top:1px solid var(--line2);padding:12px;display:grid;gap:9px}
+.decide textarea{width:100%;height:58px;resize:vertical;border-radius:8px;border:1px solid var(--line2);background:var(--bg);color:var(--text);font:13px/1.45 var(--font);padding:7px 9px}
+.decide textarea:focus{border-color:var(--accent)}
+.row{display:flex;gap:8px}
+.btn{height:34px;padding:0 12px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;font-weight:600;flex:1}
+.btn.line{box-shadow:inset 0 0 0 1px var(--line2);color:var(--dim);font-weight:500}
+.btn.line:hover{background:var(--bg2);color:var(--text)}
+.btn.good{background:var(--live);color:var(--on-live)}
+.btn.warn{background:var(--danger);color:#fff}
+.dhint{color:var(--faint);font-size:12px;text-align:center}
+.gate{display:flex;gap:10px;align-items:flex-start;padding:9px 10px;border-radius:9px;background:var(--danger-soft);font-size:12px;color:var(--dim);line-height:1.4;text-align:left;width:100%}
+.gate b{color:var(--text);font-size:12.5px}
+.sw{flex:none;width:30px;height:18px;border-radius:9px;background:var(--line3);position:relative;margin-top:2px;transition:background-color .12s}
+.sw i{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:left .12s}
+.gate.on .sw{background:var(--danger)}.gate.on .sw i{left:14px}
+.gate:not(.on){background:var(--bg2);box-shadow:inset 0 0 0 1px var(--line2)}
+.done{padding:10px 12px;border-radius:9px;font-size:13px;line-height:1.5}
+.done.ok{background:var(--live-soft)}.done.no{background:var(--mock-soft)}
+.done b{display:block}
+.pop{position:absolute;z-index:5;width:400px;background:var(--panel);border:1px solid var(--line2);border-radius:11px;box-shadow:var(--shadow);padding:8px}
+.pop[hidden]{display:none}
+.pop .tools{display:flex;gap:4px;padding-bottom:8px;border-bottom:1px solid var(--line2);margin-bottom:8px}
+.pop .tools button{height:26px;padding:0 9px;border-radius:7px;color:var(--dim);display:inline-flex;gap:6px;align-items:center}
+.pop .tools button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.pop .tools button.rm[aria-pressed=true]{background:var(--danger-soft);color:var(--danger)}
+.pop textarea{width:100%;height:60px;resize:none;border-radius:8px;border:1px solid var(--accent);background:var(--bg);color:var(--text);font:13px/1.45 var(--font);padding:7px 9px}
+.pop .prow{display:flex;align-items:center;gap:8px;margin-top:6px;color:var(--faint);font-size:12px}
+.pop .prow span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toast{position:fixed;z-index:40;left:50%;bottom:26px;display:flex;align-items:center;gap:12px;max-width:min(680px,calc(100vw - 32px));padding:9px 12px 9px 15px;border-radius:11px;background:var(--panel);border:1px solid var(--line2);box-shadow:var(--shadow);font-size:13px;opacity:0;transform:translate(-50%,8px);visibility:hidden;transition:opacity .14s,transform .14s,visibility 0s .14s}
+.toast.show{opacity:1;transform:translate(-50%,0);visibility:visible;transition:opacity .14s,transform .14s,visibility 0s}
+@media (max-width:900px){.layout{grid-template-columns:1fr;grid-template-rows:auto auto;overflow:auto}.side{border-left:0;border-top:1px solid var(--line2)}.docw{overflow:visible;padding:18px 16px 40px}.srcb,.wpill{display:none}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <a class="back" href="/#p">← Plans</a>
+  <span class="lbl" id="lbl"></span><span class="ptitle" id="ptitle"></span>
+  <div class="seg" id="vers"></div>
+  <span class="srcb" id="srcb"></span>
+  <span class="wpill" id="wpill"></span>
+  <span class="state" id="state"><i></i><span id="state-t"></span></span>
+</header>
+<main class="layout">
+  <div class="docw" id="docw">
+    <div class="dbar" id="dbar"></div>
+    <article class="md" id="doc"></article>
+    <div class="pop" id="pop" hidden>
+      <div class="tools"><button id="pk-comment" aria-pressed="true">✎ Comment</button><button class="rm" id="pk-remove" aria-pressed="false">⌫ Remove</button></div>
+      <textarea id="ptext" placeholder="What should change?" aria-label="Your note"></textarea>
+      <div class="prow"><span id="pquote"></span><button class="btn line" id="pcancel" style="flex:none;height:26px">Cancel <kbd>esc</kbd></button><button class="btn good" id="psave" style="flex:none;height:26px;background:var(--accent);color:var(--on-accent)">Save <kbd>↵</kbd></button></div>
+    </div>
+  </div>
+  <aside class="side">
+    <div class="notes" id="notes"></div>
+    <div class="decide" id="decide"></div>
+  </aside>
+</main>
+<div class="toast" id="toast" role="status"></div>
+<script>window.__PLAN__ = null/*__PLAN__*/;</script>
+<script>
+'use strict';
+const BOOT = window.__PLAN__ || {plan: null};
+const $ = id => document.getElementById(id);
+const W = {'X-Screenshot-Inbox': '1', 'Content-Type': 'application/json'};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const hm = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('si.plan.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { if (v === null) localStorage.removeItem('si.plan.' + k); else localStorage.setItem('si.plan.' + k, JSON.stringify(v)); } catch {} },
+};
+function hue(key) {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return (110 + (h >>> 0) % 280) % 360;
+}
+let toastTimer = 0;
+function toast(html, ms = 2600) {
+  $('toast').innerHTML = html; $('toast').classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), ms);
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  const ta = document.createElement('textarea'); ta.value = text; ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(ta); ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch {} ta.remove(); return ok;
+}
+
+/* ------------------------------------------------------------ markdown */
+
+// Enough markdown for plans: headings, paragraphs, lists (nested by
+// indent), task boxes, fenced code, quotes, rules, pipe tables, and inline
+// code, bold, italic, strike and http(s) links. Everything is escaped first.
+function inline(t) {
+  return t.split(/(`[^`]+`)/).map((part, i) => {
+    if (i % 2) return '<code>' + esc(part.slice(1, -1)) + '</code>';
+    return esc(part)
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, txt, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${txt}</a>`)
+      .replace(/\*\*(?=\S)(.+?\S)\*\*/g, '<strong>$1</strong>')
+      .replace(/~~(?=\S)(.+?\S)~~/g, '<del>$1</del>')
+      .replace(/(^|[^\w*])\*(?=\S)([^*]+?\S)\*(?!\w)/g, '$1<em>$2</em>')
+      .replace(/(^|[^\w])_(?=\S)([^_]+?\S)_(?!\w)/g, '$1<em>$2</em>');
+  }).join('');
+}
+const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const BLOCK = /^\s{0,3}(#{1,6}\s|```|>|(\s*[-*_]){3,}\s*$|\|)/;
+function md(src) {
+  const lines = src.replace(/\r\n?/g, '\n').split('\n'), out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    let m;
+    if ((m = line.match(/^\s{0,3}```(.*)$/))) {
+      const body = []; i++;
+      while (i < lines.length && !/^\s{0,3}```\s*$/.test(lines[i])) body.push(lines[i++]);
+      i++; out.push('<pre><code>' + esc(body.join('\n')) + '</code></pre>'); continue;
+    }
+    if ((m = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/))) { out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); i++; continue; }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push('<hr>'); i++; continue; }
+    if (/^\s{0,3}>/.test(line)) {
+      const body = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) body.push(lines[i++].replace(/^\s{0,3}>\s?/, ''));
+      out.push('<blockquote>' + md(body.join('\n')) + '</blockquote>'); continue;
+    }
+    if (/^\s*\|/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+      const head = cells(line); i += 2; const rows = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(cells(lines[i++]));
+      out.push('<table><thead><tr>' + head.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>'
+        + rows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('') + '</tbody></table>');
+      continue;
+    }
+    if (LIST.test(line)) { const r = list(lines, i); out.push(r.html); i = r.end; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !BLOCK.test(lines[i]) && !LIST.test(lines[i])) para.push(lines[i++].trim());
+    out.push('<p>' + inline(para.join(' ')) + '</p>');
+  }
+  return out.join('\n');
+}
+function list(lines, start) {
+  const first = lines[start].match(LIST), indent = first[1].length, ordered = /\d/.test(first[2]);
+  const items = []; let i = start;
+  while (i < lines.length) {
+    const m = lines[i].match(LIST);
+    if (m && m[1].length === indent) { items.push({text: [m[3]], sub: []}); i++; continue; }
+    if (m && m[1].length > indent && items.length) { const r = list(lines, i); items[items.length - 1].sub.push(r.html); i = r.end; continue; }
+    if (lines[i].trim() && !m && /^\s+/.test(lines[i]) && items.length && !BLOCK.test(lines[i].trim())) { items[items.length - 1].text.push(lines[i].trim()); i++; continue; }
+    if (!lines[i].trim() && i + 1 < lines.length && (lines[i + 1].match(LIST) || [, ''])[1].length >= indent && LIST.test(lines[i + 1])) { i++; continue; }
+    break;
+  }
+  const li = it => {
+    let t = it.text.join(' '), box = '';
+    const cb = t.match(/^\[([ xX])\]\s+(.*)$/);
+    if (cb) { box = `<span class="cb">${cb[1] === ' ' ? '☐' : '☑'}</span>`; t = cb[2]; }
+    return `<li>${box}${inline(t)}${it.sub.join('')}</li>`;
+  };
+  const tag = ordered ? 'ol' : 'ul';
+  return {html: `<${tag}>` + items.map(li).join('') + `</${tag}>`, end: i};
+}
+
+/* ---------------------------------------------------------------- diff */
+
+function lcsOps(a, b) {
+  const n = a.length, m = b.length;
+  if (n * m > 4e6) return [...a.map(x => ['-', x]), ...b.map(y => ['+', y])];
+  const w = m + 1, t = new Uint32Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    t[i * w + j] = a[i] === b[j] ? t[(i + 1) * w + j + 1] + 1 : Math.max(t[(i + 1) * w + j], t[i * w + j + 1]);
+  const ops = []; let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { ops.push(['=', a[i]]); i++; j++; }
+    else if (t[(i + 1) * w + j] >= t[i * w + j + 1]) ops.push(['-', a[i++]]);
+    else ops.push(['+', b[j++]]);
+  }
+  while (i < n) ops.push(['-', a[i++]]);
+  while (j < m) ops.push(['+', b[j++]]);
+  return ops;
+}
+const words = s => s.match(/\s+|[^\s]+/g) || [];
+function similar(a, b) {
+  const x = a.split(/\s+/).filter(Boolean), y = b.split(/\s+/).filter(Boolean);
+  if (!x.length || !y.length) return 0;
+  return 2 * lcsOps(x, y).filter(o => o[0] === '=').length / (x.length + y.length);
+}
+function wordDiff(a, b) {
+  return lcsOps(words(a), words(b)).map(([op, w]) => op === '=' ? esc(w) : op === '-' ? `<del>${esc(w)}</del>` : `<ins>${esc(w)}</ins>`).join('');
+}
+// Lines of the older and newer text: unchanged runs fold down to two lines
+// of context, and a removed line followed by an added one shows word changes.
+function diffHtml(oldText, newText) {
+  const ops = lcsOps(oldText.split('\n'), newText.split('\n')), rows = [];
+  let add = 0, del = 0;
+  for (let k = 0; k < ops.length;) {
+    if (ops[k][0] === '=') { rows.push(['same', esc(ops[k][1])]); k++; continue; }
+    const dels = [], adds = [];
+    while (k < ops.length && ops[k][0] !== '=') (ops[k][0] === '-' ? dels : adds).push(ops[k++][1]);
+    del += dels.length; add += adds.length;
+    // A removed line pairs with a later added line only when they share most
+    // words (a renumbered step, an edited sentence); the rest stand alone.
+    let j = 0;
+    for (const d of dels) {
+      let k = j;
+      while (k < adds.length && similar(d, adds[k]) < 0.5) k++;
+      if (k === adds.length) { rows.push(['del', esc(d)]); continue; }
+      for (const a of adds.slice(j, k)) rows.push(['add', esc(a)]);
+      rows.push(['mod', wordDiff(d, adds[k])]); j = k + 1;
+    }
+    for (const a of adds.slice(j)) rows.push(['add', esc(a)]);
+  }
+  const keep = rows.map(() => false);
+  rows.forEach((r, k) => { if (r[0] !== 'same') for (let d = -2; d <= 2; d++) if (rows[k + d]) keep[k + d] = true; });
+  const out = []; let skipped = 0;
+  rows.forEach((r, k) => {
+    if (keep[k]) { if (skipped) out.push(`<div class="dgap">⋯ ${skipped} unchanged line${skipped === 1 ? '' : 's'}</div>`); skipped = 0; out.push(`<div class="dl ${r[0]}"><span>${r[1] || ' '}</span></div>`); }
+    else skipped++;
+  });
+  if (skipped) out.push(`<div class="dgap">⋯ ${skipped} unchanged line${skipped === 1 ? '' : 's'}</div>`);
+  return {html: out.join(''), add, del};
+}
+
+/* --------------------------------------------------------------- state */
+
+let P = BOOT.plan;
+const S = {v: P ? P.v : 1, view: 'doc', draft: [], kind: 'comment', range: null, sending: false};
+const latest = () => P.versions.length;
+const reviewOf = v => [...P.reviews].reverse().find(r => r.v === v) || null;
+const editable = () => S.v === latest() && !reviewOf(S.v) && S.view === 'doc';
+const draftKey = () => `${P.label}.${P.id}.v${latest()}`;
+function loadDraft() { const d = store.get(draftKey(), null); S.draft = Array.isArray(d && d.notes) ? d.notes : []; return d || {}; }
+function saveDraft() {
+  const overall = $('overall') ? $('overall').value : '';
+  store.set(draftKey(), S.draft.length || overall.trim() ? {notes: S.draft, overall} : null);
+}
+const KIND = {comment: 'Comment', remove: 'Remove', answer: 'Answer', general: 'Whole plan'};
+const SOURCE = {file: 'file', message: 'message', 'plan-mode': 'plan mode'};
+
+/* ------------------------------------------------------------- render */
+
+function renderTop() {
+  document.title = `${P.label} · ${P.title}`;
+  $('lbl').textContent = P.label;
+  $('ptitle').textContent = P.title;
+  $('vers').innerHTML = P.versions.map(v => `<button data-v="${v.v}" aria-pressed="${v.v === S.v}">v${v.v}</button>`).join('');
+  const src = $('srcb');
+  src.className = 'srcb' + (P.source === 'plan-mode' ? ' pm' : '');
+  src.innerHTML = `<b>${esc(SOURCE[P.source] || P.source)}</b>${esc(P.source === 'plan-mode' ? 'ExitPlanMode' : P.source_name)}`;
+  src.title = P.source === 'file' ? P.source_name : '';
+  const wt = P.project + (P.worktree ? ' / ' + P.worktree : '');
+  $('wpill').textContent = wt; $('wpill').style.setProperty('--h', hue(P.project + '/' + (P.worktree || ''))); $('wpill').title = P.toplevel;
+  const who = P.agent === 'claude' ? 'Claude' : P.agent || 'The agent';
+  const st = P.status, state = $('state');
+  state.className = 'state' + (st === 'approved' ? ' ok' : st === 'changes' ? ' no' : '');
+  $('state-t').textContent = st === 'approved' ? `Approved v${latest()}`
+    : st === 'changes' ? `Changes requested on v${latest()} · ${who} is revising`
+    : P.hook ? `${who} is waiting in plan mode · your decision is its answer`
+    : `Waiting for your review · your notes go back to ${who} as a new turn`;
+}
+function renderDoc() {
+  const ver = P.versions[S.v - 1], doc = $('doc'), bar = $('dbar');
+  const prev = S.v > 1 ? P.versions[S.v - 2] : null;
+  let badge = '';
+  if (prev) {
+    const d = diffHtml(prev.text, ver.text);
+    badge = `<button class="dbadge" id="dtoggle" aria-pressed="${S.view === 'diff'}">since v${S.v - 1} <b>+${d.add}</b> <s>−${d.del}</s></button>`;
+    if (S.view === 'diff') { doc.className = 'diff'; doc.innerHTML = d.html; }
+  }
+  bar.innerHTML = `<span>v${S.v} · ${esc(hm(ver.at))}${S.v !== latest() ? ' · an older version' : ''}</span><span class="sp"></span>`
+    + (editable() ? '<span>Select text to comment on it or remove it</span>' : '') + badge;
+  if (!(prev && S.view === 'diff')) {
+    doc.className = 'md' + (editable() ? ' editable' : '');
+    doc.innerHTML = md(ver.text);
+    addAnswers(doc);
+  }
+  paint();
+}
+// Items listed under a heading that names questions get an answer box.
+function questionItems(root) {
+  const out = [];
+  let inQ = false;
+  for (const el of root.children) {
+    if (/^H[1-6]$/.test(el.tagName)) inQ = /question/i.test(el.textContent);
+    else if (inQ && (el.tagName === 'UL' || el.tagName === 'OL')) for (const li of el.children) out.push(li);
+  }
+  return out;
+}
+function addAnswers(root) {
+  const review = reviewOf(S.v), notes = editable() ? S.draft : review ? review.notes : [];
+  for (const li of questionItems(root)) {
+    const q = norm(li.textContent), mine = notes.find(n => n.kind === 'answer' && norm(n.quote) === q);
+    const box = document.createElement('div');
+    if (editable()) {
+      box.className = 'qans';
+      box.innerHTML = `<span class="qn">Answer</span><input type="text" placeholder="Your answer…" aria-label="Your answer">`;
+      const input = box.querySelector('input');
+      input.value = mine ? mine.text : '';
+      input.dataset.q = li.textContent.trim();
+      input.addEventListener('input', () => setAnswer(input.dataset.q, input.value));
+    } else if (mine) {
+      box.className = 'qans ro'; box.innerHTML = `<span class="qn">Answer</span><span>${esc(mine.text)}</span>`;
+    } else continue;
+    li.append(box);
+  }
+}
+function setAnswer(question, text) {
+  const q = norm(question), i = S.draft.findIndex(n => n.kind === 'answer' && norm(n.quote) === q);
+  if (!text.trim()) { if (i >= 0) S.draft.splice(i, 1); }
+  else if (i >= 0) S.draft[i].text = text;
+  else S.draft.push({kind: 'answer', quote: question, text});
+  saveDraft(); renderSide();
+}
+
+// Highlights: the text a note marks, found again by its characters with the
+// whitespace taken out, so a quote across elements still lands.
+function rangeOf(root, quote) {
+  const key = String(quote || '').replace(/\s+/g, '');
+  if (!key) return null;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {acceptNode: n => n.parentElement.closest('.qans') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT});
+  let flat = '', map = [];
+  for (let n; (n = walker.nextNode());) for (let o = 0; o < n.data.length; o++) if (!/\s/.test(n.data[o])) { flat += n.data[o]; map.push([n, o]); }
+  const at = flat.indexOf(key);
+  if (at < 0) return null;
+  const r = document.createRange(), [sn, so] = map[at], [en, eo] = map[at + key.length - 1];
+  r.setStart(sn, so); r.setEnd(en, eo + 1);
+  return r;
+}
+function paint() {
+  if (!window.CSS || !CSS.highlights) return;
+  CSS.highlights.clear();
+  if (S.view === 'diff' && S.v > 1) return;
+  const review = reviewOf(S.v), notes = editable() ? S.draft : review ? review.notes : [];
+  const sets = {comment: [], remove: []};
+  for (const n of notes) if (sets[n.kind]) { const r = rangeOf($('doc'), n.quote); if (r) sets[n.kind].push(r); }
+  for (const k in sets) if (sets[k].length) CSS.highlights.set('pn-' + k, new Highlight(...sets[k]));
+  if (S.range) CSS.highlights.set('pn-sel', new Highlight(S.range));
+}
+
+function noteHtml(n, i, opts = {}) {
+  return `<div class="note" data-i="${i}" data-quote="${esc(n.quote)}"><div class="h"><span class="n ${n.kind}">${opts.num ?? i + 1}</span><span class="k ${n.kind}">${KIND[n.kind]}</span>`
+    + (opts.remove ? `<button class="x" data-del="${i}" title="Delete this note" aria-label="Delete note ${i + 1}">×</button>` : '') + '</div>'
+    + (n.quote ? `<div class="q">“${esc(n.quote)}”</div>` : '') + (n.text ? `<div class="t">${esc(n.text)}</div>` : '') + (opts.res || '') + '</div>';
+}
+// An earlier note against the text now shown: deterministic, from the text alone.
+function checkNote(n, text) {
+  if (n.kind === 'general') return '';
+  const there = text.includes(norm(n.quote));
+  if (n.kind === 'remove') return there ? '<div class="res chk">● Still there. Check it.</div>' : '<div class="res ok">✓ Removed</div>';
+  if (n.kind === 'answer') return there ? '<div class="res chk">● The question is still in the plan</div>' : '<div class="res ok">✓ The question changed</div>';
+  return there ? '<div class="res chk">● The text you marked is unchanged. Check it.</div>' : `<div class="res ok">✓ The text you marked changed</div>`;
+}
+function renderSide() {
+  const v = S.v, review = reviewOf(v), box = $('notes');
+  let h = '';
+  if (v === latest() && !review) {
+    h += `<h3>Your notes <span>${S.draft.length ? S.draft.length + ' on v' + v : ''}</span></h3>`;
+    h += S.draft.length ? S.draft.map((n, i) => noteHtml(n, i, {remove: true})).join('')
+      : '<p class="hint">Select text in the plan to comment on it or mark it for removal. Answer open questions in their boxes. A note on the whole plan goes below.</p>';
+  } else if (review) {
+    h += `<h3>${review.decision === 'approved' ? 'Approved' : 'Changes requested'} on v${v} <span>${esc(hm(review.at))}</span></h3>`;
+    h += review.notes.length ? review.notes.map((n, i) => noteHtml(n, i)).join('') : '<p class="hint">No notes.</p>';
+  }
+  const before = v > 1 ? reviewOf(v - 1) : null;
+  if (before && before.notes.length) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = md(P.versions[v - 1].text);
+    const text = norm(tmp.textContent);
+    const checks = before.notes.map(n => checkNote(n, text));
+    const ok = checks.filter(c => c.includes('res ok')).length, chk = checks.filter(c => c.includes('res chk')).length;
+    h += `<h3 style="margin-top:10px">Your notes on v${v - 1} <span>${before.notes.length}</span></h3>`
+      + `<div class="sum">${ok ? `<span class="ok">${ok} changed in v${v}</span>` : ''}${chk ? `<span class="chk">${chk} to check</span>` : ''}</div>`
+      + before.notes.map((n, i) => noteHtml(n, 'p' + i, {res: checks[i], num: i + 1})).join('');
+  }
+  box.innerHTML = h;
+  renderDecide();
+}
+function renderDecide() {
+  const v = latest(), review = reviewOf(v), d = $('decide');
+  const who = P.agent === 'claude' ? 'Claude' : P.agent || 'the agent';
+  const gate = `<button class="gate${P.gate ? ' on' : ''}" id="gate" aria-pressed="${P.gate}"><span class="sw"><i></i></span><span><b>Hold edits until I approve</b><br>${P.gate ? `Edit and Write in ${esc(P.worktree || 'this checkout')} are refused while ${P.label} waits` : 'Off. Turn it on to refuse edits until you approve (needs the plan-guard hook)'}</span></button>`;
+  if (review) {
+    d.innerHTML = review.decision === 'approved'
+      ? `<div class="done ok"><b>Approved v${v} · ${esc(hm(review.at))}</b>${P.hook ? `${esc(who)} leaves plan mode and goes ahead.` : `${esc(who)} goes ahead once the approval reaches it as a new turn.`}</div>`
+      : `<div class="done no"><b>Changes requested on v${v}</b>Waiting for ${esc(who)} to publish v${v + 1}. It shows up here.</div>${P.gate ? gate : ''}`;
+    return;
+  }
+  if (S.v !== v) { d.innerHTML = `<button class="btn line" data-v="${v}">Review v${v}, the newest</button>`; return; }
+  const draft = store.get(draftKey(), {}) || {};
+  const n = S.draft.length + (draft.overall && draft.overall.trim() ? 1 : 0);
+  const way = P.hook ? `as the answer to ExitPlanMode` : `to ${esc(who)} as a new turn`;
+  d.innerHTML = gate + `<textarea id="overall" placeholder="Note on the whole plan…" aria-label="Note on the whole plan"></textarea>`
+    + `<div class="row"><button class="btn line" id="approve">Approve</button><button class="btn warn" id="changes"${n ? '' : ' disabled'}>Request changes</button></div>`
+    + `<div class="dhint" id="dhint">${n ? `Sends ${n} note${n === 1 ? '' : 's'} ${way}` : 'Request changes needs a note'}</div>`;
+  $('overall').value = draft.overall || '';
+}
+
+/* -------------------------------------------------------- notes, popover */
+
+function selectionInDoc() {
+  const sel = getSelection();
+  if (!editable() || !sel.rangeCount || sel.isCollapsed) return null;
+  const r = sel.getRangeAt(0);
+  if (!$('doc').contains(r.commonAncestorContainer) || r.commonAncestorContainer.parentElement?.closest('.qans')) return null;
+  const text = sel.toString().replace(/\s+/g, ' ').trim();
+  return text ? {range: r.cloneRange(), text} : null;
+}
+function openPop(sel) {
+  S.range = sel.range; S.quote = sel.text; setKind('comment');
+  const rect = sel.range.getBoundingClientRect(), wrap = $('docw').getBoundingClientRect(), pop = $('pop');
+  pop.hidden = false;
+  const left = Math.min(Math.max(8, rect.left - wrap.left), wrap.width - pop.offsetWidth - 16);
+  pop.style.left = left + 'px';
+  pop.style.top = (rect.bottom - wrap.top + $('docw').scrollTop + 8) + 'px';
+  $('pquote').textContent = '“' + sel.text + '”';
+  $('ptext').value = ''; $('ptext').focus({preventScroll: true});
+  getSelection().removeAllRanges(); paint();
+}
+function closePop() { $('pop').hidden = true; S.range = null; paint(); }
+function setKind(k) {
+  S.kind = k;
+  $('pk-comment').setAttribute('aria-pressed', String(k === 'comment'));
+  $('pk-remove').setAttribute('aria-pressed', String(k === 'remove'));
+  $('ptext').placeholder = k === 'remove' ? 'Why remove it? (optional)' : 'What should change?';
+}
+function savePop() {
+  const text = $('ptext').value.trim();
+  if (S.kind === 'comment' && !text) { $('ptext').focus(); return; }
+  S.draft.push({kind: S.kind, quote: S.quote, text});
+  saveDraft(); closePop(); renderSide(); paint();
+}
+
+/* ------------------------------------------------------------ decide */
+
+async function decide(decision) {
+  if (S.sending) return;
+  const overall = $('overall') ? $('overall').value.trim() : '';
+  const notes = [...S.draft.map(n => ({kind: n.kind, quote: n.quote, text: n.text}))];
+  if (overall) notes.push({kind: 'general', quote: '', text: overall});
+  if (decision === 'changes' && !notes.length) return;
+  S.sending = true;
+  try {
+    const r = await fetch(`/api/plans/${P.label}/decide`, {method: 'POST', headers: W, body: JSON.stringify({v: latest(), decision, notes})});
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.error || r.statusText);
+    store.set(draftKey(), null); S.draft = [];
+    const who = P.agent === 'claude' ? 'Claude' : P.agent || 'the agent';
+    const d = out.delivery;
+    if (out.via === 'hook' && !d) toast(decision === 'approved' ? `Approved · ${esc(who)} leaves plan mode` : `Sent your notes as the answer to ExitPlanMode`);
+    else if (d && d.sent) toast(`${decision === 'approved' ? 'Approved' : 'Sent your notes'} · handed to the agent in <b>${esc(d.worktree)}</b>`);
+    else { await copyText(out.prompt); toast(`Saved · the prompt is copied: paste it to the agent${d ? ' (' + esc(d.reason) + ')' : ''}`, 5000); }
+    await refresh(true);
+  } catch (e) { toast('Could not send: ' + esc(e.message), 4000); }
+  finally { S.sending = false; }
+}
+async function setGate(on) {
+  try {
+    const r = await fetch(`/api/plans/${P.label}/gate`, {method: 'POST', headers: W, body: JSON.stringify({gate: on})});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    P.gate = on; renderDecide();
+    toast(on ? `Edits held until you approve ${P.label}` : `Edits are no longer held for ${P.label}`);
+  } catch (e) { toast('Could not change it: ' + esc(e.message)); }
+}
+
+/* ------------------------------------------------------------- wiring */
+
+function render() { renderTop(); renderDoc(); renderSide(); }
+async function refresh(force) {
+  let next;
+  try { const r = await fetch(`/api/plans/${P.label}`, {cache: 'no-store'}); if (!r.ok) return; next = await r.json(); } catch { return; }
+  const newer = next.versions.length > P.versions.length, changed = force || newer || next.reviews.length !== P.reviews.length || next.gate !== P.gate || next.hook !== P.hook;
+  if (!changed) return;
+  const follow = S.v === P.versions.length;
+  P = next;
+  if (newer) { if (follow) { S.v = latest(); S.view = 'doc'; } loadDraft(); toast(`v${latest()} arrived`); }
+  if ($('pop').hidden) render(); else { renderTop(); renderSide(); }
+}
+
+$('vers').addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (!b) return; S.v = +b.dataset.v; S.view = 'doc'; closePop(); render(); });
+$('dbar').addEventListener('click', e => { if (e.target.closest('#dtoggle')) { S.view = S.view === 'diff' ? 'doc' : 'diff'; closePop(); renderDoc(); renderSide(); } });
+$('doc').addEventListener('mouseup', () => setTimeout(() => { const sel = selectionInDoc(); if (sel) openPop(sel); }, 0));
+$('pk-comment').addEventListener('click', () => { setKind('comment'); $('ptext').focus(); });
+$('pk-remove').addEventListener('click', () => { setKind('remove'); $('ptext').focus(); });
+$('psave').addEventListener('click', savePop);
+$('pcancel').addEventListener('click', closePop);
+$('ptext').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); savePop(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closePop(); }
+});
+$('notes').addEventListener('click', e => {
+  const del = e.target.closest('[data-del]');
+  if (del) { S.draft.splice(+del.dataset.del, 1); saveDraft(); renderSide(); renderDoc(); return; }
+  const n = e.target.closest('.note');
+  if (n && S.view === 'doc') { const r = rangeOf($('doc'), n.dataset.quote); if (r) { const top = r.getBoundingClientRect().top - $('docw').getBoundingClientRect().top; $('docw').scrollBy({top: top - 120, behavior: 'smooth'}); } }
+});
+$('decide').addEventListener('click', e => {
+  if (e.target.closest('#approve')) decide('approved');
+  else if (e.target.closest('#changes')) decide('changes');
+  else if (e.target.closest('#gate')) setGate(!P.gate);
+  else { const b = e.target.closest('[data-v]'); if (b) { S.v = +b.dataset.v; S.view = 'doc'; render(); } }
+});
+$('decide').addEventListener('input', e => {
+  if (e.target.id !== 'overall') return;
+  saveDraft();
+  const n = S.draft.length + (e.target.value.trim() ? 1 : 0), b = $('changes');
+  if (b) b.disabled = !n;
+  const way = P.hook ? 'as the answer to ExitPlanMode' : `to ${P.agent === 'claude' ? 'Claude' : P.agent || 'the agent'} as a new turn`;
+  $('dhint').textContent = n ? `Sends ${n} note${n === 1 ? '' : 's'} ${way}` : 'Request changes needs a note';
+});
+addEventListener('keydown', e => { if (e.key === 'Escape' && !$('pop').hidden) closePop(); });
+
+if (P) { loadDraft(); render(); setInterval(() => { if (!document.hidden) refresh(); }, 3000); }
+else document.body.innerHTML = '<p style="padding:40px;color:var(--faint)">No such plan.</p>';
+</script>
+</body>
+</html>
+"""
+
 
 if __name__ == "__main__":
     sys.exit(main())

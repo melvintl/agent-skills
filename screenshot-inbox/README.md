@@ -31,7 +31,12 @@ tunnel.
   skill](../skills/whiteboard/SKILL.md) wrote, one section per repo, each
   with its verdict, risk and how many of your questions wait for the agent.
   A card opens the report, served by the inbox at `/wb/<repo>/<report>/`,
-  where you can [ask the agent about it](#ask-about-a-whiteboard-report).
+  where you can [ask the agent about it](#ask-about-a-whiteboard-report) or
+  [review it](#review-a-whiteboard-report).
+- **Plans** tab: plans and docs agents put up for your review, as P1, P2…,
+  one section per worktree, each with where it came from (a file, the
+  agent's message, plan mode), its versions and whether it waits for you.
+  A card opens the plan's [review page](#review-a-plan).
 
 The server is one Python file, standard library only (Python 3.10+). The
 overlay (`annotate/annotate.js`) and the Vite plugin (`annotate/`) have no
@@ -74,7 +79,13 @@ no login; the tunnel is the access control.
 | `screenshot-inbox feedback F3 --pin 2 --status done\|question\|open --reply "..."` | Record the agent's answer to a pin; the overlay shows it |
 | `screenshot-inbox questions REPORT` | Print your questions on a whiteboard report as Markdown for an agent (`REPORT` is its folder or `<repo>/<report>`; `list` lists the reports) |
 | `screenshot-inbox questions REPORT --q 2 --reply "..."` | Record the agent's answer to Q2; the report's page shows it |
-| `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots and archived inboxes |
+| `screenshot-inbox review REPORT [R1]` | Print a review of a whiteboard report as Markdown for an agent (the latest without `R1`) |
+| `screenshot-inbox review REPORT R1 --c 2 --status will-change\|done\|not-a-bug\|question --reply "..."` | Record the agent's verdict on comment C2; the report's page shows it |
+| `screenshot-inbox plan FILE [--gate]` | Put a markdown plan up for review as P7 (say); run it again on the same file for v2. `-` reads stdin (`--plan P7` for its next version) |
+| `screenshot-inbox plan P7` | Print the plan's state and your notes as Markdown for an agent (`latest`, `list`, `list --here`); `--release` stops holding edits |
+| `screenshot-inbox plan-guard` / `plan-hook` | The optional Claude Code hooks, see [Hold edits and plan mode](#hold-edits-and-plan-mode) |
+| `screenshot-inbox plan clear` | Move every plan to `archive/<stamp>/plans/`, as **Clear plans** in the Plans tab does; numbers keep counting |
+| `screenshot-inbox prune --older-than 7d` | Delete old agent screenshots, archived inboxes, and approved plans unchanged for that long |
 
 `push` reads the repo and worktree from git: the repo is named after the main
 checkout (through `git rev-parse --git-common-dir`), the worktree after its
@@ -107,6 +118,104 @@ leave the page, and the next question moves them to
 `questions-<commit>.json` next to it. Made again from the same commit, a
 question stays on its pin only while the pin keeps its label; otherwise it is
 listed under Questions as gone.
+
+## Review a whiteboard report
+
+A question never changes code. A review can: it is a set of comments the
+agent gives a verdict on, then acts on. On a report opened from the
+Whiteboard tab:
+
+- **Comment on code**: click a line number in a key spot or a hunk, or drag
+  (or Shift-click) across several, then pick a kind and write the comment:
+  **Change** (do this), **Concern** (this may be wrong) or **Nit** (minor).
+  **Add to review** (⌘↵) puts it in the draft, shown under its lines.
+- **Comment on a pin**: its **Comment** button, next to Ask.
+- The **Review** button (or `r`) opens the draft. It is kept in this
+  browser until you press **Send review**, which sends every comment at once,
+  with an optional note on the whole review.
+
+1. The inbox adds the review to `reviews.json` next to the report, as R1,
+   R2…, each comment C1, C2… with its file and lines (new-file numbers, or
+   old ones for removed lines) and the lines you saw.
+2. It types `Use the whiteboard skill: address review R1 on the report in
+   <folder>` into the report's agent, or copies the prompt, as for a question.
+3. The agent reads it with `screenshot-inbox review <folder> R1` and gives
+   every comment a verdict before it changes any code: `will-change`,
+   `not-a-bug` (with evidence) or `question` (it needs your input). `done`
+   is refused until every comment has one. Once it has changed the code it
+   marks those `done`, naming the commit or a `file:line`.
+4. The page checks every 3 seconds. Each verdict and the agent's reply show
+   in the Review panel, under the comment's lines and on the Review button.
+   **Reply** on a comment answers a question or disputes a verdict; the agent
+   gets `answer my reply on comment C3 of review R1 …`.
+
+Reviews belong to the report's commit, like questions: made again from
+another commit, they leave the page, and the next review moves them to
+`reviews-<commit>.json`.
+
+## Review a plan
+
+An agent writes its plan to a markdown file and runs `screenshot-inbox plan
+plans/prune.md`; the plan shows up in the Plans tab as P7, and the agent ends
+its turn. It works the same for Claude Code and pi, in or out of plan mode.
+
+1. Open P7. Select text and choose **Comment** (say what should change) or
+   **Remove**; `↵` saves the note. Items under an `Open questions` heading get
+   an answer box. A note on the whole plan goes under the notes.
+2. Press **Request changes**. The inbox stores the numbered notes and types
+   `Use the screenshot-inbox skill and address the notes on plan P7 (…)` into
+   the workmux agent of the checkout the plan came from, the way it hands over
+   [feedback](#annotate-a-running-app); without one it copies the prompt and
+   the toast says why. The agent reads them with `screenshot-inbox plan P7`.
+3. The agent revises the same file and publishes it again: it is P7 v2. The
+   page picks it up within a few seconds, shows how many lines changed (click
+   it for the diff), and lists your notes on v1 against the new text: changed,
+   removed, or unchanged and worth a look.
+4. Press **Approve**: the agent gets `plan P7 v2 is approved (…). Go ahead.`
+   the same way. Notes you add on approval go with it.
+
+A plan the agent already wrote in the chat can go up the same way, from stdin:
+`screenshot-inbox plan - --title "…"`. The inbox does not read the agent's
+session log for its last message: Claude Code's transcript format is not a
+documented interface, and pi keeps its own, so the agent sends the text
+itself.
+
+### Hold edits and plan mode
+
+Both are Claude Code hooks, off unless you add them to
+`~/.claude/settings.json` (`make link` puts `screenshot-inbox` on PATH):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+       "hooks": [{"type": "command", "command": "screenshot-inbox plan-guard", "timeout": 10}]}
+    ],
+    "PermissionRequest": [
+      {"matcher": "ExitPlanMode",
+       "hooks": [{"type": "command", "command": "screenshot-inbox plan-hook", "timeout": 86400}]}
+    ]
+  }
+}
+```
+
+- **plan-guard** holds edits for plans you gate: published with `--gate`, or
+  with **Hold edits until I approve** turned on on the page. While such a plan
+  from a checkout is not approved, Edit and Write on files in that checkout
+  are refused with a reason the agent can act on; the plan file itself, and
+  files outside the checkout, stay editable. **Release edits** (the switch) or
+  `screenshot-inbox plan P7 --release` lifts it. A shell command that writes
+  files is not stopped: it keeps an agent from editing by mistake, nothing
+  more. pi has no such hook here yet.
+- **plan-hook** puts the plan Claude hands to `ExitPlanMode` up for review and
+  waits. Request changes answers with your notes as the reason it was not
+  approved; Claude revises and calls `ExitPlanMode` again, which is v2 of the
+  same plan. Approve lets it leave plan mode; notes on the approval still go
+  as a new turn, because an approval carries no message. If the inbox is not
+  running, the hook steps aside and Claude Code asks as usual; the same
+  happens when no decision comes within the timeout (Claude Code's default
+  for a hook is 10 minutes, hence `86400` above).
 
 ## Annotate a running app
 
@@ -243,7 +352,12 @@ cross-origin request, and only from `http://localhost:*`,
 Every other write still needs the `X-Screenshot-Inbox` header that other
 origins cannot send.
 
-`POST /api/wb/ask` answers only the inbox's own pages (the reports it
+`POST /api/plans/P<n>/decide` and `/gate` answer only the inbox's own pages:
+they are not CORS paths, so no other page can add the write header. A
+plan's page renders its markdown with its own small renderer that escapes the
+text first, and loads nothing from a CDN.
+
+`POST /api/wb/ask` and `POST /api/wb/review` answer only the inbox's own pages (the reports it
 serves), and only names reports in the whiteboard directory. A report's page
 is served from the inbox's origin, so the libraries it loads from CDNs
 (marked, DOMPurify, Mermaid, diff2html, highlight.js styles) run with the
@@ -278,7 +392,8 @@ The Feedback tab has the inbox's keys for moving (across its worktree
 sections), opening, copying the prompt and deleting; in its zoom view `i`
 lists every pin.
 
-In the Whiteboard tab, arrows move and `↵` opens the report in a new tab.
+In the Whiteboard tab, arrows move and `↵` opens the report in a new tab; in
+the Plans tab, `↵` opens the plan's review page.
 
 `Tab` cycles the tabs, `?` shows the keys. The page follows the system's light or dark setting.
 
@@ -287,14 +402,18 @@ In the Whiteboard tab, arrows move and `↵` opens the report in a new tab.
 ```
 inbox/<label>.<ext> + <label>.json      what you pasted
 archive/<stamp>/                        cleared inboxes
+archive/<stamp>/plans/                  cleared plans
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and its conversation with the agent
+plans/P<n>/plan.json + v<k>.md          a plan: where it came from, each version's text, your decisions and notes
 .thumbs/<id>                            thumbnails, made by the browser
 ```
 
 Questions on a whiteboard report live with the report, not in this directory:
-`<whiteboard dir>/<repo>/<report>/questions.json`, each with its conversation.
+`<whiteboard dir>/<repo>/<report>/questions.json`, each with its conversation,
+and reviews in `reviews.json` next to it, each comment with its verdict and
+conversation.
 
 Feedback numbers continue after a delete and restart at F1 when you clear the
 feedback (it moves to `archive/<stamp>/feedback/`). Batches are not split by

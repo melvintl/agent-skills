@@ -630,7 +630,7 @@ def page_html(restored):
         "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
         "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
         "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "dockBlock", "excerptCard",
-        "docks", "shellQuote", "editorCommand", "askBtn")
+        "docks", "shellQuote", "editorCommand", "askBtn", "rvBtn")
     return subprocess.run(["node", "-e", PAGE_HARNESS + functions + "\nrenderMain(); console.log(main.innerHTML);",
                            json.dumps(restored)], capture_output=True, text=True, check=True).stdout
 
@@ -682,6 +682,22 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         self.assertEqual(asks, {"verdict", *pins, *(f"ch:{c['id']}" for c in spec["chapters"])})
         # Opened as a file the page cannot reach the inbox: the buttons stay hidden.
         self.assertIn(".ask { display: none !important; }", (HERE / "template.html").read_text())
+
+    def test_every_pin_can_take_a_review_comment_and_key_spots_say_how(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(spotted_spec(), sliced_data(tmp))
+        html = page_html(restored)
+        comments = set(re.findall(r'data-rv-pin="([^"]+)"', html))
+        self.assertEqual(comments, {f"pin:{p['n']}" for p in restored["pins"]})
+        # The hint shows only where the inbox serves the page, like the Ask buttons.
+        self.assertIn('class="rv-hint rv-only"', html)
+        self.assertIn(".rv-only { display: none !important; }", (HERE / "template.html").read_text())
+
+    def test_review_verdict_badges_leave_the_verdict_strip_alone(self):
+        # The strip is .verdict; a second top-level .verdict rule restyles it.
+        css = (HERE / "template.html").read_text()
+        self.assertEqual(len(re.findall(r"^\.verdict \{", css, re.M)), 1)
+        self.assertIn('<span class="rv-verdict v-', css)
 
     def test_layout_puts_pictures_first_and_states_each_pin_once(self):
         with tempfile.TemporaryDirectory() as tmp:
