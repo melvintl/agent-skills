@@ -616,10 +616,26 @@ function qCard(p) {
   return `<div class="pcard qc pc-question"${tier} data-pin="${esc(key)}"><div class="qh">${pinBadge(p)}<b>${inline(p.label || '')}</b></div>
     <div class="on">${p.node ? `on <code>${esc(p.node)}</code> in the picture` : 'open question'}</div>${opts ? `<div class="opts">${opts}</div>` : ''}${box}</div>`;
 }
+// Legend entries filter the footprint: fpOff holds the roles (and 'new') turned
+// off. Hidden files leave the row, and the rest widen to fill it.
+const fpOff = new Set();
+const fpShown = f => !fpOff.has(f.role) && !(f.change === 'added' && fpOff.has('new'));
+function toggleFpFilter(k, solo) {
+  const roles = ['logic', 'tests', 'docs'];
+  if (!k) fpOff.clear();
+  else if (solo && roles.includes(k)) {
+    const already = !fpOff.has(k) && roles.every(r => r === k || fpOff.has(r));
+    for (const r of roles) if (already || r === k) fpOff.delete(r); else fpOff.add(r);
+  } else if (fpOff.has(k)) fpOff.delete(k); else fpOff.add(k);
+  const card = document.querySelector('#vis .fp');
+  if (card) card.outerHTML = footprint(verOf(S.v).footprint || []);
+}
 function footprint(fp) {
-  return `<div class="pcard" style="margin-top:12px"><div class="fh"><b>Footprint</b><span class="hint">files the plan touches, sized by how many steps touch each</span>
-    <span class="legend"><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c0) 30%,var(--panel))"></i>logic</span><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c1) 30%,var(--panel))"></i>tests</span><span><i class="lsw" style="--fc:color-mix(in srgb,var(--c4) 22%,var(--panel))"></i>docs</span><span><i class="lsw" style="background:transparent;border:2px solid var(--add)"></i>new file</span></span></div>
-    <div class="fmap">${fp.map(f => `<div class="tf r-${esc(f.role)}${f.change === 'added' ? ' new' : ''}" style="--w:${Math.max(1, f.steps)}" title="${esc(f.path)} · ${f.steps} step${f.steps === 1 ? '' : 's'}" data-copy="${esc(f.path)}"><span>${esc(f.path.split('/').pop())}</span>
+  const chip = (k, sw, label) => { const off = fpOff.has(k);
+    return `<button class="chip${off ? ' off' : ''}" data-fpf="${k}" aria-pressed="${!off}" title="${off ? 'Show' : 'Hide'} these files${k === 'new' ? '' : ' · ⌥-click to show only these'}"><i class="lsw ${sw}"></i>${label}</button>`; };
+  return `<div class="pcard fp" style="margin-top:12px"><div class="fh"><b>Footprint</b><span class="hint">files the plan touches, sized by how many steps touch each</span>
+    <span class="legend">${chip('logic', 'r-logic', 'logic')}${chip('tests', 'r-tests', 'tests')}${chip('docs', 'r-docs', 'docs')}${chip('new', 'new', 'new file')}${fpOff.size ? '<button class="reset" data-fpf="">Show all</button>' : ''}</span></div>
+    <div class="fmap">${fp.some(fpShown) ? '' : '<div class="empty">No files match these filters</div>'}${fp.filter(fpShown).map(f => `<div class="tf r-${esc(f.role)}${f.change === 'added' ? ' new' : ''}" style="--w:${Math.max(1, f.steps)}" title="${esc(f.path)} · ${f.steps} step${f.steps === 1 ? '' : 's'}" data-copy="${esc(f.path)}"><span>${esc(f.path.split('/').pop())}</span>
       <small>${f.change === 'added' ? '<em>new</em> · ' : f.change === 'removed' ? 'removed · ' : ''}${f.steps} step${f.steps === 1 ? '' : 's'}</small></div>`).join('')}</div></div>`;
 }
 function stepHtml(s, i, n, pins) {
@@ -799,7 +815,8 @@ function enlarge(n) {
     box.addEventListener('click', e => { if (e.target.closest('[data-close]')) box.hidden = true; }); }
   const copy = svg.cloneNode(true), vb = svg.viewBox.baseVal;
   copy.removeAttribute('style'); copy.setAttribute('width', vb.width); copy.setAttribute('height', vb.height);
-  box.innerHTML = `<header><span>${esc(diagramTitle(PIC.dg[n].key, PIC.dg[n].d))}</span><button data-close>Close <kbd>esc</kbd></button></header>`;
+  const legend = svg.closest('.dg').querySelector('.legend');
+  box.innerHTML = `<header><span>${esc(diagramTitle(PIC.dg[n].key, PIC.dg[n].d))}</span>${legend ? legend.outerHTML : ''}<button data-close>Close <kbd>esc</kbd></button></header>`;
   box.append(copy); box.hidden = false;
 }
 function markNotes() {
@@ -956,6 +973,7 @@ $('vis').addEventListener('click', async e => {
   if (t.closest('#totext')) { S.view = 'diff'; setTab('text'); renderSide(); return; }
   const sec = t.closest('[data-section]');
   if (sec) { S.view = 'doc'; setTab('text'); const h = [...$('doc').querySelectorAll('h1,h2,h3,h4,h5,h6')].find(x => norm(x.textContent) === norm(sec.dataset.section)); if (h) h.scrollIntoView({block: 'start'}); return; }
+  const fpf = t.closest('[data-fpf]'); if (fpf) { toggleFpFilter(fpf.dataset.fpf, e.altKey); return; }
   const copy = t.closest('[data-copy]');
   if (copy) { toast((await copyText(copy.dataset.copy)) ? `Copied <code>${esc(copy.dataset.copy)}</code>` : esc(copy.dataset.copy)); return; }
   const opt = t.closest('[data-opt]');
