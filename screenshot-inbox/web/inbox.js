@@ -313,8 +313,8 @@ async function poll() {
 function renderLive() {
   const s = Math.max(0, Math.round((Date.now() - lastOk) / 1000));
   E.live.classList.toggle('off', !online);
-  E.liveT.innerHTML = online ? `live<span class="ago"> · updated ${s}s ago</span>` : `offline<span class="ago"> · last update ${ago(lastOk)}</span>`;
-  E.live.title = online ? 'Checking for new screenshots every few seconds' : "Can't reach the server";
+  E.liveT.innerHTML = (online ? 'live' : 'offline') + `<span class="ago">${online ? s + 's ago' : ago(lastOk)}</span>`;
+  E.live.title = online ? `Updated ${s}s ago · checking for new screenshots every few seconds` : `Can't reach the server · last update ${ago(lastOk)}`;
 }
 
 /* ------------------------------------------------------------ filters */
@@ -340,12 +340,13 @@ function filterBar(tab, o) {
   row1.hidden = row2.hidden = true;
   row1.innerHTML = `<label class="search">${SEARCH_SVG}<input type="search" placeholder="${esc(o.placeholder)}" spellcheck="false" autocomplete="off"><kbd>/</kbd></label><div class="seg times"></div>`
     + (statuses.length ? '<div class="seg status" aria-label="Status"></div>' : '');
-  row2.innerHTML = '<select class="ptitle" aria-label="Project"></select><span class="vsep"></span><div class="chips"></div><span class="summary"></span>';
+  row2.innerHTML = '<div class="pick"><button class="ptitle" aria-haspopup="listbox" aria-expanded="false" aria-label="Project"><span></span></button>'
+    + '<div class="pmenu" role="listbox" aria-label="Project" hidden></div></div><span class="vsep"></span><div class="chips"></div><span class="summary"></span>';
   document.querySelector('.top').append(row1, row2);
   const f = {
     tab, o, row1, row2, statuses,
     search: row1.querySelector('.search'), input: row1.querySelector('input'), times: row1.querySelector('.times'), seg: row1.querySelector('.status'),
-    proj: row2.querySelector('select'), chips: row2.querySelector('.chips'), summary: row2.querySelector('.summary'),
+    proj: row2.querySelector('.ptitle'), pmenu: row2.querySelector('.pmenu'), projects: [], chips: row2.querySelector('.chips'), summary: row2.querySelector('.summary'),
     time: TIMES.some(t => t[0] === time) ? time : o.time,
     status: statuses.some(st => st[0] === status) ? status : '',
     project: saved.get(pre + 'project', '') || '',
@@ -361,7 +362,17 @@ function filterBar(tab, o) {
   for (const n of [f.times, f.seg, f.chips, o.nomatch]) if (n) n.addEventListener('mousedown', e => e.preventDefault());
   f.times.addEventListener('click', e => { const b = e.target.closest('[data-time]'); if (b) setTime(f, b.dataset.time); });
   if (f.seg) f.seg.addEventListener('click', e => { const b = e.target.closest('[data-status]'); if (b) setStatus(f, b.dataset.status); });
-  f.proj.addEventListener('change', () => { f.proj.blur(); setProject(f, f.proj.value); });
+  f.proj.addEventListener('click', () => f.pmenu.hidden ? openProjects(f) : closeProjects(f));
+  f.proj.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); openProjects(f); }
+  });
+  f.pmenu.addEventListener('click', e => {
+    const b = e.target.closest('[data-p]'); if (!b) return;
+    closeProjects(f, true); setProject(f, b.dataset.p);
+  });
+  // The pointer and the keys share one highlight: the focused row.
+  f.pmenu.addEventListener('mousemove', e => { const b = e.target.closest('button'); if (b && b !== document.activeElement) b.focus(); });
+  f.pmenu.addEventListener('keydown', e => projectKey(f, e));
   f.chips.addEventListener('click', e => {
     const c = e.target.closest('.chip'); if (!c) return;
     if (c.dataset.project !== undefined) { setProject(f, c.dataset.project); return; }
@@ -445,19 +456,36 @@ function buildFilters(f) {
   const sig = projects.join('\n') + '|' + f.project;
   if (sig === f.sig) return;
   f.sig = sig;
-  f.proj.innerHTML = '<option value="">All projects</option>' + projects.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
-  f.proj.value = f.project;
+  f.projects = projects;
+  f.proj.firstChild.textContent = f.project || 'All projects';
   f.proj.classList.toggle('on', !!f.project);
-  fitTitle(f);
 }
-// A <select> is as wide as its longest option; size the title to the one shown.
-function fitTitle(f) {
-  const m = document.createElement('span');
-  m.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:700 21px var(--font);letter-spacing:-.01em';
-  m.textContent = f.proj.selectedOptions[0] ? f.proj.selectedOptions[0].textContent : '';
-  document.body.append(m);
-  f.proj.style.width = Math.ceil(m.getBoundingClientRect().width) + 46 + 'px';
-  m.remove();
+
+// The project menu. Its counts follow time, search and status, like the chips.
+function openProjects(f) {
+  const base = f.o.items().filter(matchBase(f)), counts = new Map();
+  for (const it of base) counts.set(projOf(it), (counts.get(projOf(it)) || 0) + 1);
+  const row = (p, label, n) => `<button role="option" data-p="${esc(p)}" aria-selected="${p === f.project}"><b>${p === f.project ? '✓' : ''}</b><span>${esc(label)}</span><em>${n}</em></button>`;
+  f.pmenu.innerHTML = row('', 'All projects', base.length) + '<hr>' + f.projects.map(p => row(p, p, counts.get(p) || 0)).join('');
+  f.pmenu.hidden = false; f.proj.setAttribute('aria-expanded', 'true');
+  f.pmenu.querySelector('[aria-selected=true]').focus();
+}
+function closeProjects(f, refocus) {
+  if (f.pmenu.hidden) return;
+  f.pmenu.hidden = true; f.proj.setAttribute('aria-expanded', 'false');
+  if (refocus) f.proj.focus();
+}
+function projectKey(f, e) {
+  const rows = [...f.pmenu.querySelectorAll('button')], i = rows.indexOf(document.activeElement);
+  const go = n => { e.preventDefault(); rows[(n + rows.length) % rows.length].focus(); };
+  if (e.key === 'ArrowDown') go(i + 1);
+  else if (e.key === 'ArrowUp') go(i - 1);
+  else if (e.key === 'Home') go(0);
+  else if (e.key === 'End') go(rows.length - 1);
+  else if (e.key === 'Escape') { e.preventDefault(); closeProjects(f, true); }
+  else if (e.key === 'Tab') closeProjects(f);
+  else if (e.key !== 'Enter' && e.key !== ' ') return;  // Enter and Space click the row
+  e.stopPropagation();
 }
 
 function setTime(f, k) {
@@ -1437,7 +1465,7 @@ function setTab(t) {
   E.tWhiteboard.hidden = t !== 'whiteboard';
   E.vPlans.classList.toggle('off', t !== 'plans');
   E.tPlans.hidden = t !== 'plans';
-  for (const f of BARS) { f.row1.hidden = f.row2.hidden = f.tab !== t; if (f.tab === t) fadeChips(f); }
+  for (const f of BARS) { closeProjects(f); f.row1.hidden = f.row2.hidden = f.tab !== t; if (f.tab === t) fadeChips(f); }
   E.tInbox.hidden = t !== 'inbox';
   E.tFeedback.hidden = t !== 'feedback';
   history.replaceState(null, '', {agent: '#a', inbox: '#i', feedback: '#f', whiteboard: '#w', plans: '#p'}[t]);
@@ -1491,6 +1519,7 @@ function vimKey(e) {
 // Mouse users never see a selection outline on the agent grid.
 const MOTION_KEYS = new Set(['Home', 'End', 'g', 'G', '{', '}', '0', '$']);
 addEventListener('mousedown', () => document.body.classList.remove('keys'), true);
+addEventListener('mousedown', e => { for (const f of BARS) if (!f.pmenu.hidden && !f.pmenu.parentElement.contains(e.target)) closeProjects(f); }, true);
 document.addEventListener('keydown', e => {
   if (e.key.startsWith('Arrow') || MOTION_KEYS.has(e.key)) document.body.classList.add('keys');
   if (asking) {
@@ -1508,9 +1537,9 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
-  // A focused control keeps Enter and Space, and a <select> its arrows.
-  const ctl = e.target.closest && e.target.closest('button,select,a,[role=button]');
-  if (ctl && (e.key === 'Enter' || e.key === ' ' || (ctl.tagName === 'SELECT' && e.key.startsWith('Arrow')))) return;
+  // A focused control keeps Enter and Space.
+  const ctl = e.target.closest && e.target.closest('button,a,[role=button]');
+  if (ctl && (e.key === 'Enter' || e.key === ' ')) return;
   if (!E.help.hidden) { if (e.key === 'Escape' || e.key === '?') { e.preventDefault(); toggleHelp(false); } return; }
   if (e.key === '?') { e.preventDefault(); toggleHelp(true); return; }
   const key = vimKey(e);

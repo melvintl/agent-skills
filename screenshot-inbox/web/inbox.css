@@ -56,9 +56,21 @@ img{-webkit-user-drag:none;user-select:none}
 /* A status segment as well: it wraps under the search before the search gets cramped. */
 .bar2.wrap{flex-wrap:wrap;height:auto;min-height:56px;row-gap:8px}
 .bar3{display:flex;align-items:center;gap:16px;height:64px;padding:0 24px;min-width:0}
-select.ptitle{flex:none;height:42px;max-width:340px;margin-left:-10px;padding:0 32px 0 10px;border-radius:10px;font-size:21px;font-weight:700;letter-spacing:-.01em;color:var(--text);background-color:transparent;background-position:right 11px center}
-select.ptitle:hover,select.ptitle.on{color:var(--text)}
-select.ptitle:hover{background-color:var(--bg2)}
+/* The project picker: a pill like the chips beside it, with a menu of its own
+   (a <select> opens the OS menu, at its own size and colours). */
+.pick{position:relative;z-index:10;flex:none;display:flex}
+.ptitle{display:flex;align-items:center;gap:9px;height:32px;max-width:260px;padding:0 12px 0 14px;border-radius:16px;font-size:14px;font-weight:600;white-space:nowrap;background:var(--bg2);color:var(--dim);transition:background-color .12s,color .12s}
+.ptitle span{overflow:hidden;text-overflow:ellipsis}
+.ptitle::after{content:"";flex:none;width:10px;height:6px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237f848e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat}
+.ptitle:hover,.ptitle[aria-expanded=true]{background:var(--hi);color:var(--text)}
+.ptitle.on{color:var(--text)}
+.pmenu{position:absolute;top:calc(100% + 6px);left:0;min-width:220px;max-width:340px;max-height:min(420px,70vh);overflow-y:auto;padding:5px;border-radius:12px;background:var(--panel);border:1px solid var(--line2);box-shadow:var(--shadow);font-size:13px}
+.pmenu button{display:flex;align-items:center;gap:10px;width:100%;height:32px;padding:0 10px;border-radius:8px;color:var(--dim);text-align:left}
+.pmenu button:focus{outline:none;background:var(--card-hi);color:var(--text)}
+.pmenu b{flex:none;width:14px;color:var(--accent);font-weight:600}
+.pmenu span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pmenu em{font-style:normal;color:var(--ghost);font-variant-numeric:tabular-nums}
+.pmenu hr{border:0;border-top:1px solid var(--line2);margin:4px 2px}
 .vsep{flex:none;width:1px;height:26px;background:var(--line2)}
 .chips{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;padding:3px 2px;scrollbar-width:none}
 .chips.over{mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
@@ -79,7 +91,8 @@ select.ptitle:hover{background-color:var(--bg2)}
 .seg button:hover{color:var(--text)}
 .seg button[aria-selected=true]{background:var(--hi);color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 1px 2px rgba(0,0,0,.35)}
 .tabs button{height:28px;padding:0 12px;color:var(--dim)}
-.tools{display:flex;align-items:center;gap:8px;min-width:0}
+/* flex:none: a squeezed bar shrinks the spacer, never the buttons (they used to slide under the live label). */
+.tools{display:flex;flex:none;align-items:center;gap:8px}
 .search{display:flex;align-items:center;gap:7px;height:32px;width:250px;min-width:120px;flex:0 1 250px;padding:0 6px 0 10px;border-radius:9px;background:var(--raise);border:1px solid transparent;transition:border-color .12s,background-color .12s;cursor:text}
 .search:hover{background:var(--raise2)}
 .search:focus-within{border-color:var(--line2);background:var(--raise2)}
@@ -90,11 +103,6 @@ select.ptitle:hover{background-color:var(--bg2)}
 .search kbd{transition:opacity .12s}
 .search:focus-within kbd,.search.has kbd{opacity:0}
 .times button,.status button{padding:0 9px;font-variant-numeric:tabular-nums}
-select{appearance:none;-webkit-appearance:none;height:32px;max-width:190px;min-width:0;padding:0 28px 0 11px;border-radius:9px;border:1px solid transparent;color:var(--dim);font:inherit;cursor:pointer;text-overflow:ellipsis;transition:background-color .12s,color .12s;
-  background:var(--raise) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237f848e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center}
-select:hover{background-color:var(--raise2);color:var(--text)}
-select.on{color:var(--accent)}
-select option{background:var(--raise);color:var(--text)}
 .btn{height:30px;padding:0 11px;border-radius:8px;color:var(--dim);white-space:nowrap;transition:background-color .12s,color .12s}
 .btn:hover{background:var(--raise);color:var(--text)}
 .btn.danger{color:var(--danger)}
@@ -150,8 +158,11 @@ body.keys .acard.sel{box-shadow:0 0 0 2px var(--accent),inset 0 0 0 1px var(--li
 .kind.mock{color:var(--mock)}
 .kind.live{color:var(--live)}
 .adesc{flex:1;min-width:0;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.live{display:flex;align-items:center;gap:7px;margin-left:4px;color:var(--faint);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.live i{width:7px;height:7px;border-radius:50%;background:var(--live);box-shadow:0 0 0 3px rgba(152,195,121,.18)}
+/* Two lines: the state, with the age in small type under it. */
+.live{display:flex;align-items:flex-start;gap:7px;margin-left:4px;color:var(--live);font-size:12px;line-height:1.1;white-space:nowrap;font-variant-numeric:tabular-nums}
+.live i{flex:none;margin-top:3px;width:7px;height:7px;border-radius:50%;background:var(--live);box-shadow:0 0 0 3px rgba(152,195,121,.18)}
+#live-t{display:flex;flex-direction:column}
+.live .ago{margin-top:1px;color:var(--ghost);font-size:9px}
 .live.off{color:var(--danger)}
 .live.off i{background:var(--danger);box-shadow:0 0 0 3px rgba(224,108,117,.15)}
 
@@ -340,13 +351,13 @@ body:has(.viewer:not(.off)) .toast{top:18px;bottom:auto}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 @media (max-width:1100px){.times button,.status button{padding:0 7px}.search{flex-basis:180px}}
 @media (max-width:1100px){.summary{display:none}.help-card{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:1000px){.tabs .lg,.tools .lg{display:none}}
 @media (max-width:640px){
   .bar{gap:6px;padding:0 8px}
-  .tabs .lg,.tools .lg,#live-t{display:none}
+  #live-t{display:none}
   .bar2{flex-wrap:wrap;height:auto;gap:8px;padding:10px 16px 0}
   .bar2 .search{flex:1 1 100%;width:auto}
   .bar3{gap:10px;height:56px;padding:0 16px}
-  select.ptitle{font-size:18px}
   .vsep{display:none}
   .view{padding:16px 16px 40px}
   .paste{height:auto;min-height:112px;padding:16px;gap:14px}
