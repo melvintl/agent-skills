@@ -80,10 +80,15 @@ main { padding: 28px 48px 160px; max-width: 1180px; margin: 0 auto; }
 }
 
 /* ---------- top bar */
-header.top { position: sticky; top: 0; z-index: 30; height: var(--top-h); display: flex; align-items: center; gap: 6px; padding: 0 16px; background: var(--topbar-bg); backdrop-filter: saturate(1.4) blur(10px); -webkit-backdrop-filter: saturate(1.4) blur(10px); border-bottom: 1px solid var(--border); }
+/* three columns keep the zoom switch centred; the right one never shrinks below its buttons */
+header.top { position: sticky; top: 0; z-index: 30; height: var(--top-h); display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(min-content, 1fr); align-items: center; gap: 12px; padding: 0 16px; background: var(--topbar-bg); backdrop-filter: saturate(1.4) blur(10px); -webkit-backdrop-filter: saturate(1.4) blur(10px); border-bottom: 1px solid var(--border); }
+header.top .tl, header.top .tr { display: flex; align-items: center; gap: 6px; min-width: 0; }
+header.top .tr { justify-content: flex-end; }
 header.top .crumb { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; padding: 0 6px; }
 header.top .crumb span.t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 header.top .crumb code { font-size: .85em; }
+header.top a.back { color: var(--muted); text-decoration: none; white-space: nowrap; font-size: 13px; padding: 5px 8px; border-radius: 7px; }
+header.top a.back:hover { background: var(--panel-2); color: var(--text); }
 header.top .sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
 .readbar { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--accent); width: 0; transition: width .1s linear; }
 button, .btn { font: inherit; font-size: 12.5px; padding: 5px 10px; border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); border-radius: 7px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; line-height: 1.2; }
@@ -95,6 +100,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.primary:hover { filter: brightness(1.08); background: var(--accent); }
 button.search { color: var(--muted); min-width: 190px; justify-content: flex-start; }
 button.search kbd { margin-left: auto; }
+@media (max-width: 1440px) { button.search { min-width: 0; } button.search > span { display: none; } }
 
 /* ---------- sidebar */
 .side-head { display: flex; align-items: center; gap: 6px; margin: 0 0 8px 6px; }
@@ -246,6 +252,8 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 #modal .stage.drag { cursor: grabbing; }
 #modal .stage > div { transform-origin: 0 0; position: absolute; }
 #modal .bar { position: absolute; top: 12px; right: 12px; display: flex; gap: 6px; z-index: 2; }
+#modal .legend { position: absolute; top: 14px; left: 16px; z-index: 2; padding: 6px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); }
+#modal .legend:empty { display: none; }
 #modal .help { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); font-size: 12px; color: var(--muted); white-space: nowrap; }
 
 /* ---------- diagram-led overview */
@@ -274,12 +282,23 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 .st-added { background: var(--add-soft); border: 1.5px solid var(--add); } .st-changed { background: var(--mod-soft); border: 1.5px solid var(--mod); }
 .st-removed { background: var(--del-soft); border: 1.5px dashed var(--del); }
 .sw.unexplained { background: transparent; border: 2px dashed var(--del); }
+/* legend entries that filter: on by default; off shows an × and strikes the label */
+.legend .chip { position: relative; gap: 0; padding: 2px 8px 2px 6px; margin: 0 -4px; border: 1px solid transparent; border-radius: 999px; background: none; color: var(--muted); font-size: 12px; }
+.legend .chip:hover { background: var(--panel-2); border-color: var(--border); }
+.legend .chip b { margin-left: 4px; }
+.legend .chip.off, .legend .chip.off b { color: var(--faint); font-weight: 400; text-decoration: line-through; }
+.legend .chip.off .sw { position: relative; background: var(--panel); border: 1px dashed var(--border-strong); background-image: none; }
+.legend .chip.off .sw::after { content: "×"; position: absolute; inset: -1px 0 0; display: grid; place-items: center; font: 700 12px/1 var(--sans); color: var(--muted); }
+.legend .shown { margin-left: auto; color: var(--muted); white-space: nowrap; } .legend .shown b { font-weight: 600; }
+.legend button.reset { border: 0; background: none; padding: 2px 4px; color: var(--accent); font-size: 12px; }
+.legend button.reset:hover { text-decoration: underline; background: none; }
+.legend button.carry { border: 0; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11.5px; font-weight: 600; }
 
 /* node status from :::added / :::changed / :::removed in the mermaid source */
-.diagram g.node.added > :is(rect, polygon, path, circle, ellipse) { fill: var(--add-soft) !important; stroke: var(--add) !important; stroke-width: 2px !important; }
-.diagram g.node.changed > :is(rect, polygon, path, circle, ellipse) { fill: var(--mod-soft) !important; stroke: var(--mod) !important; stroke-width: 2px !important; }
-.diagram g.node.removed > :is(rect, polygon, path, circle, ellipse) { fill: var(--del-soft) !important; stroke: var(--del) !important; stroke-dasharray: 5 3; }
-.diagram g.node.removed .nodeLabel { text-decoration: line-through; opacity: .8; }
+:is(.diagram, #modal) g.node.added > :is(rect, polygon, path, circle, ellipse) { fill: var(--add-soft) !important; stroke: var(--add) !important; stroke-width: 2px !important; }
+:is(.diagram, #modal) g.node.changed > :is(rect, polygon, path, circle, ellipse) { fill: var(--mod-soft) !important; stroke: var(--mod) !important; stroke-width: 2px !important; }
+:is(.diagram, #modal) g.node.removed > :is(rect, polygon, path, circle, ellipse) { fill: var(--del-soft) !important; stroke: var(--del) !important; stroke-dasharray: 5 3; }
+:is(.diagram, #modal) g.node.removed .nodeLabel { text-decoration: line-through; opacity: .8; }
 svg .wb-node { cursor: pointer; }
 svg .wb-node > :is(rect, polygon, path.basic, circle) { stroke: var(--accent) !important; stroke-width: 2px !important; }
 svg .wb-node:hover { filter: drop-shadow(0 0 4px var(--accent)); }
@@ -424,6 +443,7 @@ button.rv-pin { margin-left: 4px; }
 .tm-file span { display: block; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tm-file small { color: var(--muted); font-variant-numeric: tabular-nums; }
 .tm-file.unexplained { outline: 2px dashed var(--del); outline-offset: -3px; }
+.tmap .empty { position: absolute; inset: 0; display: grid; place-items: center; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--faint); font-size: 12.5px; }
 .by-role .r-logic { --fc: color-mix(in srgb, var(--c0) 34%, var(--panel)); }
 .by-role .r-tests { --fc: color-mix(in srgb, var(--c1) 34%, var(--panel)); }
 .by-role .r-docs { --fc: color-mix(in srgb, var(--c4) 26%, var(--panel)); }
@@ -586,7 +606,7 @@ details.code.all .hunks { border-top: 1px solid var(--border); border-radius: 10
 <div id="pop" role="dialog" aria-label="Node detail"></div>
 <aside id="qa" aria-label="Questions to the agent"></aside>
 <aside id="rv" aria-label="Your review"></aside>
-<div id="modal"><div class="bar"><button data-z="1.25">+</button><button data-z="0.8">−</button><button data-z="0">Fit</button><button id="modal-close">Close <kbd>Esc</kbd></button></div><div class="stage"><div></div></div><div class="help">Scroll to zoom · drag to pan · click a highlighted node to jump to its code</div></div>
+<div id="modal"><div class="legend"></div><div class="bar"><button data-z="1.25">+</button><button data-z="0.8">−</button><button data-z="0">Fit</button><button id="modal-close">Close <kbd>Esc</kbd></button></div><div class="stage"><div></div></div><div class="help">Scroll to zoom · drag to pan · click a highlighted node to jump to its code</div></div>
 <script>
 const D = /*__DATA__*/null;
 const S = D.spec, H = D.hunks, M = D.meta, X = D.excerpts || {};
@@ -655,14 +675,16 @@ function linkInline(root) {
 }
 
 // ----------------------------------------------------------------- top bar
+// Served by the inbox at /wb/<repo>/<report>/; opened as a file there is no inbox to go back to.
+const inInbox = () => location.protocol.startsWith("http") && /^\/wb\/[^/]+\/[^/]+\//.test(location.pathname);
 function renderTop() {
-  $("#top").innerHTML = `
+  $("#top").innerHTML = `<div class="tl">${inInbox() ? `<a class="back" href="/#w" title="All whiteboard reports in the Screenshot Inbox">← Whiteboards</a>` : ""}
     <button class="ib" id="side-btn" title="Toggle sidebar ([)" aria-label="Toggle sidebar">${icon("side")}</button>
-    <div class="crumb" id="crumb"></div>
+    <div class="crumb" id="crumb"></div></div>
     <div class="zoom" role="radiogroup" aria-label="Zoom level">${Object.entries(ZOOM).map(([z, [name, what]], i) =>
       `<button role="radio" data-setzoom="${z}" title="${what} (${i + 1}; z toggles)"><b>${name}</b><small class="hide-sm">${
         z === "glance" ? `${D.tiers?.["30s"] ?? "?"} words` : `+${D.tiers?.deep ?? "?"} words`}</small></button>`).join("")}</div>
-    <button class="ib" data-nav="-1" title="Previous section (k)" aria-label="Previous section">${icon("up")}</button>
+    <div class="tr"><button class="ib" data-nav="-1" title="Previous section (k)" aria-label="Previous section">${icon("up")}</button>
     <button class="ib" data-nav="1" title="Next section (j)" aria-label="Next section">${icon("down")}</button>
     <span class="sep hide-sm"></span>
     <button class="search hide-sm" id="search-btn" title="Jump to… (/)">${icon("search")}<span>Jump to…</span><kbd>/</kbd></button>
@@ -672,7 +694,7 @@ function renderTop() {
     <button class="ask" data-ask="*" title="Questions to the agent (q)">${icon("chat")}<span class="hide-sm">Questions</span><span class="n"></span></button>
     <button class="ask" id="rv-btn" data-rv-open title="Your review of this change (r)">${icon("review")}<span class="hide-sm">Review</span><span class="n"></span></button>
     <button class="ib" id="theme-btn" aria-label="Theme"></button>
-    <button class="ib hide-sm" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("help")}</button>
+    <button class="ib hide-sm" id="help-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">${icon("help")}</button></div>
     <div class="readbar" id="readbar"></div>`;
   if (narrow()) $("#search-btn-sm").style.display = "";
   updateModeBtn(); updateThemeBtn(); updateZoomBtns();
@@ -1065,7 +1087,7 @@ async function qaFetch() {
   return (await r.json()).questions;
 }
 async function initQA() {
-  const m = location.protocol.startsWith("http") && location.pathname.match(/^\/wb\/([^/]+)\/([^/]+)\//);
+  const m = inInbox() && location.pathname.match(/^\/wb\/([^/]+)\/([^/]+)\//);
   if (!m) return;
   QA.report = decodeURIComponent(m[1]) + "/" + decodeURIComponent(m[2]);
   try { QA.list = await qaFetch(); } catch { return; }
@@ -1562,6 +1584,12 @@ function stepSpot(delta) {
 let mapMode = prefs.get("map") === "risk" ? "risk" : "role";
 const ROLES = { logic: "Logic", tests: "Tests", docs: "Docs", bulk: "Copied / generated", noise: "Formatting only" };
 const RISKS = { high: "High risk", medium: "Medium risk", low: "Low risk", none: "No chapter risk" };
+// Legend entries filter the map: mapOff holds what is turned off ("role:tests",
+// "risk:low", "unexplained"). Filters from both modes apply together; hidden
+// files leave the layout, so the files still shown share the whole map.
+const mapOff = new Set();  // per visit: a regenerated report may not have the same categories
+const fileKeys = f => ["role:" + f.role, "risk:" + (f.risk || "none"), ...(f.unexplained ? ["unexplained"] : [])];
+const fileShown = f => !fileKeys(f).some(k => mapOff.has(k));
 function squarify(items, x, y, w, h) {
   items = items.filter(i => i.value > 0).sort((a, b) => b.value - a.value);
   const total = items.reduce((s, i) => s + i.value, 0), out = [];
@@ -1594,10 +1622,12 @@ function drawMap() {
   const el = $("#tmap"); if (!el || !el.offsetParent) return;
   for (const b of $$("[data-map]")) b.classList.toggle("on", b.dataset.map === mapMode);
   el.className = "tmap by-" + mapMode;
-  const files = D.map.flatMap(a => a.files), total = files.reduce((s, f) => s + f.lines, 0) || 1;
+  const files = D.map.flatMap(a => a.files);
+  const areas = D.map.map(a => ({ name: a.name, files: a.files.filter(fileShown) })).filter(a => a.files.length);
+  const total = areas.reduce((s, a) => s + a.files.reduce((t, f) => t + f.lines, 0), 0) || 1;
   const size = f => Math.max(f.lines, total * 0.004);  // tiny files stay clickable
-  let html = "";
-  for (const r of squarify(D.map.map(a => ({ a, value: a.files.reduce((s, f) => s + size(f), 0) })), 0, 0, el.clientWidth, el.clientHeight)) {
+  let html = areas.length ? "" : `<div class="empty">No files match these filters</div>`;
+  for (const r of squarify(areas.map(a => ({ a, value: a.files.reduce((s, f) => s + size(f), 0) })), 0, 0, el.clientWidth, el.clientHeight)) {
     const a = r.item.a, head = r.h > 48 && r.w > 64 ? 17 : 0;
     html += `<div class="tm-area" style="left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px">${head ? `<b>${esc(a.name)}</b>` : ""}`;
     for (const c of squarify(a.files.map(f => ({ f, value: size(f) })), 1, head + 1, r.w - 4, r.h - head - 4)) {
@@ -1611,12 +1641,29 @@ function drawMap() {
   el.innerHTML = html;
   const key = mapMode === "role" ? "role" : "risk", names = mapMode === "role" ? ROLES : RISKS, sums = {};
   for (const f of files) { const k = f[key] || "none"; sums[k] = (sums[k] || 0) + f.lines; }
+  const chip = (k, sw, label, n) => { const off = mapOff.has(k);
+    return `<button class="chip${off ? " off" : ""}" data-mapf="${k}" aria-pressed="${!off}" title="${off ? "Show" : "Hide"} these files · ⌥-click to show only these"><i class="sw ${sw}"></i>${label}${n === undefined ? "" : ` <b>${n.toLocaleString()}</b>`}</button>`; };
+  const other = mapMode === "role" ? "risk" : "role", carried = [...mapOff].filter(k => k.startsWith(other + ":")).length;
+  const shown = files.filter(fileShown).reduce((s, f) => s + f.lines, 0);
   $("#tlegend").className = "legend by-" + mapMode;
   $("#tlegend").innerHTML = Object.entries(names).filter(([k]) => sums[k] !== undefined)
-    .map(([k, label]) => `<span><i class="sw ${mapMode === "role" ? "r-" : "k-"}${k}"></i>${label} <b>${sums[k].toLocaleString()}</b></span>`).join("")
-    + (D.unexplained.length ? `<span><i class="sw unexplained"></i>Unexplained</span>` : "");
+    .map(([k, label]) => chip(key + ":" + k, (mapMode === "role" ? "r-" : "k-") + k, label, sums[k])).join("")
+    + (D.unexplained.length ? chip("unexplained", "unexplained", "Unexplained") : "")
+    + (mapOff.size ? `${carried ? `<button class="carry" data-map="${other}" title="Filters set in the ${other} view still apply; click to see them">+ ${carried} ${other} filter${carried > 1 ? "s" : ""}</button>` : ""}
+      <span class="shown">showing <b>${shown.toLocaleString()}</b> of ${files.reduce((s, f) => s + f.lines, 0).toLocaleString()} lines<button class="reset" data-mapf="">Show all</button></span>` : "");
 }
 function setMapMode(m) { mapMode = m; prefs.set("map", m); drawMap(); }
+// Click turns one legend entry on or off; ⌥-click shows only that entry of its
+// kind (again to undo); an empty key turns every filter off.
+function toggleMapFilter(k, solo) {
+  if (!k) mapOff.clear();
+  else if (solo && k.includes(":")) {
+    const kind = k.split(":")[0], keys = [...new Set(D.map.flatMap(a => a.files).map(f => fileKeys(f).find(x => x.startsWith(kind + ":"))))];
+    const already = !mapOff.has(k) && keys.every(x => x === k || mapOff.has(x));
+    for (const x of keys) if (already || x === k) mapOff.delete(x); else mapOff.add(x);
+  } else if (mapOff.has(k)) mapOff.delete(k); else mapOff.add(k);
+  drawMap();
+}
 
 // modal pan/zoom
 let mz = { s: 1, x: 0, y: 0 };
@@ -1627,6 +1674,7 @@ function openModal(n) {
   const vb = svg.viewBox.baseVal, w = vb && vb.width ? vb.width : svg.getBoundingClientRect().width, hgt = vb && vb.height ? vb.height : svg.getBoundingClientRect().height;
   c.removeAttribute("style"); c.setAttribute("width", w); c.setAttribute("height", hgt); c.style.maxWidth = "none"; c.style.maxHeight = "none";
   wrap.appendChild(c); $("#modal").classList.add("open");
+  $("#modal > .legend").innerHTML = svg.closest(".diagram")?.querySelector(".status-legend")?.innerHTML || "";
   const fit = () => { const r = stage.getBoundingClientRect(); const s = Math.min((r.width - 80) / w, (r.height - 100) / hgt, 3);
     mz = { s, x: (r.width - w * s) / 2, y: (r.height - hgt * s) / 2 }; applyZ(); };
   wrap._fit = fit; fit();
@@ -1853,6 +1901,7 @@ document.addEventListener("click", e => {
   if (!t.closest("#pop")) closePop();
   const sz = t.closest("[data-setzoom]"); if (sz) { e.preventDefault(); return setZoom(sz.dataset.setzoom); }
   const pin = t.closest("[data-pin]"); if (pin) { e.preventDefault(); return goPin(pin.dataset.pin); }
+  const mf = t.closest("[data-mapf]"); if (mf) return toggleMapFilter(mf.dataset.mapf, e.altKey);
   const mp = t.closest("[data-map]"); if (mp) return setMapMode(mp.dataset.map);
   const cp = t.closest("[data-copy]"); if (cp) { e.stopPropagation(); return copy(cp.dataset.copy, cp); }
   const hk = t.closest("[data-hunk]"); if (hk && hk.dataset.hunk) { e.preventDefault(); jump(hk.dataset.hunk); return; }
