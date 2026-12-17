@@ -625,6 +625,13 @@ class ServerTest(unittest.TestCase):
         r, _ = self.request("OPTIONS", "/api/feedback", headers={**evil, "Access-Control-Request-Method": "POST"}, write=False)
         self.assertEqual(r.status, 403)
         self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+        # A name that only starts like a loopback address is another site.
+        for origin in ("http://127.evil.example", "http://127.0.0.1.evil.example", "http://localhost.evil.example"):
+            r, _ = self.request("OPTIONS", "/api/feedback", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}, write=False)
+            self.assertEqual((r.status, r.getheader("Access-Control-Allow-Origin")), (403, None), origin)
+        for origin in ("http://127.0.0.2:5173", "http://[::1]:5173"):
+            r, _ = self.request("OPTIONS", "/api/feedback", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}, write=False)
+            self.assertEqual((r.status, r.getheader("Access-Control-Allow-Origin")), (204, origin))
         # Other write paths never grant CORS, even to localhost.
         r, _ = self.request("OPTIONS", "/api/inbox", headers={"Origin": "http://localhost:5173"}, write=False)
         self.assertEqual(r.status, 403)
@@ -680,10 +687,12 @@ class ServerTest(unittest.TestCase):
     def test_rejects_cross_site_writes_bad_hosts_traversal_and_non_images(self):
         r, _ = self.request("POST", "/api/inbox", png(), {"Content-Type": "image/png"}, write=False)
         self.assertEqual(r.status, 403)
-        r, _ = self.request("GET", "/api/items", headers={"Host": "evil.example:7777"}, write=False)
-        self.assertEqual(r.status, 403)
-        r, _ = self.request("GET", "/api/items", headers={"Host": "localhost:9999"}, write=False)
-        self.assertEqual(r.status, 200)
+        for host in ("evil.example:7777", "127.evil.example:8877", "127.0.0.1.evil.example"):
+            r, _ = self.request("GET", "/api/items", headers={"Host": host}, write=False)
+            self.assertEqual(r.status, 403, host)
+        for host in ("localhost:9999", "127.0.0.2:8877", "[::1]:8877"):
+            r, _ = self.request("GET", "/api/items", headers={"Host": host}, write=False)
+            self.assertEqual(r.status, 200, host)
         r, _ = self.request("GET", "/f/../../../etc/passwd", write=False)
         self.assertEqual(r.status, 404)
         r, _ = self.request("GET", "/f/%2e%2e/%2e%2e/etc/hosts", write=False)

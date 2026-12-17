@@ -52,6 +52,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -272,6 +273,17 @@ def clamp(value, depth: int = 0):
     return None
 
 
+def loopback_host(host: str) -> bool:
+    """True for localhost and loopback addresses. A name is never matched by
+    its prefix: anyone can register 127.evil.example."""
+    if host in LOOPBACK:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def loopback_origin(origin: str) -> bool:
     """True for http(s)://localhost:PORT, 127.x.x.x or [::1]: a page on this
     machine, or forwarded to it over SSH."""
@@ -280,7 +292,7 @@ def loopback_origin(origin: str) -> bool:
         host = u.hostname or ""
     except ValueError:
         return False
-    return u.scheme in ("http", "https") and (host in LOOPBACK or host.startswith("127."))
+    return u.scheme in ("http", "https") and loopback_host(host)
 
 
 def source_text(source) -> str:
@@ -1278,7 +1290,7 @@ def make_handler(store: Store, bind_host: str, port: int, deliver=None):
                 return True
             host = self.headers.get("Host", "")
             name = host[1 : host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
-            return name in LOOPBACK or name.startswith("127.")
+            return loopback_host(name)
 
         def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None):
             if (
