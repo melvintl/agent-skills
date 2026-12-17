@@ -277,7 +277,9 @@ def plan_spec(text: str) -> tuple[dict | None, list[str]]:
         return None, []
     try:
         spec = json.loads(src)
-    except ValueError as e:
+        # Python also reads NaN, 1e999 and lone surrogates, which no response can carry.
+        json.dumps(spec, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, RecursionError) as e:
         return None, [f"The whiteboard block is not valid JSON ({e}); the plan shows as text only."]
     if not isinstance(spec, dict):
         return None, ["The whiteboard block must be a JSON object; the plan shows as text only."]

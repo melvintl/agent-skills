@@ -703,6 +703,22 @@ class ServerTest(unittest.TestCase):
         r, _ = self.request("POST", "/api/thumb/0123456789ab", png())
         self.assertEqual(r.status, 404)
 
+    def test_every_spelling_of_a_loopback_bind_address_checks_the_host(self):
+        for bind in ("127.0.0.1", "127.1", "::1", "0:0:0:0:0:0:0:1"):
+            # Only the spelling matters here, so the test needs no IPv6.
+            server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, bind, 0))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for host, status in (("evil.example", 403), ("127.evil.example:8877", 403), ("localhost:8877", 200), ("[::1]:8877", 200), ("[0:0:0:0:0:0:0:1]:8877", 200)):
+                    with self.subTest(bind=bind, host=host):
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                        conn.request("GET", "/api/items", headers={"Host": host})
+                        self.assertEqual(conn.getresponse().status, status)
+                        conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 class DeliverTest(unittest.TestCase):
     """Handing a batch to the agent in its checkout through workmux."""

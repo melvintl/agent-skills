@@ -1269,7 +1269,8 @@ class Server(ThreadingHTTPServer):
 def make_handler(store: Store, bind_host: str, port: int, deliver=None):
     """deliver(item) hands a new feedback batch to its agent (see
     deliver_feedback); None leaves it to the user to paste the prompt."""
-    check_host = bind_host in LOOPBACK or bind_host.startswith("127.")
+    # The bind address is the operator's own, so short forms such as 127.1 count too.
+    check_host = loopback_host(bind_host) or bind_host.startswith("127.")
     hostname = socket.gethostname()
 
     class Handler(BaseHTTPRequestHandler):
