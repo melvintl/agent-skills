@@ -93,6 +93,15 @@ run_check "screenshot-inbox tests" python3 -B -m unittest discover -s screenshot
 if command -v node >/dev/null 2>&1; then
   run_check "node --check annotate.js" node --check screenshot-inbox/annotate/annotate.js
   run_check "inbox-annotate tests" node --test screenshot-inbox/annotate/test_vite.mjs
+  # The overlay's browser tests need Playwright and its Chromium (see
+  # screenshot-inbox/README.md). Once Playwright is installed, or when CI
+  # asks for them, a missing browser fails instead of skipping.
+  if [[ -d screenshot-inbox/annotate/node_modules/playwright || "${INBOX_BROWSER_TESTS:-}" == require ]]; then
+    run_check "inbox-annotate browser tests" env INBOX_BROWSER_TESTS=require \
+      node --test screenshot-inbox/annotate/test_browser_*.mjs
+  else
+    warn "Playwright not installed; skipping the overlay browser tests (cd screenshot-inbox/annotate && npm ci && npx playwright install chromium)"
+  fi
 else
   warn "node not found; skipping the inbox-annotate tests"
 fi

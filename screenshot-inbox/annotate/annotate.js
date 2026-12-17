@@ -123,6 +123,9 @@
   --bg:#21252b;--bg2:#2c313a;--line:#3b4048;--text:#dcdfe4;--dim:#abb2bf;--faint:#7f848e;--accent:#61afef;
   --ink:#e5484d;--done:#3fa35a;--question:#d69a00;--shadow:0 10px 30px rgba(0,0,0,.35);
   font:13px/1.4 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--text)}
+/* Inside a modal the host is a popover (see followModal): undo the browser's
+   popover box so it still covers the viewport edge to edge. */
+:host([popover]){margin:0;padding:0;border:0;width:auto;height:auto;max-width:none;max-height:none;overflow:visible;background:transparent;inset:0}
 @media (prefers-color-scheme:light){:host{--bg:#fff;--bg2:#f1f3f6;--line:#d0d4db;--text:#24292f;--dim:#454b57;--faint:#6b717c;--accent:#2563c9;--shadow:0 10px 30px rgba(20,30,50,.2)}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -879,15 +882,90 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       E.toast.hidden = true;
       clearInterval(setOpen.timer);
       stopStream();
+      removals.disconnect();
+      trap = null;
+      followModal();
       return;
     }
     if (!S.tool) setTool('inspect');
+    followModal();
+    removals.observe(document.documentElement, {subtree: true, childList: true});
     render();
     loadReplies();
     // Elements move without scroll events too: layout changes, HMR.
     clearInterval(setOpen.timer);
-    setOpen.timer = setInterval(() => { if (pathSeen !== location.pathname) onNavigate(); render(); }, 400);
+    setOpen.timer = setInterval(() => { if (pathSeen !== location.pathname) onNavigate(); followModal(); render(); }, 400);
   }
+
+  /* ------------------------------------------------------------ modals */
+
+  // A native modal <dialog> makes the rest of the page inert, the overlay
+  // included, and a focus trap treats a click or focus outside its container
+  // as leaving it (and often closes). So while the toolbar is open, the host
+  // lives inside the active modal, shown as a manual popover: that puts it in
+  // the top layer, above the dialog and free of its transform and overflow.
+  // With the toolbar closed it goes back to <html> and the app's modals are
+  // left alone. Browsers without :modal or popovers get less (see README).
+
+  const modals = [];      // native modal dialogs, in the order they opened
+  let trap = null;        // the aria-modal container that held the app's focus
+  const CAN_POPOVER = typeof host.showPopover === 'function';
+
+  function isModal(d) {
+    try { return d.isConnected && d.matches(':modal'); } catch { return false; }
+  }
+  function popoverOpen() {
+    try { return host.matches(':popover-open'); } catch { return false; }
+  }
+  // Drop dialogs that are no longer modal (closed, hidden or removed); add
+  // any we missed in DOM order, which is all a page that opened them before
+  // this script ran can tell us.
+  function trackModals(opened = []) {
+    for (let i = modals.length - 1; i >= 0; i--) if (!isModal(modals[i])) modals.splice(i, 1);
+    for (const d of opened) if (isModal(d) && !modals.includes(d)) modals.push(d);
+    for (const d of document.querySelectorAll('dialog')) if (isModal(d) && !modals.includes(d)) modals.push(d);
+  }
+  // The modal the user can work in: the dialog opened last, or inside it a
+  // focus trap (an open aria-modal element) that holds the app's focus.
+  function activeModal() {
+    trackModals();
+    const top = modals[modals.length - 1] || null;
+    if (trap && !(trap.isConnected && trap.getAttribute('aria-modal') === 'true' && trap.getClientRects().length && (!top || top.contains(trap)))) trap = null;
+    if (!trap) {
+      const a = document.activeElement;
+      const t = a && a !== host && a !== document.body && a.closest && a.closest('[aria-modal="true"]');
+      if (t && t !== top && (!top || top.contains(t))) trap = t;
+    }
+    return trap || top;
+  }
+
+  function followModal() {
+    const modal = S.open ? activeModal() : null;
+    const parent = modal || document.documentElement;
+    if (host.parentNode === parent && (!modal || !CAN_POPOVER || popoverOpen())) return;
+    // Moving the host blurs whatever has focus in it: put focus back after.
+    const focused = root.activeElement;
+    const range = focused && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+    if (popoverOpen()) host.hidePopover();
+    parent.append(host);
+    if (modal && CAN_POPOVER) {
+      host.popover = 'manual';
+      try { host.showPopover(); } catch {}
+    } else host.removeAttribute('popover');
+    if (focused && focused.isConnected) {
+      focused.focus({preventScroll: true});
+      if (range) try { focused.setSelectionRange(...range); } catch {}
+    }
+    if (S.open) render();
+  }
+
+  // Which dialogs open, and in what order, whether the toolbar is open or not.
+  new MutationObserver(records => {
+    trackModals(records.map(r => r.target).filter(t => t.localName === 'dialog'));
+    if (S.open || !host.isConnected) followModal();
+  }).observe(document.documentElement, {subtree: true, attributes: true, attributeFilter: ['open', 'aria-modal', 'hidden']});
+  // Removed modals (with the host inside), only while the toolbar is open.
+  const removals = new MutationObserver(() => { if (S.open || !host.isConnected) followModal(); });
 
   function render() {
     if (!S.open) return;

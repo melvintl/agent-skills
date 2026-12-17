@@ -10,8 +10,18 @@
   "bin": {
     "vite-annotate": "./vite-annotate.mjs"
   },
-  "files": ["vite.mjs", "vite-annotate.mjs"],
+  "files": [
+    "vite.mjs",
+    "vite-annotate.mjs"
+  ],
   "engines": {
     "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test_vite.mjs",
+    "test:browser": "node --test test_browser_*.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2"
   }
 }

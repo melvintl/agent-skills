@@ -24,7 +24,8 @@ Python 3.10+, standard library only. `screenshot_inbox.py` is the command and
 the server, with plans in `inboxapp/plans.py` and shared helpers in
 `inboxapp/util.py`. The pages are plain HTML, CSS and JS in `web/`, read on
 every request, so an edit shows on reload. The overlay and Vite plugin in
-`annotate/` have no dependencies.
+`annotate/` have no runtime dependencies; only their browser tests use
+Playwright (see [Tests](#tests)).
 
 ## Run
 
@@ -146,6 +147,27 @@ source maps. Tested with React 18 + Vite 5 and React 19 + Vite 8.
 refused, it renders the DOM with modern-screenshot from jsDelivr, else
 html2canvas (which can't draw `oklch()` colours); the batch says which.
 
+**Modals.** While the toolbar is open, the overlay moves into the modal you
+are working in, so you can pin, type and send there: the native `<dialog>`
+opened last with `showModal()`, or an element with `aria-modal="true"` that
+holds the page's focus (a focus trap). It shows itself there as a popover, in
+the browser's top layer, so the modal's transform or overflow does not move or
+clip it, and goes back to the page when the modal closes or you close the
+toolbar. With the toolbar closed, modals behave exactly as without the overlay;
+the corner button can't be clicked while a native modal is open, but `Alt+A`
+works. Limits:
+
+- Needs `:modal` (Chrome 105, Safari 15.6, Firefox 103) to find native modals,
+  and the Popover API (Chrome 114, Safari 17, Firefox 125) to escape them.
+  Without popovers the overlay still moves into the modal, but the modal's
+  transform or overflow can offset or clip it.
+- Dialogs already open when the overlay loads are ranked in page order; ones
+  opened later, in the order they open.
+- Tested with native dialogs and a hand-written focus trap, not with specific
+  dialog libraries. A trap that decides "outside" without looking through
+  shadow roots (`composedPath()`, or the retargeted `event.target`) still
+  closes when you click the overlay.
+
 ## Security
 
 - Only `POST /api/feedback`, `POST /api/feedback/answer` (for batches the same
@@ -190,3 +212,22 @@ from a new commit.
 python3 -m unittest discover -s screenshot-inbox -p 'test_*.py'
 node --test screenshot-inbox/annotate/test_vite.mjs
 ```
+
+The overlay's browser tests drive the real `annotate.js` in Chromium through
+[Playwright](https://playwright.dev), a dev dependency of the `annotate`
+package only:
+
+```sh
+cd screenshot-inbox/annotate
+npm ci                            # once
+npx playwright install chromium   # once, about 100 MB
+npm run test:browser              # node --test test_browser_*.mjs
+```
+
+Each test file starts its own inbox on a free loopback port, with a temporary
+data directory and `--no-deliver` (workmux is never called), serves the pages
+in `annotate/fixtures/` from a second loopback port so requests are really
+cross-origin, blocks every other host, and sets the screenshot option to
+none. Without Playwright or its Chromium the tests skip and say why;
+`INBOX_BROWSER_TESTS=require` turns that into a failure. `make check` runs
+them whenever Playwright is installed, and CI installs it.
