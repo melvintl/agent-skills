@@ -31,7 +31,7 @@ async function copyText(text) {
 // indent), task boxes, fenced code, quotes, rules, pipe tables, and inline
 // code, bold, italic, strike and http(s) links. Everything is escaped first.
 function inline(t) {
-  return t.split(/(`[^`]+`)/).map((part, i) => {
+  return String(t ?? '').split(/(`[^`]+`)/).map((part, i) => {
     if (i % 2) return '<code>' + esc(part.slice(1, -1)) + '</code>';
     return esc(part)
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, txt, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${txt}</a>`)
