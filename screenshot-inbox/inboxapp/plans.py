@@ -215,6 +215,60 @@ def open_questions(body: str) -> list[str]:
     return out
 
 
+# The fields of a plan spec that hold a list or an object, per part of it.
+# Any other field is a single value.
+SPEC_SHAPES = {
+    "spec": {"architecture": dict, "steps": list, "files": list},
+    "architecture": {"before": dict, "after": dict},
+    "diagram": {"notes": dict, "code": dict, "pins": list},
+    "step": {"diagram": dict, "touches": list, "pins": list},
+    "pin": {"options": list},
+    "file": {"symbols": dict},
+}
+
+
+def _well_shaped(spec: dict, warnings: list[str]) -> dict:
+    """The spec without the fields that have the wrong type, each named in a
+    warning, so that nothing reading a spec has to check types again."""
+    def clean(where: str, part: str, obj: dict) -> dict:
+        out = {}
+        for k, v in obj.items():
+            want = SPEC_SHAPES[part].get(k)
+            if v is not None and (not isinstance(v, want) if want else isinstance(v, (list, dict))):
+                kind = {list: "a list", dict: "an object"}.get(want, "a single value")
+                warnings.append(f"{where}: {k} must be {kind}; it is ignored")
+            else:
+                out[k] = v
+        return out
+
+    def items(where: str, part: str, values) -> list:
+        return [clean(f"{where} {i}", part, v) if isinstance(v, dict) else v for i, v in enumerate(values, 1)]
+
+    def diagram(where: str, d: dict) -> dict:
+        d = clean(where, "diagram", d)
+        if d.get("pins"):
+            d["pins"] = items(f"{where} pin", "pin", d["pins"])
+        return d
+
+    spec = clean("The whiteboard block", "spec", spec)
+    if spec.get("architecture"):
+        arch = spec["architecture"] = clean("architecture", "architecture", spec["architecture"])
+        for key in ("before", "after"):
+            if arch.get(key):
+                arch[key] = diagram(key, arch[key])
+    if spec.get("files"):
+        spec["files"] = items("file", "file", spec["files"])
+    if spec.get("steps"):
+        spec["steps"] = items("step", "step", spec["steps"])
+        for i, step in enumerate(spec["steps"], 1):
+            if isinstance(step, dict):
+                if step.get("diagram"):
+                    step["diagram"] = diagram(f"step {i} diagram", step["diagram"])
+                if step.get("pins"):
+                    step["pins"] = items(f"step {i} pin", "pin", step["pins"])
+    return spec
+
+
 def plan_spec(text: str) -> tuple[dict | None, list[str]]:
     """The plan's whiteboard block parsed, and what is wrong with it. Checks
     nothing outside the text, so the page can run it on every read."""
@@ -227,10 +281,11 @@ def plan_spec(text: str) -> tuple[dict | None, list[str]]:
         return None, [f"The whiteboard block is not valid JSON ({e}); the plan shows as text only."]
     if not isinstance(spec, dict):
         return None, ["The whiteboard block must be a JSON object; the plan shows as text only."]
-    arch = spec.get("architecture")
-    if not (isinstance(arch, dict) and isinstance(arch.get("after"), dict) and str(arch["after"].get("mermaid") or "").strip()):
-        return None, ["The whiteboard block has no architecture.after diagram; the plan shows as text only."]
     warnings: list[str] = []
+    spec = _well_shaped(spec, warnings)
+    after = (spec.get("architecture") or {}).get("after") or {}
+    if not str(after.get("mermaid") or "").strip():
+        return None, ["The whiteboard block has no architecture.after diagram; the plan shows as text only.", *warnings][:MAX_SPEC_WARNINGS]
     if len(SPEC_FENCE.findall(text)) > 1:
         warnings.append("The plan has more than one whiteboard block; only the last one is drawn.")
     questions = open_questions(body)
@@ -494,6 +549,7 @@ class Plans:
         self.dir = root / "plans"
         self.archive = root / "archive"
         self._cache: dict[Path, tuple[int, dict]] = {}
+        self._skipped: dict[Path, int] = {}  # plans that summaries() could not list, by mtime
 
     def names(self) -> list[str]:
         try:
@@ -722,7 +778,15 @@ class Plans:
     def summaries(self):
         """(folder, mtime, summary) per plan, for the snapshot."""
         for folder, plan in self._plans():
-            yield folder, self._cache[folder][0], self.summary(folder, plan)
+            mtime = self._cache[folder][0]
+            try:
+                item = self.summary(folder, plan)
+            except Exception as e:  # one bad plan must not take the whole inbox down
+                if self._skipped.get(folder) != mtime:  # say so once, not on every poll
+                    self._skipped[folder] = mtime
+                    print(f"  {folder.name} is not listed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                continue
+            yield folder, mtime, item
 
     def full(self, folder: Path) -> dict:
         """The plan with every version's text, for the review page."""
@@ -976,7 +1040,7 @@ def cmd_plan(args) -> None:
     here = checkout_of(Path.cwd())
     if args.target == "list":
         plans = Plans(data_dir())
-        items = sorted((plans.summary(f, p) for f, p in plans._plans()), key=lambda i: i["t"], reverse=True)
+        items = sorted((i for _, _, i in plans.summaries()), key=lambda i: i["t"], reverse=True)
         for i in items:
             i["here"] = i["toplevel"] == str(here)
         total = len(items)

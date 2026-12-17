@@ -591,6 +591,42 @@ class PlanServerTest(unittest.TestCase):
         r, _ = self.request("GET", "/plan/")
         self.assertEqual((r.status, r.getheader("Location")), (302, "/#p"))
 
+    def test_a_block_with_wrong_types_still_publishes_and_lists(self):
+        def after(**over):
+            return {"architecture": {"after": {"mermaid": 'flowchart TD\n A["Aa"]', **over}}}
+
+        def pin(**over):
+            return after(pins=[{"id": "a", "node": "Aa", "kind": "question", "label": "x", **over}])
+
+        cases = {
+            "steps": {**after(), "steps": 5}, "files": {**after(), "files": True}, "goal": {**after(), "goal": ["x"]},
+            "pins": after(pins=True), "notes": after(notes=["x"]), "code": after(code="a.py"),
+            "level": pin(kind="risk", level=["high"]), "id": pin(id=["a"]), "options": pin(options=3),
+            "touches": {**after(), "steps": [{"id": "s", "touches": 1}]},
+            "diagram": {**after(), "steps": [{"id": "s", "diagram": [1]}]},
+            "symbols": {**after(), "files": [{"path": "a.py", "symbols": 1}]},
+            "architecture": {"architecture": []}, "mermaid": {"architecture": {"after": {"mermaid": ["x"]}}},
+        }
+        for field, spec in cases.items():
+            with self.subTest(field):
+                folder, plan = self.store.plans.publish(with_block(spec), {"kind": "message", "path": "", "name": "m"}, self.ctx)
+                self.assertTrue(any(f"{field} must be" in w for w in si.plan_spec(with_block(spec))[1]))
+                for path in ("/", "/api/items", f"/plan/{plan['label']}"):
+                    self.assertEqual(self.request("GET", path)[0].status, 200, path)
+
+    def test_a_plan_that_cannot_be_summarised_leaves_the_rest_listed(self):
+        folder, plan = self.store.plans.publish("# Broken", {"kind": "message", "path": "", "name": "m"}, self.ctx)
+        data = json.loads((folder / "plan.json").read_text())
+        data["updated_at"] = data["created_at"] = "not a date"
+        (folder / "plan.json").write_text(json.dumps(data))
+        with unittest.mock.patch("sys.stderr") as err:
+            for _ in range(2):
+                r, body = self.request("GET", "/api/items")
+                self.assertEqual(r.status, 200)
+                self.assertEqual([p["label"] for p in json.loads(body)["plans"]], ["P1"])
+        said = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertEqual(said.count("P2 is not listed"), 1)
+
     def test_request_changes_then_approve_reach_the_agent(self):
         r, out = self.decide({"v": 1, "decision": "changes", "notes": [{"kind": "comment", "quote": "Delete the report folder", "text": "Archive it."}]})
         self.assertEqual(r.status, 200, out)
