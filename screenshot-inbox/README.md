@@ -147,6 +147,18 @@ source maps. Tested with React 18 + Vite 5 and React 19 + Vite 8.
 refused, it renders the DOM with modern-screenshot from jsDelivr, else
 html2canvas (which can't draw `oklch()` colours); the batch says which.
 
+**Pages.** One batch can hold pins and drawings from several pages of the
+app. Each remembers its page: the URL's path, plus the hash when a hash router
+owns it (`#/inbox`, `#!/inbox`). Ordinary anchors (`#section`) and the query
+string don't make another page. Pins show only on their page, replies come
+back on the page each pin was made on, and the batch tells the agent which
+pins come from another page. The screenshot shows only the page you pressed
+Send on. The unsent draft is kept per tab and per app (its Vite root) until
+Send, so a reload or another page keeps it. A draft left by an older overlay
+is moved over if the tab reloads on the page it started on; a reply from an
+older batch shows on its pin's own URL when the pin recorded one, else on the
+batch's page.
+
 **Modals.** While the toolbar is open, the overlay moves into the modal you
 are working in, so you can pin, type and send there: the native `<dialog>`
 opened last with `showModal()`, or an element with `aria-modal="true"` that

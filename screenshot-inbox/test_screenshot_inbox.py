@@ -370,6 +370,84 @@ class FeedbackStoreTest(unittest.TestCase):
         self.assertNotIn("Heads up", md)
 
 
+class RouteTest(unittest.TestCase):
+    """Pins and drawings keep the page (route) they were made on."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = si.Store(Path(tmp.name))
+
+    def test_route_of_matches_the_overlay(self):
+        cases = {
+            "http://localhost:5173/settings/billing": "/settings/billing",
+            "http://localhost:5173/settings/billing?tab=2#plans": "/settings/billing",
+            "http://localhost:5173/#/inbox": "/#/inbox",
+            "http://localhost:5173/app#!/inbox?x=1": "/app#!/inbox",
+            "http://localhost:5173": "/",
+            "javascript:alert(1)": "",
+            "not a url": "",
+            "": "",
+        }
+        for url, want in cases.items():
+            self.assertEqual(si.route_of(url), want, url)
+
+    def test_item_route_prefers_its_own_then_legacy_url_then_the_batch(self):
+        page = "http://localhost:5173/#/b"
+        self.assertEqual(si.item_route({"route": "/#/a"}, page), "/#/a")
+        self.assertEqual(si.item_route({"url": "http://localhost:5173/#/a"}, page), "/#/a")
+        self.assertEqual(si.item_route({}, page), "/#/b")
+        # Malformed or foreign metadata is not a place to show a reply.
+        self.assertEqual(si.item_route({"route": 42, "url": "javascript:x"}, page), "/#/b")
+        self.assertEqual(si.item_route({"route": "#/a"}, page), "/#/b")
+        self.assertEqual(si.item_route({"url": "http://evil.example/#/a"}, page), "/#/b")
+        # A drawing from before routes has none.
+        self.assertIsNone(si.item_route({}, page, legacy_url=False))
+        self.assertEqual(si.item_route({"route": "/#/a"}, page, legacy_url=False), "/#/a")
+
+    def multi_page(self, **kw):
+        pins = batch()["pins"]
+        return batch(
+            url="http://localhost:5173/#/b",
+            pins=[{**pins[0], "route": "/#/a", "url": "http://localhost:5173/#/a"}, {**pins[1], "route": "/#/b"}],
+            shapes=[
+                {"type": "box", "x": 1, "y": 1, "width": 9, "height": 9, "pin": None, "route": "/#/a"},
+                {"type": "box", "x": 2, "y": 2, "width": 9, "height": 9, "pin": None, "route": "/#/b"},
+            ],
+            **kw,
+        )
+
+    def test_summary_and_markdown_keep_each_page(self):
+        self.store.add_feedback(self.multi_page())
+        item = self.store.snapshot()[0]["feedback"][0]
+        self.assertEqual([p["route"] for p in item["pins"]], ["/#/a", "/#/b"])
+        folder = self.store.feedback / "F1"
+        md = si.feedback_markdown(folder, *self.store.read_feedback(folder))
+        self.assertIn("- Pages: pin 1 was made on another page than `/#/b`, where Send was pressed; the screenshot shows only `/#/b`", md)
+        self.assertIn("> Less padding here\n\n- Page: `/#/a` (not the page in the screenshot)", md)
+        self.assertNotIn("> Primary button\n\n- Page:", md)
+        self.assertIn("- a box 9×9 at (1, 1) (on `/#/a`, not the page in the screenshot)", md)
+        self.assertIn("- a box 9×9 at (2, 2)\n", md)
+
+    def test_older_batches_read_as_before(self):
+        # From before routes: pins without route, the second with a URL of
+        # another page, and drawings with no page at all.
+        old = batch()
+        old["pins"][1]["url"] = "http://localhost:5173/settings/team"
+        self.store.add_feedback(old)
+        self.store.add_feedback(batch())
+        a, b = sorted(self.store.snapshot()[0]["feedback"], key=lambda i: i["n"])
+        self.assertEqual([p["route"] for p in a["pins"]], ["/settings/billing", "/settings/team"])
+        self.assertEqual([p["route"] for p in b["pins"]], ["/settings/billing", "/settings/billing"])
+        md = si.feedback_markdown(self.store.feedback / "F1", *self.store.read_feedback(self.store.feedback / "F1"))
+        self.assertIn("- Page: `/settings/team`", md)
+        self.assertIn("(the page it was drawn on was not recorded)", md)
+        md = si.feedback_markdown(self.store.feedback / "F2", *self.store.read_feedback(self.store.feedback / "F2"))
+        self.assertNotIn("Page: `", md)
+        self.assertNotIn("Pages:", md)
+        self.assertNotIn("not recorded", md)
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -592,6 +670,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "http://localhost:5173")
         pins = json.loads(data)["batches"][0]["pins"]
         self.assertEqual((pins[0]["status"], pins[0]["reply"]), ("done", "fixed"))
+        self.assertEqual(pins[0]["route"], "/settings/billing")
         r, data = self.request("GET", "/api/feedback/status", headers={"Origin": "http://localhost:3000"}, write=False)
         self.assertEqual(json.loads(data)["batches"], [])
 

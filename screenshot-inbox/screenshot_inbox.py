@@ -296,6 +296,47 @@ def source_text(source) -> str:
     return out
 
 
+def route_of(url: str) -> str:
+    """The page an overlay pin or drawing belongs to, as annotate.js's
+    routeOf() computes it: the URL's path, plus its hash when a hash router
+    owns it ("#/..." or "#!/..."), without any query. "" when the URL is not
+    an http(s) URL."""
+    try:
+        u = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return ""
+    route = u.path or "/"
+    if u.fragment.startswith(("/", "!/")):
+        route += "#" + u.fragment.split("?", 1)[0]
+    return route
+
+
+def _origin(url: str) -> str:
+    try:
+        u = urlsplit(str(url or ""))
+        return f"{u.scheme}://{u.netloc}".lower() if u.scheme in ("http", "https") and u.netloc else ""
+    except ValueError:
+        return ""
+
+
+def item_route(item: dict, batch_url: str, *, legacy_url: bool = True) -> str | None:
+    """The route of a pin or drawing in a batch. Its own `route` when it has
+    one; for older batches, a pin's own `url` (only if it is on the batch's
+    origin), else the batch URL. A drawing from before routes were recorded
+    has none: None, not a guess (legacy_url=False)."""
+    route = item.get("route")
+    if isinstance(route, str) and route.startswith("/") and route.isprintable():
+        return route
+    if not legacy_url:
+        return None
+    url = item.get("url")
+    if isinstance(url, str) and url and _origin(url) == _origin(batch_url) and route_of(url):
+        return route_of(url)
+    return route_of(batch_url) or None
+
+
 def pin_number(pin: dict, index: int) -> int:
     n = pin.get("n")
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else index + 1
@@ -1008,6 +1049,7 @@ class Store:
     def _feedback_summary(self, folder: Path, meta: dict, status: dict) -> dict:
         """What the web page and the overlay need: no HTML or styles."""
         states = status.get("pins", {}) if isinstance(status.get("pins"), dict) else {}
+        batch_url = str(meta.get("url") or "")
         pins = []
         for i, pin in enumerate(meta.get("pins") or []):
             if not isinstance(pin, dict):
@@ -1021,6 +1063,8 @@ class Store:
                 "selector": str(pin.get("selector") or ""),
                 "point": pin.get("point") if isinstance(pin.get("point"), dict) else None,
                 "rect": pin.get("rect") if isinstance(pin.get("rect"), dict) else None,
+                # The page the pin was made on, so its reply shows there.
+                "route": item_route(pin, batch_url) or "",
                 "status": st.get("status") if st.get("status") in PIN_STATUSES else "open",
                 "reply": str(st.get("reply") or ""),
                 "thread": pin_thread(st),
@@ -1973,11 +2017,21 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
     else:
         why = f": {capture['error']}" if capture.get("error") else ""
         out.append(f"- Screenshot: none{why}")
-    if meta.get("note"):
-        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
-
     shapes = [s for s in meta.get("shapes") or [] if isinstance(s, dict)]
     pins = [p for p in meta.get("pins") or [] if isinstance(p, dict)]
+    # Pins and drawings can come from several pages of the app; the screenshot
+    # shows only the page Send was pressed on.
+    batch_route = route_of(url)
+    pin_routes = [item_route(p, url) for p in pins]
+    elsewhere = [pin_number(p, i) for i, p in enumerate(pins) if pin_routes[i] and batch_route and pin_routes[i] != batch_route]
+    if elsewhere:
+        nums = ", ".join(map(str, elsewhere))
+        out.append(
+            f"- Pages: pin{'s' if len(elsewhere) > 1 else ''} {nums} {'were' if len(elsewhere) > 1 else 'was'} made on another page "
+            f"than `{batch_route}`, where Send was pressed; the screenshot shows only `{batch_route}`"
+        )
+    if meta.get("note"):
+        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
     open_pins = 0
     for i, pin in enumerate(pins):
         n = pin_number(pin, i)
@@ -1985,6 +2039,8 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
         state = st.get("status") if st.get("status") in PIN_STATUSES else "open"
         open_pins += state != "done"
         out += ["", f"## Pin {n} · {state}", "", *_quote(str(pin.get("note") or "")), ""]
+        if n in elsewhere:
+            out.append(f"- Page: `{pin_routes[i]}` (not the page in the screenshot)")
         thread = pin_thread(st)
         if len(thread) == 1 and thread[0]["from"] == "agent":
             out.append(f"- Your reply: {thread[0]['text']}")
@@ -2034,6 +2090,11 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
                 if src:
                     bits.append(f"source `{src}`")
                 line += ", over " + ", ".join(b for b in bits if b)
+            route = item_route(s, url, legacy_url=False)
+            if route and batch_route and route != batch_route:
+                line += f" (on `{route}`, not the page in the screenshot)"
+            elif not route and elsewhere:
+                line += " (the page it was drawn on was not recorded)"
             out.append(line)
 
     out += ["", "---", ""]

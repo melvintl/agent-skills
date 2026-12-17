@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Routes fixture</title>
+<script>
+  // ?root= stands for another app served on the same port.
+  window.__INBOX_ANNOTATE__ = {root: new URLSearchParams(location.search).get('root') || '__ROOT__', attr: 'data-src', project: 'fixture', worktree: 'main'};
+</script>
+<style>
+  body { font: 16px/1.4 sans-serif; margin: 24px; }
+  #item { margin: 40px 0; padding: 12px 24px; font: inherit; }
+  #spacer { height: 1600px; }
+</style>
+</head>
+<body>
+<h1 id="title" data-src="src/Router.tsx:3:3">Route</h1>
+<!-- The same element on every route: its selector is reused. -->
+<button id="item" data-src="src/Item.tsx:7:5">Item</button>
+<p id="note">Routes: <a href="#/a">#/a</a> <a href="#/b">#/b</a> <a href="#!/c">#!/c</a> <a href="#section">#section</a></p>
+<div id="spacer"></div>
+<h2 id="section">Section</h2>
+<script>
+  const show = () => { document.getElementById('title').textContent = 'Route ' + location.pathname + location.hash; };
+  addEventListener('hashchange', show);
+  addEventListener('popstate', show);
+  window.go = path => { history.pushState(null, '', path); show(); };
+  show();
+</script>
+<script src="__INBOX__/annotate.js" defer></script>
+</body>
+</html>

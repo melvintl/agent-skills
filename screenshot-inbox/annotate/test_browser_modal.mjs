@@ -15,20 +15,7 @@ after(async () => { if (rig) await rig.stop(); });
 
 const NOTE = 'Pad it 12px, not 8: "tight", isn\'t it?';
 
-// With Inspect on, pin the element and write NOTE in its editor.
-async function pinAndWrite(page, selector, note = NOTE) {
-  const before = (await overlay.pins(page)).length;
-  await overlay.clickAt(page, selector);
-  await page.waitForFunction(n => window.__inboxAnnotate.state.pins.length === n + 1, before, { timeout: 2000 });
-  // The editor focuses its box right after it opens.
-  await page.waitForFunction(() => document.querySelector('inbox-annotate').shadowRoot.activeElement?.localName === 'textarea', null, { timeout: 1000 }).catch(() => {});
-  assert.equal(await overlay.focused(page), 'textarea', 'the note box has focus');
-  await page.keyboard.type(note);
-  assert.equal(await overlay.focused(page), 'textarea', 'focus stayed in the note box while typing');
-  await page.keyboard.press('Enter');
-  const pins = await overlay.pins(page);
-  return pins[pins.length - 1];
-}
+const pinAndWrite = (page, selector, note = NOTE) => overlay.pinAndWrite(page, selector, note);
 
 test('control: with no modal, pin, type and send', opts, async () => {
   const page = await rig.page('modal.html');

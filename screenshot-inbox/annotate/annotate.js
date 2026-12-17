@@ -35,7 +35,11 @@
     html2canvas: 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js',
   };
   const CAPTURES = [['auto', 'Auto: tab capture, else page render'], ['tab', 'Tab capture only'], ['dom', 'Page render only'], ['none', 'No screenshot']];
-  const DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
+  // The unsent draft: one per tab and app (several apps can take turns on one
+  // port), holding pins and drawings from every page. Before routes, it was
+  // kept under the path the tab started on (LEGACY_DRAFT_KEY).
+  const DRAFT_KEY = 'inbox-annotate:draft:v2:' + ((CTX && CTX.root) || '');
+  const LEGACY_DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
   const SENT_KEY = 'inbox-annotate:sent';
 
   const prefs = {
@@ -47,7 +51,7 @@
     open: false,
     tool: null,          // 'inspect' | 'box' | 'arrow' | 'pen' | null (use the app)
     pins: [],            // see addPin
-    shapes: [],          // {type, path, ...geometry in page px, target}
+    shapes: [],          // {type, route, ...geometry in page px, target}
     note: '',            // the batch's overall note
     undo: [],            // ['pin' | 'shape', item]
     draft: null,         // the shape being drawn
@@ -196,6 +200,17 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   const r1 = v => Math.round(v * 10) / 10;
   const page = (x, y) => ({x: r1(x + scrollX), y: r1(y + scrollY)});
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // The page a pin or drawing belongs to: the URL's path, plus its hash when
+  // a hash router owns it (#/inbox, #!/inbox). Ordinary anchors (#section)
+  // and the query do not make another page. screenshot_inbox.route_of agrees.
+  function routeOf(url) {
+    let u;
+    try { u = new URL(url, location.href); } catch { return ''; }
+    const hash = /^#!?\//.test(u.hash) ? u.hash.split('?')[0] : '';
+    return (u.pathname || '/') + hash;
+  }
+  const here = () => routeOf(location.href);
   const frames = n => new Promise(r => { const f = () => (n-- > 0 ? requestAnimationFrame(f) : r()); f(); });
 
   function isTyping(t) {
@@ -509,7 +524,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       n: S.pins.length + 1,
       note: '',
       url: location.href,
-      path: location.pathname,
+      route: here(),
       el,
       tag: el.localName,
       text: text.slice(0, 160),
@@ -557,7 +572,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     }
     return {x: pin.point.x - scrollX, y: pin.point.y - scrollY};
   }
-  const herePins = () => S.pins.filter(p => p.path === location.pathname);
+  const herePins = () => S.pins.filter(p => p.route === here());
 
   const pinNodes = new Map();
   function renderPins() {
@@ -688,7 +703,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     ctx.translate(-ox, -oy);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    const shapes = S.shapes.filter(s => s.path === location.pathname);
+    const shapes = S.shapes.filter(s => s.route === here());
     if (S.draft) shapes.push(S.draft);
     for (const s of shapes) {
       ctx.strokeStyle = INK;
@@ -757,7 +772,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     if (S.tool === 'box') S.draft = {type: 'box', x0: p.x, y0: p.y, x: p.x, y: p.y, width: 0, height: 0};
     else if (S.tool === 'arrow') S.draft = {type: 'arrow', x1: p.x, y1: p.y, x2: p.x, y2: p.y};
     else S.draft = {type: 'pen', points: [[p.x, p.y]]};
-    S.draft.path = location.pathname;
+    S.draft.route = here();
     E.glass.setPointerCapture(e.pointerId);
   }
   function moveShape(e) {
@@ -789,8 +804,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   // Tie each drawing to a pin: the pin it encloses, or the one it points at,
   // or one close by. Measured where the pins are now, in page px.
   function attach(shape) {
-    const pins = S.pins.filter(p => p.path === shape.path).map(p => {
-      const v = p.path === location.pathname ? pinViewport(p) : {x: p.point.x - scrollX, y: p.point.y - scrollY};
+    const pins = S.pins.filter(p => p.route === shape.route).map(p => {
+      const v = p.route === here() ? pinViewport(p) : {x: p.point.x - scrollX, y: p.point.y - scrollY};
       return {pin: p, x: v.x + scrollX, y: v.y + scrollY};
     });
     if (!pins.length) return {pin: null};
@@ -894,7 +909,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     loadReplies();
     // Elements move without scroll events too: layout changes, HMR.
     clearInterval(setOpen.timer);
-    setOpen.timer = setInterval(() => { if (pathSeen !== location.pathname) onNavigate(); followModal(); render(); }, 400);
+    setOpen.timer = setInterval(() => { if (routeSeen !== here()) onNavigate(); followModal(); render(); }, 400);
   }
 
   /* ------------------------------------------------------------ modals */
@@ -975,9 +990,9 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     if (S.hover && S.hover.isConnected) setHover(S.hover);
   }
 
-  let pathSeen = location.pathname;
+  let routeSeen = here();
   function onNavigate() {
-    pathSeen = location.pathname;
+    routeSeen = here();
     closeEditor(true);
     loadReplies();
   }
@@ -1088,6 +1103,11 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   };
   addEventListener('scroll', onScroll, {capture: true, passive: true});
   addEventListener('resize', onScroll, {passive: true});
+  // Hash routers and history navigation change the page without a load; the
+  // tick in setOpen also catches pushState, which fires no event.
+  for (const type of ['hashchange', 'popstate']) {
+    addEventListener(type, () => { if (S.open && routeSeen !== here()) { onNavigate(); render(); } });
+  }
 
   /* --------------------------------------------------------- the draft */
 
@@ -1101,10 +1121,29 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   }
   function restore() {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+      let d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+      let legacy = false;
+      if (!d) {
+        // A draft from before routes is found only when the tab reloads on
+        // the path it started on. Its items carry a pathname (`path`); pins
+        // also their full URL, which gives a hash route back.
+        d = JSON.parse(sessionStorage.getItem(LEGACY_DRAFT_KEY) || 'null');
+        legacy = !!d;
+      }
       if (!d) return false;
-      S.pins = d.pins || []; S.shapes = d.shapes || []; S.note = d.note || '';
+      S.pins = Array.isArray(d.pins) ? d.pins.filter(p => p && typeof p === 'object') : [];
+      S.shapes = Array.isArray(d.shapes) ? d.shapes.filter(s => s && typeof s === 'object') : [];
+      S.note = typeof d.note === 'string' ? d.note : '';
+      for (const p of S.pins) {
+        if (typeof p.route !== 'string') p.route = p.url ? routeOf(p.url) : (p.path || here());
+        delete p.path;
+      }
+      for (const s of S.shapes) {
+        if (typeof s.route !== 'string') s.route = s.path || here();
+        delete s.path;
+      }
       S.undo = [...S.pins.map(p => ['pin', p]), ...S.shapes.map(s => ['shape', s])];
+      if (legacy) { save(); sessionStorage.removeItem(LEGACY_DRAFT_KEY); }
       return S.pins.length + S.shapes.length > 0;
     } catch { return false; }
   }
@@ -1263,8 +1302,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       context: CTX ? context : null,
       capture: {method: shot.method, ...(shot.error ? {error: shot.error} : {}), ...(shot.fallback ? {fallback: shot.fallback} : {}), ...(shot.surface ? {surface: shot.surface} : {})},
       note: S.note,
-      pins: S.pins.map(({el, fresh, fx, fy, path, ...p}) => ({...p, ...(p.url === location.href ? {url: undefined} : {})})),
-      shapes: S.shapes.map(({path, ...s}) => ({...s, ...attach({path, ...s})})),
+      pins: S.pins.map(({el, fresh, fx, fy, ...p}) => ({...p, ...(p.url === location.href ? {url: undefined} : {})})),
+      shapes: S.shapes.map(s => ({...s, ...attach(s)})),
       screenshot: shot.dataUrl || '',
     };
   }
@@ -1392,10 +1431,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   function ghostPins() {
     const out = [];
     for (const b of S.batches) {
-      let path = '';
-      try { path = new URL(b.url).pathname; } catch {}
-      if (path !== location.pathname) continue;
-      for (const p of b.pins) out.push({...p, label: b.label, id: b.id});
+      // Each pin shows on the page it was made on. An older inbox does not
+      // send routes: then the batch's page stands for all its pins.
+      const fallback = routeOf(b.url);
+      for (const p of b.pins) if ((p.route || fallback) === here()) out.push({...p, label: b.label, id: b.id});
     }
     return out;
   }

@@ -45,9 +45,10 @@ screenshot-inbox feedback list --here   # only batches from the checkout you are
 
 Every worktree sees the same batches. Each batch belongs to the checkout whose dev server the user annotated, and its source paths are files in that checkout. `latest` picks the newest batch from your checkout; when there is none it takes the newest from anywhere and says so on stderr. `list` marks the batches from your checkout with "this checkout".
 
-The Markdown has a header (page URL, project and worktree, Vite root, viewport, screenshot path and how it was captured) and one section per pin:
+The Markdown has a header (page URL, project and worktree, Vite root, viewport, screenshot path and how it was captured) and one section per pin. A batch can span several pages of the app: a `Pages` line in the header names the pins made on another page than the one in the screenshot.
 
 - the user's note, as a quote: what to change;
+- `Page`: only on a pin made on another page than the screenshot's. Look at that page, not the screenshot, for it;
 - `Source`: `file:line:col` relative to the Vite root, and what is at it: the element itself, its nearest stamped ancestor, or the place a component is used. `Also` gives a second candidate. A location marked "the line may be off" is a hint, so confirm it in the file;
 - the component chain (nearest first), the element's tag, text, selector, box, key computed styles and an HTML snippet;
 - drawings tied to the pin (a box around it, an arrow at it). Drawings tied to no pin are listed at the end with what they cover.

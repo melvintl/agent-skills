@@ -13,8 +13,9 @@
 // Without them the tests skip, unless INBOX_BROWSER_TESTS=require (as CI
 // sets), which makes a missing browser a failure.
 
-import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -122,6 +123,19 @@ export async function startRig(pw) {
     hasBatch(label) {
       return existsSync(path.join(data, 'feedback', label, 'batch.json'));
     },
+    // Write a batch as an older overlay or inbox would have stored it.
+    writeBatch(label, meta, status) {
+      const dir = path.join(data, 'feedback', label);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, 'batch.json'), JSON.stringify({ id: label.slice(1).padStart(12, '0'), label, created_at: new Date().toISOString(), file: '', ...meta }));
+      if (status) writeFileSync(path.join(dir, 'status.json'), JSON.stringify(status));
+    },
+    // The screenshot-inbox command, on this rig's data; its stdout.
+    cli(...args) {
+      return execFileSync('python3', ['-B', INBOX_PY, ...args], {
+        env: { ...process.env, SCREENSHOT_INBOX_DIR: data, WHITEBOARD_DIR: path.join(data, 'wb') }, encoding: 'utf8',
+      });
+    },
     async stop() {
       await browser.close().catch(() => {});
       await new Promise(r => fixtures.close(r));
@@ -177,6 +191,21 @@ export const overlay = {
       const t = document.querySelector('inbox-annotate').shadowRoot.querySelector('.toast');
       return t.hidden ? '' : t.textContent;
     });
+  },
+  // With Inspect on, pin the element under the selector's centre and write
+  // the note in its editor, then press Enter; the new pin.
+  async pinAndWrite(page, selector, note) {
+    const before = (await overlay.pins(page)).length;
+    await overlay.clickAt(page, selector);
+    await page.waitForFunction(n => window.__inboxAnnotate.state.pins.length === n + 1, before, { timeout: 2000 });
+    // The editor focuses its box right after it opens.
+    await page.waitForFunction(() => document.querySelector('inbox-annotate').shadowRoot.activeElement?.localName === 'textarea', null, { timeout: 1000 }).catch(() => {});
+    assert.equal(await overlay.focused(page), 'textarea', 'the note box has focus');
+    await page.keyboard.type(note);
+    assert.equal(await overlay.focused(page), 'textarea', 'focus stayed in the note box while typing');
+    await page.keyboard.press('Enter');
+    const pins = await overlay.pins(page);
+    return pins[pins.length - 1];
   },
   // Press Send in the toolbar, then wait for its toast.
   async send(page) {
