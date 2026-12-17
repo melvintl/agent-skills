@@ -31,6 +31,8 @@ A work report that also explains a mechanism is still a Status. When two shapes 
 
 - Only restate what was already said. Do not run tools or add new facts. Keep any hedge. If the earlier message was wrong, say so in the first line.
 - Use simple words in short sentences. Leave out headings, tables, file paths, commit hashes and test counts unless one of them is the point.
+- No jargon. Swap a specialist term for everyday words: "safe to run twice" for "idempotent", "it peeks at data from the future" for "non-causal". If the user needs the term itself, to search for it or to find it on screen, keep it and explain it in a few words the first time.
+- When the message was a finding, a result or an explanation rather than a work report, add one line just before the last line that starts "So:" and says what it means for the user in practice: what they would now do, stop doing or watch for. Take it only from what was already said. If the message gave no practical upshot, write "So: the message did not say what to do with this."
 - The last line is always one of:
   - **Need from you:** the open decisions, numbered, each with your recommended default, so the user can reply "go with the defaults".
   - **Nothing needed from you.**
