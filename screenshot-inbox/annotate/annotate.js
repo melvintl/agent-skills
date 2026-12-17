@@ -125,7 +125,7 @@
     return `
 :host{all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;
   --bg:#21252b;--bg2:#2c313a;--line:#3b4048;--text:#dcdfe4;--dim:#abb2bf;--faint:#7f848e;--accent:#61afef;
-  --ink:#e5484d;--done:#3fa35a;--question:#d69a00;--shadow:0 10px 30px rgba(0,0,0,.35);
+  --ink:#e5484d;--done:#3fa35a;--question:#d69a00;--declined:#3b4048;--shadow:0 10px 30px rgba(0,0,0,.35);
   font:13px/1.4 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--text)}
 /* Inside a modal the host is a popover (see followModal): undo the browser's
    popover box so it still covers the viewport edge to edge. */
@@ -148,6 +148,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 .pin.ghost{width:auto;min-width:24px;padding:0 6px;border-radius:12px;background:#6b717c;font-size:11px;opacity:.92}
 .pin.ghost.done{background:var(--done)}
 .pin.ghost.question{background:var(--question)}
+.pin.ghost.declined{background:var(--declined);color:#dcdfe4;border-style:dashed;text-decoration:line-through}
 .pop{position:fixed;left:0;top:0;width:320px;max-width:calc(100vw - 16px);pointer-events:auto;padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow)}
 .pop h4{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--dim);display:flex;gap:6px;align-items:baseline;min-width:0}
 .pop h4 b{color:var(--ink)}
@@ -1385,6 +1386,12 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     try { sessionStorage.setItem(SENT_KEY, JSON.stringify(S.sent)); } catch {}
   }
 
+  // How each pin state reads on a marker and in words. An unknown state (a
+  // newer inbox) shows as its own name, with no mark.
+  const MARK = {done: '✓', question: '?', declined: '✕'};
+  const mark = g => MARK[g.status] || '';
+  const STATE_WORDS = {done: 'done', question: 'the agent has a question', declined: 'declined by the agent'};
+
   // Tell the user when the agent answers a pin they sent from this tab,
   // whether the toolbar is open or not.
   function announce() {
@@ -1404,14 +1411,13 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     for (const id of Object.keys(S.sent)) if (!present.has(id)) delete S.sent[id];
     saveSent();
     if (!fresh.length) return;
-    const mark = g => (g.status === 'done' ? '✓' : g.status === 'question' ? '?' : '');
     const head = fresh.length === 1
-      ? `${esc(fresh[0].label)}.${fresh[0].n} ${mark(fresh[0])} ${fresh[0].status === 'question' ? 'the agent has a question' : 'done'}`
+      ? `${esc(fresh[0].label)}.${fresh[0].n} ${mark(fresh[0])} ${esc(STATE_WORDS[fresh[0].status] || fresh[0].status)}`
       : `The agent answered ${fresh.length} pins`;
     const cut = s => (s.length > 140 ? s.slice(0, 139) + '…' : s);
     const lines = fresh.slice(0, 3).map(g => `<small>${fresh.length > 1 ? `<b>${esc(g.label)}.${g.n} ${mark(g)}</b> ` : ''}${esc(cut(g.reply || g.note || ''))}</small>`).join('');
     const show = S.open && S.showReplies ? '' : '<button class="btn primary" data-act="show-replies">Show</button>';
-    toast(`<span class="msg"><b>${head}</b>${lines}</span>${show}`, fresh.some(g => g.status === 'question') ? 12000 : 6000);
+    toast(`<span class="msg"><b>${head}</b>${lines}</span>${show}`, fresh.some(g => g.status !== 'done') ? 12000 : 6000);
   }
 
   // While the agent works, look for its answers: every few seconds while a
@@ -1444,8 +1450,9 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     E.replies.hidden = !ghosts.length;
     E.replies.setAttribute('aria-pressed', String(S.showReplies));
     if (ghosts.length) {
-      const done = ghosts.filter(g => g.status === 'done').length, q = ghosts.filter(g => g.status === 'question').length;
-      E.replies.textContent = `Replies ${done}✓${q ? ` ${q}?` : ''}${ghosts.length - answered.length ? ` ${ghosts.length - answered.length}…` : ''}`;
+      const n = k => ghosts.filter(g => g.status === k).length;
+      const done = n('done'), q = n('question'), no = n('declined');
+      E.replies.textContent = `Replies ${done}✓${q ? ` ${q}?` : ''}${no ? ` ${no}✕` : ''}${ghosts.length - answered.length ? ` ${ghosts.length - answered.length}…` : ''}`;
     }
     E.ghosts.replaceChildren();
     if (!S.showReplies || !S.open) return;
@@ -1463,8 +1470,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       } catch {}
       if (!v) continue;
       const n = document.createElement('button');
-      n.className = `pin ghost ${g.status}`;
-      n.textContent = `${g.label}.${g.n}${g.status === 'done' ? ' ✓' : g.status === 'question' ? ' ?' : ''}`;
+      n.className = `pin ghost ${/^[a-z]+$/.test(g.status) ? g.status : ''}`;
+      n.textContent = `${g.label}.${g.n}${mark(g) ? ' ' + mark(g) : ''}`;
       const w = n.textContent.length * 7 + 14;
       v = {x: v.x, y: v.y + 22};
       for (let hit = true; hit;) {
@@ -1482,14 +1489,15 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     }
   }
   // A sent pin: the note, the conversation with the agent, and a box to
-  // answer its question or say a done pin is not fixed.
+  // answer its question, say a done pin is not fixed, or reopen a declined
+  // one (which needs a reason; the agent's stays in the thread).
   function showGhost(g, v) {
     closeEditor(true);
-    const word = {done: 'Done', question: 'Question', open: 'Open'}[g.status];
+    const word = {done: 'Done', question: 'Question', open: 'Open', declined: 'Declined'}[g.status] || String(g.status || 'Open');
     const thread = g.thread && g.thread.length ? g.thread : (g.reply ? [{from: 'agent', text: g.reply}] : []);
-    const verb = {question: 'Answer', done: 'Not fixed', open: 'Add'}[g.status];
-    const hint = {question: 'Your answer', done: 'What is still wrong? (optional)', open: 'Add to this pin'}[g.status];
-    E.pop.innerHTML = `<h4><b>${esc(g.label)} · pin ${g.n}</b><span>${word}</span><span class="src">${esc(g.source || '')}</span></h4>`
+    const verb = {question: 'Answer', done: 'Not fixed', declined: 'Reopen'}[g.status] || 'Add';
+    const hint = {question: 'Your answer', done: 'What is still wrong? (optional)', declined: 'Why it should be done after all'}[g.status] || 'Add to this pin';
+    E.pop.innerHTML = `<h4><b>${esc(g.label)} · pin ${g.n}</b><span>${esc(word)}</span><span class="src">${esc(g.source || '')}</span></h4>`
       + `<p>${esc(g.note || '(no note)')}</p>`
       + (thread.length
         ? thread.map(m => `<div class="reply ${m.from}"><small>${m.from === 'user' ? 'You' : 'Agent'}</small>${esc(m.text)}</div>`).join('')
@@ -1509,7 +1517,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 
   async function answer(g, text) {
     text = text.trim() || (g.status === 'done' ? 'Not fixed.' : '');
-    if (!text) { toast('Write your answer first'); return; }
+    if (!text) { toast(g.status === 'declined' ? 'Say why it should be done, to reopen it' : 'Write your answer first'); return; }
     const btn = E.pop.querySelector('[data-act="answer"]');
     if (btn) btn.disabled = true;
     try {

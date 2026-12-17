@@ -4,6 +4,7 @@ store, feedback batches, the command line and the HTTP API."""
 import base64
 import http.client
 import json
+import re
 import os
 import shutil
 import struct
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 import zlib
@@ -923,6 +925,17 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("  - You: Primary as in filled blue?\n  - User: Yes, like Save\n  - You: Now filled blue\n  - User: Not fixed: still grey on hover", md)
         self.assertIn("The user answered you", md)
 
+    def test_only_the_batch_page_reopens_a_declined_pin(self):
+        self.store.set_pin(self.folder, 1, "declined", "Out of scope.")
+        r, data = self.answer({"id": self.item["id"], "pin": 1, "text": "Do it"}, origin="http://localhost:3000")
+        self.assertEqual(r.status, 403, data)
+        self.assertEqual(self.store.read_feedback(self.folder)[1]["pins"]["1"]["status"], "declined")
+        r, data = self.answer({"id": self.item["id"], "pin": 1, "text": "Do it: the spec has it."}, query="?deliver=0")
+        self.assertEqual(r.status, 200, data)
+        self.assertNotIn("delivery", data)
+        self.assertEqual((data["entry"]["status"], [m["from"] for m in data["entry"]["thread"]]), ("open", ["agent", "user"]))
+        self.assertEqual(self.handed, [])
+
     def test_a_reply_written_before_threads_is_kept(self):
         status = {"pins": {"1": {"status": "question", "reply": "Which blue?"}}}
         si.write_json(self.folder / "status.json", status)
@@ -952,6 +965,182 @@ def report(root, repo="myrepo", name="feat-x", checkout="/src/myrepo"):
     si.write_json(folder / "hunks.json", {"meta": {"repo": checkout, "repo_name": repo, "base": "main",
                                                    "head": name, "head_sha": "abc1234def"}, "files": [], "hunks": {}})
     return folder
+
+
+# Run by DeclinedTest in separate processes: wait for the go file, then add
+# `count` replies to one pin through the store, as `feedback --pin` does.
+CONTEND = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import screenshot_inbox as si
+folder, go, tag, count = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+store = si.Store(folder.parent.parent)
+while not go.exists():
+    time.sleep(0.001)
+for k in range(count):
+    store.set_pin(folder, 1, None, f"{tag}-{k}")
+"""
+
+
+class DeclinedTest(unittest.TestCase):
+    """An agent can close a pin without fixing it, with a reason; the user
+    can reopen it. Status writes from the CLI and the server never lose each
+    other's entries."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.data = self.tmp / "data"
+        self.store = si.Store(si.ensure_root(self.data))
+        self.folder = self.store.feedback / "F1"
+        self.store.add_feedback(batch(), "http://localhost:5173")
+
+    def run_cli(self, *args, **kw):
+        env = {**os.environ, "SCREENSHOT_INBOX_DIR": str(self.data), "SCREENSHOT_INBOX_PORT": "9"}
+        env.pop("CLAUDECODE", None)
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.tmp, env=env, capture_output=True, text=True, **kw)
+
+    def files(self):
+        return {p.name: p.read_bytes() for p in self.folder.iterdir()}
+
+    def test_declining_needs_a_reason_and_keeps_it(self):
+        before = self.files()
+        for reply in (None, "", "   \n "):
+            with self.assertRaisesRegex(si.UserError, "declining pin 1 needs a reason"):
+                self.store.set_pin(self.folder, 1, "declined", reply)
+        for extra in ([], ["--reply", "  "]):
+            r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "declined", *extra)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("declining pin 1 needs a reason", r.stderr)
+        after = self.files()
+        after.pop(".lock", None)
+        self.assertEqual(after, before, "a refused decline writes nothing")
+
+        r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "declined", "--reply", " The design system fixes this padding. ")
+        self.assertEqual((r.returncode, r.stdout), (0, "F1 pin 1: declined — The design system fixes this padding.\n"), r.stderr)
+        _, status = self.store.read_feedback(self.folder)
+        entry = status["pins"]["1"]
+        self.assertEqual(entry["status"], "declined")
+        self.assertEqual([(m["from"], m["text"]) for m in entry["thread"]], [("agent", "The design system fixes this padding.")])
+        self.assertEqual(self.store.snapshot()[0]["feedback"][0]["pins"][0]["status"], "declined")
+
+    def test_reading_writes_nothing(self):
+        self.store.set_pin(self.folder, 1, "declined", "No.")
+        before = self.files()
+        mtimes = {p.name: p.stat().st_mtime_ns for p in self.folder.iterdir()}
+        self.assertEqual(self.run_cli("feedback", "F1").returncode, 0)          # a pipe
+        self.assertEqual(self.run_cli("feedback", "F1", "--json").returncode, 0)
+        self.assertEqual(self.run_cli("feedback", "latest").returncode, 0)
+        self.assertEqual(self.run_cli("feedback", "list").returncode, 0)
+        import pty
+        main, sub = pty.openpty()                                            # a terminal
+        out = []
+        def drain():
+            try:
+                while chunk := os.read(main, 4096):
+                    out.append(chunk)
+            except OSError:
+                pass
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            r = subprocess.run(
+                [sys.executable, str(SCRIPT), "feedback", "F1"], cwd=self.tmp, stdout=sub, stderr=sub,
+                env={**os.environ, "SCREENSHOT_INBOX_DIR": str(self.data)}, timeout=30)
+            self.assertEqual(r.returncode, 0)
+        finally:
+            os.close(sub)
+            reader.join(5)
+            os.close(main)
+        self.assertIn(b"# Feedback F1", b"".join(out))
+        self.assertEqual(self.files(), before)
+        self.assertEqual({p.name: p.stat().st_mtime_ns for p in self.folder.iterdir()}, mtimes)
+
+    def test_counts_and_markdown_tell_done_from_declined(self):
+        def batch_with(statuses):
+            pins = [{"n": i + 1, "note": f"pin {i + 1}", "tag": "p", "selector": f"#p{i + 1}"} for i in range(len(statuses))]
+            item = self.store.add_feedback(batch(pins=pins, shapes=[]), "http://localhost:5173")
+            folder = Path(item["path"])
+            for i, st in enumerate(statuses):
+                if st != "open":
+                    self.store.set_pin(folder, i + 1, st, f"reply {i + 1}")
+            return item["label"], folder
+
+        cases = [
+            (["done", "done"], "2 pins, done", "Every pin is done."),
+            (["declined", "declined"], "2 pins, declined", "Every pin was declined; nothing is left to change unless the user reopens one."),
+            (["done", "declined", "done"], "3 pins, 2 done, 1 declined", "Every pin is closed: 2 done, 1 declined; nothing is left to change unless the user reopens one."),
+            (["open", "question", "declined"], "3 pins, 2 open, 1 declined", "For each pin that is not done or declined"),
+            (["open", "question"], "2 pins, 2 open", "--status declined --reply"),
+        ]
+        labels = []
+        for statuses, listed, closing in cases:
+            label, folder = batch_with(statuses)
+            labels.append((label, listed))
+            md = si.feedback_markdown(folder, *self.store.read_feedback(folder))
+            self.assertIn(closing, md, statuses)
+            if "declined" in statuses:
+                self.assertNotIn("Every pin is done", md)
+                self.assertIn("· declined", md)
+        # The batch from setUp has no status.json at all (from before).
+        listing = self.run_cli("feedback", "list").stdout
+        self.assertRegex(listing, r"(?m)^F1 +just now +2 pins, 2 open ")
+        for label, listed in labels:
+            self.assertRegex(listing, rf"(?m)^{label} +just now +{re.escape(listed)} ", listing)
+
+    def test_reopening_a_declined_pin_keeps_the_reason(self):
+        self.store.set_pin(self.folder, 1, "declined", "Out of scope for this page.")
+        self.store.answer_pin(self.folder, 1, "It is in scope: the spec says so.")
+        _, status = self.store.read_feedback(self.folder)
+        entry = status["pins"]["1"]
+        self.assertEqual(entry["status"], "open")
+        self.assertEqual([m["from"] for m in entry["thread"]], ["agent", "user"])
+        self.assertEqual(entry["thread"][0]["text"], "Out of scope for this page.")
+        md = si.feedback_markdown(self.folder, *self.store.read_feedback(self.folder))
+        self.assertIn("- The user answered you: act on their answer, then record the pin again", md)
+
+    def test_cli_and_server_writes_from_many_processes_lose_nothing(self):
+        # Four processes add replies through the store while the server, in
+        # this process, takes the user's answers on the same pin. Every
+        # entry must end up in the thread.
+        server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0, None))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        item_id = self.store.snapshot()[0]["feedback"][0]["id"]
+        go = self.tmp / "go"
+        script = self.tmp / "contend.py"
+        script.write_text(CONTEND)
+        procs, writers, count, answers = [], 4, 25, 25
+        for w in range(writers):
+            procs.append(subprocess.Popen([sys.executable, "-B", str(script), str(SCRIPT.parent), str(self.folder), str(go), f"cli{w}", str(count)]))
+
+        def answer_all():
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            while not go.exists():
+                time.sleep(0.001)
+            for k in range(answers):
+                conn.request("POST", "/api/feedback/answer", json.dumps({"id": item_id, "pin": 1, "text": f"user-{k}"}),
+                             {"X-Screenshot-Inbox": "1", "Content-Type": "application/json", "Origin": "http://localhost:5173"})
+                r = conn.getresponse()
+                r.read()
+                self.assertEqual(r.status, 200)
+            conn.close()
+
+        t = threading.Thread(target=answer_all)
+        t.start()
+        time.sleep(0.5)                      # let every process reach the go file
+        go.touch()
+        t.join(60)
+        for p in procs:
+            self.assertEqual(p.wait(60), 0)
+        _, status = self.store.read_feedback(self.folder)
+        texts = [m["text"] for m in status["pins"]["1"]["thread"]]
+        want = {f"cli{w}-{k}" for w in range(writers) for k in range(count)} | {f"user-{k}" for k in range(answers)}
+        self.assertEqual(len(texts), len(want), f"lost {len(want) - len(set(texts))} of {len(want)} entries")
+        self.assertEqual(set(texts), want)
 
 
 class WhiteboardTest(unittest.TestCase):

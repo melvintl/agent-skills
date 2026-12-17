@@ -56,19 +56,20 @@ The Markdown has a header (page URL, project and worktree, Vite root, viewport, 
 Work through it:
 
 1. Read the screenshot (its path is in the header) so you see what the user saw. A page render may differ slightly from the real page; a tab capture is exact.
-2. For each pin that is not done: open the `Source` file at that line, find the element (the selector, text and HTML confirm it is the right one), and make the change the note asks for. Styles tell you the current values; change the code that produces them (the class, the styled component, the CSS module), not the computed value.
+2. For each pin that is not done or declined: open the `Source` file at that line, find the element (the selector, text and HTML confirm it is the right one), and make the change the note asks for. Styles tell you the current values; change the code that produces them (the class, the styled component, the CSS module), not the computed value.
 3. Record each pin as you finish it. The user sees the status and reply next to the pin when they open the overlay again:
 
    ```sh
    screenshot-inbox feedback F3 --pin 2 --status done --reply "Padding is now 12px (PlanCard.module.css)"
    screenshot-inbox feedback F3 --pin 4 --status question --reply "Primary as in filled blue, like Save?"
+   screenshot-inbox feedback F3 --pin 5 --status declined --reply "Blue is reserved for links in tokens.css; a primary button would break that"
    ```
 
-   Use `question` when the note is ambiguous instead of guessing, and keep replies to one or two sentences.
+   Use `question` when the note is ambiguous or you need the user to decide, instead of guessing. Use `declined` only when you won't make the change and the user should know why: the reply is required and must give the concrete reason (what the change would break, or what rule it goes against), not just "won't fix". A declined pin is not fixed: never count it as done in your summary or anywhere else. Keep replies to one or two sentences.
 
-   The user can answer you from the page: reply to a question, or say a done pin is not fixed. That opens the pin again, and you get `Use the screenshot-inbox skill: I answered you on pin 2 of feedback F3 (…)`. Run `feedback F3`: the pin's `Conversation` ends with their answer. Act on it and record the pin again the same way.
+   The user can answer you from the page: reply to a question, say a done pin is not fixed, or reopen a declined pin with their reason. That opens the pin again, and you get `Use the screenshot-inbox skill: I answered you on pin 2 of feedback F3 (…)`. Run `feedback F3`: the pin's `Conversation` ends with their answer. Act on it and record the pin again the same way.
 4. If the header has a "Heads up" line, the batch came from another checkout than the one you are in. Edit the files in the checkout it names, or ask the user before making the change in yours; never quietly edit your own copy of the same path.
-5. When you are done, summarise per pin. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
+5. When you are done, summarise per pin, keeping declined pins (with their reason) apart from the ones you changed. If you can capture the result, push a `live` screenshot and name the batch in `--desc` (for example "After feedback F3, pins 1–3"); `--ref` is for inbox letters only.
 
 If `feedback` says there is none but the user sent some, the overlay may post to another inbox (see the data directory note above), or the Send failed: ask them what the overlay said.
 

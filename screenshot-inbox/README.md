@@ -147,6 +147,26 @@ source maps. Tested with React 18 + Vite 5 and React 19 + Vite 8.
 refused, it renders the DOM with modern-screenshot from jsDelivr, else
 html2canvas (which can't draw `oklch()` colours); the batch says which.
 
+**Replies.** The agent records each pin with
+`screenshot-inbox feedback F3 --pin N --status S --reply "…"`. A pin is
+**open** (the agent's to do), **question** (the agent asked; waiting for you),
+**done** (✓) or **declined** (✕: the agent won't make the change, and its
+reply says why; declining without a reason is refused). Done and declined
+close a pin; the overlay stops polling once every pin it watches is closed or
+waits on you. In the overlay, open a sent pin to answer a question, say a done
+pin is not fixed, or **Reopen** a declined one with your reason; the thread
+keeps the agent's reason, the pin opens again and goes back to the agent like
+any answer (or to the clipboard). Reading a batch (`feedback F3`, `latest`,
+`list`, `--json`) changes nothing. Counts keep done and declined apart:
+`feedback list` says `2 done, 1 declined`, and a batch's Markdown never says
+"Every pin is done" when one was declined. The Feedback tab's filters are
+Open (a pin for the agent, or only drawings), Questions, Done (every pin
+done), Declined (some pin declined) and Closed (every pin done or declined);
+a batch can be in several. An inbox page or app tab loaded before an update
+to these states shows them wrongly until it is reloaded. The CLI and the
+server lock `feedback/F<n>/.lock` while they update a pin, so neither loses
+the other's write.
+
 **Pages.** One batch can hold pins and drawings from several pages of the
 app. Each remembers its page: the URL's path, plus the hash when a hash router
 owns it (`#/inbox`, `#!/inbox`). Ordinary anchors (`#section`) and the query
@@ -207,6 +227,7 @@ archive/<stamp>/                        cleared inboxes, plans and feedback
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and conversation
+feedback/F<n>/.lock                     held while a pin's status or conversation is written
 plans/P<n>/plan.json + v<k>.md          a plan, its versions, your decisions and notes
 plans/P<n>/thumb-v<k>.png               its card's thumbnail, drawn by the plan page
 .thumbs/<id>                            thumbnails, made by the browser
