@@ -24,7 +24,8 @@ Python 3.10+, standard library only. `screenshot_inbox.py` is the command and
 the server, with plans in `inboxapp/plans.py` and shared helpers in
 `inboxapp/util.py`. The pages are plain HTML, CSS and JS in `web/`, read on
 every request, so an edit shows on reload. The overlay and Vite plugin in
-`annotate/` have no dependencies.
+`annotate/` have no runtime dependencies; only their browser tests use
+Playwright (see [Tests](#tests)).
 
 ## Run
 
@@ -146,6 +147,59 @@ source maps. Tested with React 18 + Vite 5 and React 19 + Vite 8.
 refused, it renders the DOM with modern-screenshot from jsDelivr, else
 html2canvas (which can't draw `oklch()` colours); the batch says which.
 
+**Replies.** The agent records each pin with
+`screenshot-inbox feedback F3 --pin N --status S --reply "…"`. A pin is
+**open** (the agent's to do), **question** (the agent asked; waiting for you),
+**done** (✓) or **declined** (✕: the agent won't make the change, and its
+reply says why; declining without a reason is refused). Done and declined
+close a pin; the overlay stops polling once every pin it watches is closed or
+waits on you. In the overlay, open a sent pin to answer a question, say a done
+pin is not fixed, or **Reopen** a declined one with your reason; the thread
+keeps the agent's reason, the pin opens again and goes back to the agent like
+any answer (or to the clipboard). Reading a batch (`feedback F3`, `latest`,
+`list`, `--json`) changes nothing. Counts keep done and declined apart:
+`feedback list` says `2 done, 1 declined`, and a batch's Markdown never says
+"Every pin is done" when one was declined. The Feedback tab's filters are
+Open (a pin for the agent, or only drawings), Questions, Done (every pin
+done), Declined (some pin declined) and Closed (every pin done or declined);
+a batch can be in several. An inbox page or app tab loaded before an update
+to these states shows them wrongly until it is reloaded. The CLI and the
+server lock `feedback/F<n>/.lock` while they update a pin, so neither loses
+the other's write.
+
+**Pages.** One batch can hold pins and drawings from several pages of the
+app. Each remembers its page: the URL's path, plus the hash when a hash router
+owns it (`#/inbox`, `#!/inbox`). Ordinary anchors (`#section`) and the query
+string don't make another page. Pins show only on their page, replies come
+back on the page each pin was made on, and the batch tells the agent which
+pins come from another page. The screenshot shows only the page you pressed
+Send on. The unsent draft is kept per tab and per app (its Vite root) until
+Send, so a reload or another page keeps it. A draft left by an older overlay
+is moved over if the tab reloads on the page it started on; a reply from an
+older batch shows on its pin's own URL when the pin recorded one, else on the
+batch's page.
+
+**Modals.** While the toolbar is open, the overlay moves into the modal you
+are working in, so you can pin, type and send there: the native `<dialog>`
+opened last with `showModal()`, or an element with `aria-modal="true"` that
+holds the page's focus (a focus trap). It shows itself there as a popover, in
+the browser's top layer, so the modal's transform or overflow does not move or
+clip it, and goes back to the page when the modal closes or you close the
+toolbar. With the toolbar closed, modals behave exactly as without the overlay;
+the corner button can't be clicked while a native modal is open, but `Alt+A`
+works. Limits:
+
+- Needs `:modal` (Chrome 105, Safari 15.6, Firefox 103) to find native modals,
+  and the Popover API (Chrome 114, Safari 17, Firefox 125) to escape them.
+  Without popovers the overlay still moves into the modal, but the modal's
+  transform or overflow can offset or clip it.
+- Dialogs already open when the overlay loads are ranked in page order; ones
+  opened later, in the order they open.
+- Tested with native dialogs and a hand-written focus trap, not with specific
+  dialog libraries. A trap that decides "outside" without looking through
+  shadow roots (`composedPath()`, or the retargeted `event.target`) still
+  closes when you click the overlay.
+
 ## Security
 
 - Only `POST /api/feedback`, `POST /api/feedback/answer` (for batches the same
@@ -173,6 +227,7 @@ archive/<stamp>/                        cleared inboxes, plans and feedback
 agent/<repo>/<worktree>/<stamp>-<kind>-<slug>.<ext> + .json
 feedback/F<n>/batch.json + screenshot.png   a batch from the overlay
 feedback/F<n>/status.json               each pin's status and conversation
+feedback/F<n>/.lock                     held while a pin's status or conversation is written
 plans/P<n>/plan.json + v<k>.md          a plan, its versions, your decisions and notes
 plans/P<n>/thumb-v<k>.png               its card's thumbnail, drawn by the plan page
 .thumbs/<id>                            thumbnails, made by the browser
@@ -190,3 +245,22 @@ from a new commit.
 python3 -m unittest discover -s screenshot-inbox -p 'test_*.py'
 node --test screenshot-inbox/annotate/test_vite.mjs
 ```
+
+The overlay's browser tests drive the real `annotate.js` in Chromium through
+[Playwright](https://playwright.dev), a dev dependency of the `annotate`
+package only:
+
+```sh
+cd screenshot-inbox/annotate
+npm ci                            # once
+npx playwright install chromium   # once, about 100 MB
+npm run test:browser              # node --test test_browser_*.mjs
+```
+
+Each test file starts its own inbox on a free loopback port, with a temporary
+data directory and `--no-deliver` (workmux is never called), serves the pages
+in `annotate/fixtures/` from a second loopback port so requests are really
+cross-origin, blocks every other host, and sets the screenshot option to
+none. Without Playwright or its Chromium the tests skip and say why;
+`INBOX_BROWSER_TESTS=require` turns that into a failure. `make check` runs
+them whenever Playwright is installed, and CI installs it.

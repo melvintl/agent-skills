@@ -268,11 +268,13 @@ span.wpill:hover{background:hsl(var(--h) 38% 52% / .17)}
 .fst{flex:none;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .fst .done{color:var(--live)}
 .fst .question{color:var(--mock)}
+.fst .declined{color:var(--faint)}
 .fpins{display:grid;gap:10px;margin:0;padding:0;list-style:none}
 .fpins li{display:grid;grid-template-columns:26px 1fr;gap:2px 10px}
 .fpins .n{grid-row:span 3;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:var(--danger);color:#fff;font:700 11px/1 var(--font)}
 .fpins .n.done{background:var(--live)}
 .fpins .n.question{background:var(--mock)}
+.fpins .n.declined{background:var(--ghost)}
 .fpins .pnote{color:var(--text);white-space:pre-wrap}
 .fpins .psrc{font:12px var(--mono);color:var(--faint);overflow-wrap:anywhere}
 .fpins .preply{color:var(--dim)}

@@ -35,7 +35,11 @@
     html2canvas: 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js',
   };
   const CAPTURES = [['auto', 'Auto: tab capture, else page render'], ['tab', 'Tab capture only'], ['dom', 'Page render only'], ['none', 'No screenshot']];
-  const DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
+  // The unsent draft: one per tab and app (several apps can take turns on one
+  // port), holding pins and drawings from every page. Before routes, it was
+  // kept under the path the tab started on (LEGACY_DRAFT_KEY).
+  const DRAFT_KEY = 'inbox-annotate:draft:v2:' + ((CTX && CTX.root) || '');
+  const LEGACY_DRAFT_KEY = 'inbox-annotate:draft:' + location.pathname;
   const SENT_KEY = 'inbox-annotate:sent';
 
   const prefs = {
@@ -47,7 +51,7 @@
     open: false,
     tool: null,          // 'inspect' | 'box' | 'arrow' | 'pen' | null (use the app)
     pins: [],            // see addPin
-    shapes: [],          // {type, path, ...geometry in page px, target}
+    shapes: [],          // {type, route, ...geometry in page px, target}
     note: '',            // the batch's overall note
     undo: [],            // ['pin' | 'shape', item]
     draft: null,         // the shape being drawn
@@ -121,8 +125,11 @@
     return `
 :host{all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;
   --bg:#21252b;--bg2:#2c313a;--line:#3b4048;--text:#dcdfe4;--dim:#abb2bf;--faint:#7f848e;--accent:#61afef;
-  --ink:#e5484d;--done:#3fa35a;--question:#d69a00;--shadow:0 10px 30px rgba(0,0,0,.35);
+  --ink:#e5484d;--done:#3fa35a;--question:#d69a00;--declined:#3b4048;--shadow:0 10px 30px rgba(0,0,0,.35);
   font:13px/1.4 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--text)}
+/* Inside a modal the host is a popover (see followModal): undo the browser's
+   popover box so it still covers the viewport edge to edge. */
+:host([popover]){margin:0;padding:0;border:0;width:auto;height:auto;max-width:none;max-height:none;overflow:visible;background:transparent;inset:0}
 @media (prefers-color-scheme:light){:host{--bg:#fff;--bg2:#f1f3f6;--line:#d0d4db;--text:#24292f;--dim:#454b57;--faint:#6b717c;--accent:#2563c9;--shadow:0 10px 30px rgba(20,30,50,.2)}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -138,9 +145,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 .pin{position:absolute;left:0;top:0;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;pointer-events:auto;display:grid;place-items:center;
   background:var(--ink);color:#fff;font:700 12px/1 ui-sans-serif,-apple-system,sans-serif;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}
 .pin.editing{outline:3px solid rgba(229,72,77,.35)}
-.pin.ghost{width:auto;min-width:24px;padding:0 6px;border-radius:12px;background:#6b717c;font-size:11px;opacity:.92}
+.pin.ghost{width:auto;min-width:24px;padding:0 6px;border-radius:12px;background:#6b717c;font-size:11px;opacity:.92;white-space:nowrap}
 .pin.ghost.done{background:var(--done)}
 .pin.ghost.question{background:var(--question)}
+.pin.ghost.declined{background:var(--declined);color:#fff}
 .pop{position:fixed;left:0;top:0;width:320px;max-width:calc(100vw - 16px);pointer-events:auto;padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow)}
 .pop h4{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--dim);display:flex;gap:6px;align-items:baseline;min-width:0}
 .pop h4 b{color:var(--ink)}
@@ -193,6 +201,17 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   const r1 = v => Math.round(v * 10) / 10;
   const page = (x, y) => ({x: r1(x + scrollX), y: r1(y + scrollY)});
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // The page a pin or drawing belongs to: the URL's path, plus its hash when
+  // a hash router owns it (#/inbox, #!/inbox). Ordinary anchors (#section)
+  // and the query do not make another page. screenshot_inbox.route_of agrees.
+  function routeOf(url) {
+    let u;
+    try { u = new URL(url, location.href); } catch { return ''; }
+    const hash = /^#!?\//.test(u.hash) ? u.hash.split('?')[0] : '';
+    return (u.pathname || '/') + hash;
+  }
+  const here = () => routeOf(location.href);
   const frames = n => new Promise(r => { const f = () => (n-- > 0 ? requestAnimationFrame(f) : r()); f(); });
 
   function isTyping(t) {
@@ -506,7 +525,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       n: S.pins.length + 1,
       note: '',
       url: location.href,
-      path: location.pathname,
+      route: here(),
       el,
       tag: el.localName,
       text: text.slice(0, 160),
@@ -554,7 +573,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     }
     return {x: pin.point.x - scrollX, y: pin.point.y - scrollY};
   }
-  const herePins = () => S.pins.filter(p => p.path === location.pathname);
+  const herePins = () => S.pins.filter(p => p.route === here());
 
   const pinNodes = new Map();
   function renderPins() {
@@ -685,7 +704,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     ctx.translate(-ox, -oy);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    const shapes = S.shapes.filter(s => s.path === location.pathname);
+    const shapes = S.shapes.filter(s => s.route === here());
     if (S.draft) shapes.push(S.draft);
     for (const s of shapes) {
       ctx.strokeStyle = INK;
@@ -754,7 +773,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     if (S.tool === 'box') S.draft = {type: 'box', x0: p.x, y0: p.y, x: p.x, y: p.y, width: 0, height: 0};
     else if (S.tool === 'arrow') S.draft = {type: 'arrow', x1: p.x, y1: p.y, x2: p.x, y2: p.y};
     else S.draft = {type: 'pen', points: [[p.x, p.y]]};
-    S.draft.path = location.pathname;
+    S.draft.route = here();
     E.glass.setPointerCapture(e.pointerId);
   }
   function moveShape(e) {
@@ -786,8 +805,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   // Tie each drawing to a pin: the pin it encloses, or the one it points at,
   // or one close by. Measured where the pins are now, in page px.
   function attach(shape) {
-    const pins = S.pins.filter(p => p.path === shape.path).map(p => {
-      const v = p.path === location.pathname ? pinViewport(p) : {x: p.point.x - scrollX, y: p.point.y - scrollY};
+    const pins = S.pins.filter(p => p.route === shape.route).map(p => {
+      const v = p.route === here() ? pinViewport(p) : {x: p.point.x - scrollX, y: p.point.y - scrollY};
       return {pin: p, x: v.x + scrollX, y: v.y + scrollY};
     });
     if (!pins.length) return {pin: null};
@@ -879,15 +898,90 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       E.toast.hidden = true;
       clearInterval(setOpen.timer);
       stopStream();
+      removals.disconnect();
+      trap = null;
+      followModal();
       return;
     }
     if (!S.tool) setTool('inspect');
+    followModal();
+    removals.observe(document.documentElement, {subtree: true, childList: true});
     render();
     loadReplies();
     // Elements move without scroll events too: layout changes, HMR.
     clearInterval(setOpen.timer);
-    setOpen.timer = setInterval(() => { if (pathSeen !== location.pathname) onNavigate(); render(); }, 400);
+    setOpen.timer = setInterval(() => { if (routeSeen !== here()) onNavigate(); followModal(); render(); }, 400);
   }
+
+  /* ------------------------------------------------------------ modals */
+
+  // A native modal <dialog> makes the rest of the page inert, the overlay
+  // included, and a focus trap treats a click or focus outside its container
+  // as leaving it (and often closes). So while the toolbar is open, the host
+  // lives inside the active modal, shown as a manual popover: that puts it in
+  // the top layer, above the dialog and free of its transform and overflow.
+  // With the toolbar closed it goes back to <html> and the app's modals are
+  // left alone. Browsers without :modal or popovers get less (see README).
+
+  const modals = [];      // native modal dialogs, in the order they opened
+  let trap = null;        // the aria-modal container that held the app's focus
+  const CAN_POPOVER = typeof host.showPopover === 'function';
+
+  function isModal(d) {
+    try { return d.isConnected && d.matches(':modal'); } catch { return false; }
+  }
+  function popoverOpen() {
+    try { return host.matches(':popover-open'); } catch { return false; }
+  }
+  // Drop dialogs that are no longer modal (closed, hidden or removed); add
+  // any we missed in DOM order, which is all a page that opened them before
+  // this script ran can tell us.
+  function trackModals(opened = []) {
+    for (let i = modals.length - 1; i >= 0; i--) if (!isModal(modals[i])) modals.splice(i, 1);
+    for (const d of opened) if (isModal(d) && !modals.includes(d)) modals.push(d);
+    for (const d of document.querySelectorAll('dialog')) if (isModal(d) && !modals.includes(d)) modals.push(d);
+  }
+  // The modal the user can work in: the dialog opened last, or inside it a
+  // focus trap (an open aria-modal element) that holds the app's focus.
+  function activeModal() {
+    trackModals();
+    const top = modals[modals.length - 1] || null;
+    if (trap && !(trap.isConnected && trap.getAttribute('aria-modal') === 'true' && trap.getClientRects().length && (!top || top.contains(trap)))) trap = null;
+    if (!trap) {
+      const a = document.activeElement;
+      const t = a && a !== host && a !== document.body && a.closest && a.closest('[aria-modal="true"]');
+      if (t && t !== top && (!top || top.contains(t))) trap = t;
+    }
+    return trap || top;
+  }
+
+  function followModal() {
+    const modal = S.open ? activeModal() : null;
+    const parent = modal || document.documentElement;
+    if (host.parentNode === parent && (!modal || !CAN_POPOVER || popoverOpen())) return;
+    // Moving the host blurs whatever has focus in it: put focus back after.
+    const focused = root.activeElement;
+    const range = focused && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+    if (popoverOpen()) host.hidePopover();
+    parent.append(host);
+    if (modal && CAN_POPOVER) {
+      host.popover = 'manual';
+      try { host.showPopover(); } catch {}
+    } else host.removeAttribute('popover');
+    if (focused && focused.isConnected) {
+      focused.focus({preventScroll: true});
+      if (range) try { focused.setSelectionRange(...range); } catch {}
+    }
+    if (S.open) render();
+  }
+
+  // Which dialogs open, and in what order, whether the toolbar is open or not.
+  new MutationObserver(records => {
+    trackModals(records.map(r => r.target).filter(t => t.localName === 'dialog'));
+    if (S.open || !host.isConnected) followModal();
+  }).observe(document.documentElement, {subtree: true, attributes: true, attributeFilter: ['open', 'aria-modal', 'hidden']});
+  // Removed modals (with the host inside), only while the toolbar is open.
+  const removals = new MutationObserver(() => { if (S.open || !host.isConnected) followModal(); });
 
   function render() {
     if (!S.open) return;
@@ -897,9 +991,9 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     if (S.hover && S.hover.isConnected) setHover(S.hover);
   }
 
-  let pathSeen = location.pathname;
+  let routeSeen = here();
   function onNavigate() {
-    pathSeen = location.pathname;
+    routeSeen = here();
     closeEditor(true);
     loadReplies();
   }
@@ -1010,6 +1104,11 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   };
   addEventListener('scroll', onScroll, {capture: true, passive: true});
   addEventListener('resize', onScroll, {passive: true});
+  // Hash routers and history navigation change the page without a load; the
+  // tick in setOpen also catches pushState, which fires no event.
+  for (const type of ['hashchange', 'popstate']) {
+    addEventListener(type, () => { if (S.open && routeSeen !== here()) { onNavigate(); render(); } });
+  }
 
   /* --------------------------------------------------------- the draft */
 
@@ -1023,10 +1122,29 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   }
   function restore() {
     try {
-      const d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+      let d = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+      let legacy = false;
+      if (!d) {
+        // A draft from before routes is found only when the tab reloads on
+        // the path it started on. Its items carry a pathname (`path`); pins
+        // also their full URL, which gives a hash route back.
+        d = JSON.parse(sessionStorage.getItem(LEGACY_DRAFT_KEY) || 'null');
+        legacy = !!d;
+      }
       if (!d) return false;
-      S.pins = d.pins || []; S.shapes = d.shapes || []; S.note = d.note || '';
+      S.pins = Array.isArray(d.pins) ? d.pins.filter(p => p && typeof p === 'object') : [];
+      S.shapes = Array.isArray(d.shapes) ? d.shapes.filter(s => s && typeof s === 'object') : [];
+      S.note = typeof d.note === 'string' ? d.note : '';
+      for (const p of S.pins) {
+        if (typeof p.route !== 'string') p.route = p.url ? routeOf(p.url) : (p.path || here());
+        delete p.path;
+      }
+      for (const s of S.shapes) {
+        if (typeof s.route !== 'string') s.route = s.path || here();
+        delete s.path;
+      }
       S.undo = [...S.pins.map(p => ['pin', p]), ...S.shapes.map(s => ['shape', s])];
+      if (legacy) { save(); sessionStorage.removeItem(LEGACY_DRAFT_KEY); }
       return S.pins.length + S.shapes.length > 0;
     } catch { return false; }
   }
@@ -1185,8 +1303,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       context: CTX ? context : null,
       capture: {method: shot.method, ...(shot.error ? {error: shot.error} : {}), ...(shot.fallback ? {fallback: shot.fallback} : {}), ...(shot.surface ? {surface: shot.surface} : {})},
       note: S.note,
-      pins: S.pins.map(({el, fresh, fx, fy, path, ...p}) => ({...p, ...(p.url === location.href ? {url: undefined} : {})})),
-      shapes: S.shapes.map(({path, ...s}) => ({...s, ...attach({path, ...s})})),
+      pins: S.pins.map(({el, fresh, fx, fy, ...p}) => ({...p, ...(p.url === location.href ? {url: undefined} : {})})),
+      shapes: S.shapes.map(s => ({...s, ...attach(s)})),
       screenshot: shot.dataUrl || '',
     };
   }
@@ -1268,6 +1386,12 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     try { sessionStorage.setItem(SENT_KEY, JSON.stringify(S.sent)); } catch {}
   }
 
+  // How each pin state reads on a marker and in words. An unknown state (a
+  // newer inbox) shows as its own name, with no mark.
+  const MARK = {done: '✓', question: '?', declined: '✕'};
+  const mark = g => MARK[g.status] || '';
+  const STATE_WORDS = {done: 'done', question: 'the agent has a question', declined: 'declined by the agent'};
+
   // Tell the user when the agent answers a pin they sent from this tab,
   // whether the toolbar is open or not.
   function announce() {
@@ -1287,14 +1411,13 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     for (const id of Object.keys(S.sent)) if (!present.has(id)) delete S.sent[id];
     saveSent();
     if (!fresh.length) return;
-    const mark = g => (g.status === 'done' ? '✓' : g.status === 'question' ? '?' : '');
     const head = fresh.length === 1
-      ? `${esc(fresh[0].label)}.${fresh[0].n} ${mark(fresh[0])} ${fresh[0].status === 'question' ? 'the agent has a question' : 'done'}`
+      ? `${esc(fresh[0].label)}.${fresh[0].n} ${mark(fresh[0])} ${esc(STATE_WORDS[fresh[0].status] || fresh[0].status)}`
       : `The agent answered ${fresh.length} pins`;
     const cut = s => (s.length > 140 ? s.slice(0, 139) + '…' : s);
     const lines = fresh.slice(0, 3).map(g => `<small>${fresh.length > 1 ? `<b>${esc(g.label)}.${g.n} ${mark(g)}</b> ` : ''}${esc(cut(g.reply || g.note || ''))}</small>`).join('');
     const show = S.open && S.showReplies ? '' : '<button class="btn primary" data-act="show-replies">Show</button>';
-    toast(`<span class="msg"><b>${head}</b>${lines}</span>${show}`, fresh.some(g => g.status === 'question') ? 12000 : 6000);
+    toast(`<span class="msg"><b>${head}</b>${lines}</span>${show}`, fresh.some(g => g.status !== 'done') ? 12000 : 6000);
   }
 
   // While the agent works, look for its answers: every few seconds while a
@@ -1314,10 +1437,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
   function ghostPins() {
     const out = [];
     for (const b of S.batches) {
-      let path = '';
-      try { path = new URL(b.url).pathname; } catch {}
-      if (path !== location.pathname) continue;
-      for (const p of b.pins) out.push({...p, label: b.label, id: b.id});
+      // Each pin shows on the page it was made on. An older inbox does not
+      // send routes: then the batch's page stands for all its pins.
+      const fallback = routeOf(b.url);
+      for (const p of b.pins) if ((p.route || fallback) === here()) out.push({...p, label: b.label, id: b.id});
     }
     return out;
   }
@@ -1327,8 +1450,9 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     E.replies.hidden = !ghosts.length;
     E.replies.setAttribute('aria-pressed', String(S.showReplies));
     if (ghosts.length) {
-      const done = ghosts.filter(g => g.status === 'done').length, q = ghosts.filter(g => g.status === 'question').length;
-      E.replies.textContent = `Replies ${done}✓${q ? ` ${q}?` : ''}${ghosts.length - answered.length ? ` ${ghosts.length - answered.length}…` : ''}`;
+      const n = k => ghosts.filter(g => g.status === k).length;
+      const done = n('done'), q = n('question'), no = n('declined');
+      E.replies.textContent = `Replies ${done}✓${q ? ` ${q}?` : ''}${no ? ` ${no}✕` : ''}${ghosts.length - answered.length ? ` ${ghosts.length - answered.length}…` : ''}`;
     }
     E.ghosts.replaceChildren();
     if (!S.showReplies || !S.open) return;
@@ -1346,8 +1470,8 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
       } catch {}
       if (!v) continue;
       const n = document.createElement('button');
-      n.className = `pin ghost ${g.status}`;
-      n.textContent = `${g.label}.${g.n}${g.status === 'done' ? ' ✓' : g.status === 'question' ? ' ?' : ''}`;
+      n.className = `pin ghost ${/^[a-z]+$/.test(g.status) ? g.status : ''}`;
+      n.textContent = `${g.label}.${g.n}${mark(g) ? ' ' + mark(g) : ''}`;
       const w = n.textContent.length * 7 + 14;
       v = {x: v.x, y: v.y + 22};
       for (let hit = true; hit;) {
@@ -1365,14 +1489,15 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
     }
   }
   // A sent pin: the note, the conversation with the agent, and a box to
-  // answer its question or say a done pin is not fixed.
+  // answer its question, say a done pin is not fixed, or reopen a declined
+  // one (which needs a reason; the agent's stays in the thread).
   function showGhost(g, v) {
     closeEditor(true);
-    const word = {done: 'Done', question: 'Question', open: 'Open'}[g.status];
+    const word = {done: 'Done', question: 'Question', open: 'Open', declined: 'Declined'}[g.status] || String(g.status || 'Open');
     const thread = g.thread && g.thread.length ? g.thread : (g.reply ? [{from: 'agent', text: g.reply}] : []);
-    const verb = {question: 'Answer', done: 'Not fixed', open: 'Add'}[g.status];
-    const hint = {question: 'Your answer', done: 'What is still wrong? (optional)', open: 'Add to this pin'}[g.status];
-    E.pop.innerHTML = `<h4><b>${esc(g.label)} · pin ${g.n}</b><span>${word}</span><span class="src">${esc(g.source || '')}</span></h4>`
+    const verb = {question: 'Answer', done: 'Not fixed', declined: 'Reopen'}[g.status] || 'Add';
+    const hint = {question: 'Your answer', done: 'What is still wrong? (optional)', declined: 'Why it should be done after all'}[g.status] || 'Add to this pin';
+    E.pop.innerHTML = `<h4><b>${esc(g.label)} · pin ${g.n}</b><span>${esc(word)}</span><span class="src">${esc(g.source || '')}</span></h4>`
       + `<p>${esc(g.note || '(no note)')}</p>`
       + (thread.length
         ? thread.map(m => `<div class="reply ${m.from}"><small>${m.from === 'user' ? 'You' : 'Agent'}</small>${esc(m.text)}</div>`).join('')
@@ -1392,7 +1517,7 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 
   async function answer(g, text) {
     text = text.trim() || (g.status === 'done' ? 'Not fixed.' : '');
-    if (!text) { toast('Write your answer first'); return; }
+    if (!text) { toast(g.status === 'declined' ? 'Say why it should be done, to reopen it' : 'Write your answer first'); return; }
     const btn = E.pop.querySelector('[data-act="answer"]');
     if (btn) btn.disabled = true;
     try {

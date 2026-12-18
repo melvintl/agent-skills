@@ -128,7 +128,10 @@ LABEL_RE = re.compile(r"[A-Z]+")
 FEEDBACK_RE = re.compile(r"F([1-9][0-9]{0,5})")
 MAX_FEEDBACK = 64 * 1024 * 1024
 MAX_REPLY = 2000
-PIN_STATUSES = ("open", "done", "question")
+# open: for the agent to do; question: the agent asked, waiting for the user;
+# done and declined (with a reason) close the pin, until the user reopens it.
+PIN_STATUSES = ("open", "done", "question", "declined")
+CLOSED_STATUSES = ("done", "declined")
 # The browser overlay, served at /annotate.js for apps on other localhost ports.
 ANNOTATE_JS = Path(__file__).resolve().parent / "annotate" / "annotate.js"
 # Paths a page on another localhost port may call (see Handler._cors_origin).
@@ -294,6 +297,75 @@ def source_text(source) -> str:
             break
         out += f":{value}"
     return out
+
+
+def route_of(url: str) -> str:
+    """The page an overlay pin or drawing belongs to, as annotate.js's
+    routeOf() computes it: the URL's path, plus its hash when a hash router
+    owns it ("#/..." or "#!/..."), without any query. "" when the URL is not
+    an http(s) URL."""
+    try:
+        u = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return ""
+    route = u.path or "/"
+    if u.fragment.startswith(("/", "!/")):
+        route += "#" + u.fragment.split("?", 1)[0]
+    return route
+
+
+def _origin(url: str) -> str:
+    try:
+        u = urlsplit(str(url or ""))
+        return f"{u.scheme}://{u.netloc}".lower() if u.scheme in ("http", "https") and u.netloc else ""
+    except ValueError:
+        return ""
+
+
+def item_route(item: dict, batch_url: str, *, legacy_url: bool = True) -> str | None:
+    """The route of a pin or drawing in a batch. Its own `route` when it has
+    one; for older batches, a pin's own `url` (only if it is on the batch's
+    origin), else the batch URL. A drawing from before routes were recorded
+    has none: None, not a guess (legacy_url=False)."""
+    route = item.get("route")
+    if isinstance(route, str) and route.startswith("/") and route.isprintable():
+        return route
+    if not legacy_url:
+        return None
+    url = item.get("url")
+    if isinstance(url, str) and url and _origin(url) == _origin(batch_url) and route_of(url):
+        return route_of(url)
+    return route_of(batch_url) or None
+
+
+@contextlib.contextmanager
+def feedback_lock(folder: Path):
+    """Hold feedback/F<n>/.lock while reading and rewriting status.json. The
+    agent's CLI and the server (the user's answers) are separate processes,
+    so the in-process Store.lock alone would let one lose the other's update.
+    The same convention as a plan's lock (inboxapp/plans.py)."""
+    with open(folder / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def pin_counts(statuses) -> str:
+    """How far a batch's pins are, for `feedback list`: "2 open", "done",
+    "declined", "1 open, 1 declined" or "2 done, 1 declined". Questions count
+    as open: the pin is not settled."""
+    statuses = list(statuses)
+    left = sum(s not in CLOSED_STATUSES for s in statuses)
+    done, declined = statuses.count("done"), statuses.count("declined")
+    if left:
+        return f"{left} open" + (f", {declined} declined" if declined else "")
+    if not declined:
+        return "done"
+    return "declined" if not done else f"{done} done, {declined} declined"
 
 
 def pin_number(pin: dict, index: int) -> int:
@@ -1008,6 +1080,7 @@ class Store:
     def _feedback_summary(self, folder: Path, meta: dict, status: dict) -> dict:
         """What the web page and the overlay need: no HTML or styles."""
         states = status.get("pins", {}) if isinstance(status.get("pins"), dict) else {}
+        batch_url = str(meta.get("url") or "")
         pins = []
         for i, pin in enumerate(meta.get("pins") or []):
             if not isinstance(pin, dict):
@@ -1021,6 +1094,8 @@ class Store:
                 "selector": str(pin.get("selector") or ""),
                 "point": pin.get("point") if isinstance(pin.get("point"), dict) else None,
                 "rect": pin.get("rect") if isinstance(pin.get("rect"), dict) else None,
+                # The page the pin was made on, so its reply shows there.
+                "route": item_route(pin, batch_url) or "",
                 "status": st.get("status") if st.get("status") in PIN_STATUSES else "open",
                 "reply": str(st.get("reply") or ""),
                 "thread": pin_thread(st),
@@ -1085,13 +1160,19 @@ class Store:
         raise UserError(f"no feedback {ref.strip()} (current: {have})")
 
     def set_pin(self, folder: Path, n: int, status: str | None, reply: str | None) -> dict:
-        """Record the agent's status and reply for pin n; returns its entry."""
-        meta, current = self.read_feedback(folder)
-        numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
-        if n not in numbers:
-            have = ", ".join(map(str, numbers)) or "none"
-            raise UserError(f"{meta['label']} has no pin {n} (pins: {have})")
-        with self.lock:
+        """Record the agent's status and reply for pin n; returns its entry.
+        Declining needs a reason, which the user sees next to the pin."""
+        if status is not None and status not in PIN_STATUSES:
+            raise UserError(f"the status is one of {', '.join(PIN_STATUSES)}")
+        if status == "declined" and not (reply or "").strip():
+            raise UserError(f"declining pin {n} needs a reason: --reply \"why you won't change it\"")
+        with feedback_lock(folder), self.lock:
+            # Read inside the lock, so an answer written meanwhile is kept.
+            meta, current = self.read_feedback(folder)
+            numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
+            if n not in numbers:
+                have = ", ".join(map(str, numbers)) or "none"
+                raise UserError(f"{meta['label']} has no pin {n} (pins: {have})")
             entry = dict(current["pins"].get(str(n)) or {})
             if status:
                 entry["status"] = status
@@ -1107,15 +1188,16 @@ class Store:
 
     def answer_pin(self, folder: Path, n: int, text: str) -> dict:
         """Record the user's answer to the agent about pin n (to a question,
-        or "not fixed" on a done pin) and open the pin again."""
+        "not fixed" on a done pin, or why a declined pin should be done after
+        all) and open the pin again. The thread keeps what came before."""
         text = text.strip()[:MAX_REPLY]
         if not text:
             raise UserError("the answer is empty")
-        meta, current = self.read_feedback(folder)
-        numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
-        if n not in numbers:
-            raise UserError(f"{meta['label']} has no pin {n}")
-        with self.lock:
+        with feedback_lock(folder), self.lock:
+            meta, current = self.read_feedback(folder)
+            numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
+            if n not in numbers:
+                raise UserError(f"{meta['label']} has no pin {n}")
             entry = dict(current["pins"].get(str(n)) or {})
             entry["thread"] = [*pin_thread(entry), {"from": "user", "text": text, "at": now_iso()}]
             entry["status"] = "open"
@@ -1973,18 +2055,32 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
     else:
         why = f": {capture['error']}" if capture.get("error") else ""
         out.append(f"- Screenshot: none{why}")
-    if meta.get("note"):
-        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
-
     shapes = [s for s in meta.get("shapes") or [] if isinstance(s, dict)]
     pins = [p for p in meta.get("pins") or [] if isinstance(p, dict)]
+    # Pins and drawings can come from several pages of the app; the screenshot
+    # shows only the page Send was pressed on.
+    batch_route = route_of(url)
+    pin_routes = [item_route(p, url) for p in pins]
+    elsewhere = [pin_number(p, i) for i, p in enumerate(pins) if pin_routes[i] and batch_route and pin_routes[i] != batch_route]
+    if elsewhere:
+        nums = ", ".join(map(str, elsewhere))
+        out.append(
+            f"- Pages: pin{'s' if len(elsewhere) > 1 else ''} {nums} {'were' if len(elsewhere) > 1 else 'was'} made on another page "
+            f"than `{batch_route}`, where Send was pressed; the screenshot shows only `{batch_route}`"
+        )
+    if meta.get("note"):
+        out += ["", "Overall note:", "", *_quote(str(meta["note"]))]
     open_pins = 0
+    states_seen = []
     for i, pin in enumerate(pins):
         n = pin_number(pin, i)
         st = states.get(str(n)) if isinstance(states.get(str(n)), dict) else {}
         state = st.get("status") if st.get("status") in PIN_STATUSES else "open"
-        open_pins += state != "done"
+        open_pins += state not in CLOSED_STATUSES
+        states_seen.append(state)
         out += ["", f"## Pin {n} · {state}", "", *_quote(str(pin.get("note") or "")), ""]
+        if n in elsewhere:
+            out.append(f"- Page: `{pin_routes[i]}` (not the page in the screenshot)")
         thread = pin_thread(st)
         if len(thread) == 1 and thread[0]["from"] == "agent":
             out.append(f"- Your reply: {thread[0]['text']}")
@@ -2034,6 +2130,11 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
                 if src:
                     bits.append(f"source `{src}`")
                 line += ", over " + ", ".join(b for b in bits if b)
+            route = item_route(s, url, legacy_url=False)
+            if route and batch_route and route != batch_route:
+                line += f" (on `{route}`, not the page in the screenshot)"
+            elif not route and elsewhere:
+                line += " (the page it was drawn on was not recorded)"
             out.append(line)
 
     out += ["", "---", ""]
@@ -2041,12 +2142,17 @@ def feedback_markdown(folder: Path, meta: dict, status: dict, here: dict | None 
         out.append("No pins in this batch; the drawings and note above are the feedback.")
     elif open_pins:
         out.append(
-            f"For each pin that is not done: open its Source, make the change, then record it with "
+            f"For each pin that is not done or declined: open its Source, make the change, then record it with "
             f"`screenshot-inbox feedback {label} --pin N --status done --reply \"what you changed\"` "
-            f"(or `--status question --reply \"your question\"`). The user sees the replies next to the pins in the page."
+            f"(or `--status question --reply \"your question\"`, or `--status declined --reply \"why not\"` when you will not make the change). "
+            f"The user sees the replies next to the pins in the page."
         )
-    else:
+    elif "declined" not in states_seen:
         out.append("Every pin is done.")
+    elif "done" not in states_seen:
+        out.append("Every pin was declined; nothing is left to change unless the user reopens one.")
+    else:
+        out.append(f"Every pin is closed: {pin_counts(states_seen)}; nothing is left to change unless the user reopens one.")
     return "\n".join(out) + "\n"
 
 
@@ -2073,11 +2179,10 @@ def cmd_feedback(args) -> None:
         now = time.time()
         for i in items:
             pins = len(i["pins"])
-            left = sum(p["status"] != "done" for p in i["pins"])
-            count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {left} open" if pins and left else ", done" if pins else "")
+            count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {pin_counts(p['status'] for p in i['pins'])}" if pins else "")
             page = re.sub(r"^https?://", "", i["url"])
             where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
-            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<16} {page}" + (f"  ({where})" if where else ""))
+            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<18} {page}" + (f"  ({where})" if where else ""))
         return
     if args.here:
         raise UserError("--here only goes with `feedback list`")
@@ -2097,6 +2202,8 @@ def cmd_feedback(args) -> None:
             raise UserError("--status and --reply need --pin N")
         if not args.status and args.reply is None:
             raise UserError("--pin needs --status and/or --reply")
+        if args.status == "declined" and not (args.reply or "").strip():
+            raise UserError(f"declining pin {args.pin} needs a reason: --reply \"why you won't change it\"")
         entry = store.set_pin(folder, args.pin, args.status, args.reply)
         print(f"{folder.name} pin {args.pin}: {entry.get('status', 'open')}" + (f" — {entry['reply']}" if entry.get("reply") else ""))
         return
@@ -2307,8 +2414,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("feedback", help="print feedback sent from the browser overlay, e.g. F3, latest or list")
     p.add_argument("target", nargs="?", default="latest", metavar="F3|latest|list|PATH")
     p.add_argument("--pin", type=int, metavar="N", help="the pin to update")
-    p.add_argument("--status", choices=PIN_STATUSES, help="mark the pin open, done or question")
-    p.add_argument("--reply", help="what you did, or your question; the user sees it next to the pin")
+    p.add_argument("--status", choices=PIN_STATUSES, help="mark the pin open, done, question or declined (declined needs --reply with the reason)")
+    p.add_argument("--reply", help="what you did, your question or why you declined; the user sees it next to the pin")
     p.add_argument("--json", action="store_true", help="print the stored batch as JSON")
     p.add_argument("--here", action="store_true", help="with list: only batches from the checkout you are in")
     p.set_defaults(func=cmd_feedback)

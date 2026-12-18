@@ -963,15 +963,21 @@ async function doClear() {
 /* ------------------------------------------------------- feedback grid */
 
 const fNodes = new Map();
-const PIN_MARK = {done: '✓', question: '?'};
+// A pin is open (the agent's to do), a question (waiting for you), or
+// closed: done, or declined with the agent's reason. Any other state, from a
+// newer inbox, counts as open.
+const PIN_MARK = {done: '✓', question: '?', declined: '✕'};
+const PIN_CLOSED = new Set(['done', 'declined']);
+const pinOpen = p => p.status !== 'question' && !PIN_CLOSED.has(p.status);
 function pinCounts(it) {
   const n = k => it.pins.filter(p => p.status === k).length;
-  return {done: n('done'), question: n('question'), open: n('open')};
+  return {done: n('done'), declined: n('declined'), question: n('question'), open: it.pins.filter(pinOpen).length};
 }
 function statusHtml(it) {
   if (!it.pins.length) return `${it.shapes} drawing${it.shapes === 1 ? '' : 's'}`;
   const c = pinCounts(it), bits = [];
   if (c.done) bits.push(`<span class="done">${c.done} ✓</span>`);
+  if (c.declined) bits.push(`<span class="declined" title="declined by the agent">${c.declined} ✕</span>`);
   if (c.question) bits.push(`<span class="question">${c.question} ?</span>`);
   if (c.open) bits.push(`${c.open} open`);
   return bits.join(' · ');
@@ -1015,7 +1021,8 @@ const fPillHtml = it => `<span class="wpill" style="--h:${hue(it.key)}" title="$
 // filters the tab to that worktree.
 function fSection(items) {
   const first = items[0], n = document.createElement('section');
-  const open = items.reduce((k, it) => k + it.pins.filter(p => p.status !== 'done').length, 0);
+  // Not settled yet: open pins and questions.
+  const open = items.reduce((k, it) => k + it.pins.filter(p => !PIN_CLOSED.has(p.status)).length, 0);
   n.className = 'wsec'; n.dataset.key = first.key;
   n.innerHTML = `<header class="whead"><button class="wpill" data-key="${esc(first.key)}" style="--h:${hue(first.key)}" title="${esc(fHome(first))}">${esc(fWhere(first))}</button>`
     + (first.branch && first.branch !== first.worktree ? `<span class="wbranch">${esc(first.branch)}</span>` : '')
@@ -1106,12 +1113,15 @@ const FF = filterBar('feedback', {
   view: E.vFeedback, none: E.fEmpty, nomatch: E.fNomatch,
   time: 'any', placeholder: 'Search notes, pages, worktrees…',
   noun: ['batch', 'batches'], group: 'worktree', sub: 'worktrees', subOf: it => it.worktree || '(no worktree)',
-  // Open: a pin not done yet, or only drawings. A batch can be both open and
-  // have questions.
+  // Open: a pin for the agent to do, or only drawings. Questions wait for
+  // you. Done: every pin done. Declined: some pin declined by the agent.
+  // Closed: every pin done or declined. A batch can be in several.
   statuses: [
-    ['open', 'Open', 'open batches', it => !it.pins.length || it.pins.some(p => p.status === 'open')],
+    ['open', 'Open', 'open batches', it => !it.pins.length || it.pins.some(pinOpen)],
     ['question', 'Questions', 'batches with questions', it => it.pins.some(p => p.status === 'question')],
     ['done', 'Done', 'batches with every pin done', it => it.pins.length > 0 && it.pins.every(p => p.status === 'done')],
+    ['declined', 'Declined', 'batches with a declined pin', it => it.pins.some(p => p.status === 'declined')],
+    ['closed', 'Closed', 'batches with every pin done or declined', it => it.pins.length > 0 && it.pins.every(p => PIN_CLOSED.has(p.status))],
   ],
 });
 

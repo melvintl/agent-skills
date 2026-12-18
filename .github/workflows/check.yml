@@ -18,5 +18,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install the overlay's browser test dependencies
+        working-directory: screenshot-inbox/annotate
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
       - name: Run checks
+        env:
+          INBOX_BROWSER_TESTS: require
         run: make check

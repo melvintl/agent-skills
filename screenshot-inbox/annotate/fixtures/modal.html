@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Modal fixture</title>
+<script>window.__INBOX_ANNOTATE__ = {root: '__ROOT__', attr: 'data-src', project: 'fixture', worktree: 'main'};</script>
+<style>
+  body { font: 16px/1.4 sans-serif; margin: 24px; }
+  dialog { padding: 24px; }
+  dialog button, dialog input { margin: 6px; font: inherit; }
+  #clip { width: 320px; height: 220px; overflow: hidden; transform: translate(40px, 20px) scale(0.9); }
+  #trap { position: fixed; left: 200px; top: 150px; padding: 24px; background: #eef; border: 2px solid #446; }
+  #trap[hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Modal fixture</h1>
+<p id="plain" data-src="src/Page.tsx:10:3">Ordinary content outside any modal</p>
+<button id="open" data-src="src/Page.tsx:12:3">Open dialog</button>
+<button id="open-stack">Open stacked dialogs</button>
+<button id="open-clip">Open clipped dialog</button>
+<button id="open-trap">Open focus trap</button>
+<button id="after">After</button>
+
+<dialog id="dlg">
+  <h2>Native modal</h2>
+  <button id="inside" data-src="src/Dialog.tsx:20:5">Inside button</button>
+  <input id="field" value="">
+  <button id="close">Close</button>
+</dialog>
+
+<!-- In the DOM, top comes before base; it is opened after it. -->
+<dialog id="top">
+  <p>Top dialog</p>
+  <button id="top-btn" data-src="src/Top.tsx:4:5">Top button</button>
+  <button id="top-close">Close top</button>
+</dialog>
+<dialog id="base">
+  <p>Base dialog, laid out unlike the top one so their buttons do not overlap</p>
+  <button id="open-top">Open top</button>
+  <p>&nbsp;</p>
+  <button id="base-btn" data-src="src/Base.tsx:4:5">Base button</button>
+</dialog>
+
+<dialog id="clip">
+  <button id="clip-btn" data-src="src/Clip.tsx:3:5">Clipped dialog button</button>
+</dialog>
+
+<!-- A focus trap that holds focus in the capture phase, as trap libraries do. -->
+<div id="trap" role="dialog" aria-modal="true" hidden>
+  <p>Focus trap</p>
+  <button id="trap-a" data-src="src/Trap.tsx:5:5">Trap first</button>
+  <input id="trap-field">
+  <button id="trap-b">Trap last</button>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  window.events = [];
+  const log = e => window.events.push(e);
+
+  $('open').onclick = () => $('dlg').showModal();
+  $('close').onclick = () => $('dlg').close();
+  // A click on the backdrop lands on the dialog element itself.
+  $('dlg').addEventListener('click', e => { if (e.target === $('dlg')) { log('backdrop-close'); $('dlg').close(); } });
+  $('dlg').addEventListener('close', () => log('dlg-close'));
+
+  $('open-stack').onclick = () => $('base').showModal();
+  $('open-top').onclick = () => $('top').showModal();
+  $('top-close').onclick = () => $('top').close();
+  $('open-clip').onclick = () => $('clip').showModal();
+
+  let opener = null;
+  const inTrap = n => n && $('trap').contains(n);
+  function openTrap() {
+    opener = document.activeElement;
+    $('trap').hidden = false;
+    $('trap-a').focus();
+    document.addEventListener('focusin', holdFocus, true);
+    document.addEventListener('keydown', trapKeys, true);
+    document.addEventListener('pointerdown', outside, true);
+  }
+  function closeTrap(why) {
+    log('trap-close:' + why);
+    $('trap').hidden = true;
+    document.removeEventListener('focusin', holdFocus, true);
+    document.removeEventListener('keydown', trapKeys, true);
+    document.removeEventListener('pointerdown', outside, true);
+    if (opener) opener.focus();
+  }
+  function holdFocus(e) {
+    if (!inTrap(e.target)) { log('trap-refocus'); $('trap-a').focus(); }
+  }
+  function trapKeys(e) {
+    if (e.key === 'Escape') { closeTrap('escape'); return; }
+    if (e.key !== 'Tab') return;
+    const items = [$('trap-a'), $('trap-field'), $('trap-b')];
+    const i = items.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); items[items.length - 1].focus(); }
+    else if (!e.shiftKey && i === items.length - 1) { e.preventDefault(); items[0].focus(); }
+  }
+  // Outside means the event's path does not pass through the trap, which
+  // also holds for content in shadow roots inside it.
+  function outside(e) {
+    if (!e.composedPath().includes($('trap'))) closeTrap('outside');
+  }
+  $('open-trap').onclick = openTrap;
+</script>
+<script src="__INBOX__/annotate.js" defer></script>
+</body>
+</html>
