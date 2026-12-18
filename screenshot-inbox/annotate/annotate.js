@@ -145,10 +145,10 @@ button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cu
 .pin{position:absolute;left:0;top:0;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;pointer-events:auto;display:grid;place-items:center;
   background:var(--ink);color:#fff;font:700 12px/1 ui-sans-serif,-apple-system,sans-serif;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}
 .pin.editing{outline:3px solid rgba(229,72,77,.35)}
-.pin.ghost{width:auto;min-width:24px;padding:0 6px;border-radius:12px;background:#6b717c;font-size:11px;opacity:.92}
+.pin.ghost{width:auto;min-width:24px;padding:0 6px;border-radius:12px;background:#6b717c;font-size:11px;opacity:.92;white-space:nowrap}
 .pin.ghost.done{background:var(--done)}
 .pin.ghost.question{background:var(--question)}
-.pin.ghost.declined{background:var(--declined);color:#dcdfe4;border-style:dashed;text-decoration:line-through}
+.pin.ghost.declined{background:var(--declined);color:#fff}
 .pop{position:fixed;left:0;top:0;width:320px;max-width:calc(100vw - 16px);pointer-events:auto;padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow)}
 .pop h4{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--dim);display:flex;gap:6px;align-items:baseline;min-width:0}
 .pop h4 b{color:var(--ink)}
