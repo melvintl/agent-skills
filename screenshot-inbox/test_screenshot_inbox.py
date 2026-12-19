@@ -1090,6 +1090,91 @@ class DeclinedTest(unittest.TestCase):
         for label, listed in labels:
             self.assertRegex(listing, rf"(?m)^{label} +just now +{re.escape(listed)} ", listing)
 
+    def test_list_lines_up_the_pages_whatever_the_counts(self):
+        pins = [{"n": i + 1, "note": f"pin {i + 1}", "tag": "p", "selector": f"#p{i + 1}"} for i in range(3)]
+        folder = Path(self.store.add_feedback(batch(pins=pins, shapes=[]), "http://localhost:5173")["path"])
+        self.store.set_pin(folder, 1, "declined", "No.")
+        self.store.set_pin(folder, 2, "done", "Yes.")
+        self.store.add_feedback(batch(pins=[], shapes=[], note="Just a note"), "http://localhost:5173")
+        lines = self.run_cli("feedback", "list").stdout.splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(any("3 pins, 1 open, 1 declined" in l for l in lines), lines)
+        self.assertEqual({l.index("localhost:5173") for l in lines}, {lines[0].index("localhost:5173")}, "\n".join(lines))
+
+    def test_a_new_state_drops_the_reply_about_the_old_one(self):
+        self.store.set_pin(self.folder, 1, "declined", "The design system fixes this padding.")
+        entry = self.store.set_pin(self.folder, 1, "done", None)
+        self.assertNotIn("reply", entry)
+        self.assertEqual([m["text"] for m in entry["thread"]], ["The design system fixes this padding."])
+        meta, status = self.store.read_feedback(self.folder)
+        pin = self.store._feedback_summary(self.folder, meta, status)["pins"][0]
+        self.assertEqual((pin["status"], pin["reply"]), ("done", ""))
+        r = self.run_cli("feedback", "F1", "--pin", "1", "--status", "done")
+        self.assertEqual(r.stdout, "F1 pin 1: done\n", r.stderr)
+
+        # The same state again, or a reply with it, keeps or replaces the reply.
+        self.store.set_pin(self.folder, 1, "question", "Which blue?")
+        self.assertEqual(self.store.set_pin(self.folder, 1, "question", None)["reply"], "Which blue?")
+        self.assertEqual(self.store.set_pin(self.folder, 1, "done", "Brand blue now")["reply"], "Brand blue now")
+
+        # A reply written before threads moves into the thread before it goes.
+        si.write_json(self.folder / "status.json", {"pins": {"2": {"status": "question", "reply": "Which button?"}}})
+        entry = self.store.set_pin(self.folder, 2, "done", None)
+        self.assertNotIn("reply", entry)
+        self.assertEqual([(m["from"], m["text"]) for m in entry["thread"]], [("agent", "Which button?")])
+
+    def test_a_batch_cleared_during_an_update_is_a_one_line_error(self):
+        gone = "feedback F1 was cleared or deleted: it is no longer in the inbox"
+        read = self.store.read_feedback
+        elsewhere = self.tmp / "moved"
+
+        # Moved after the read, before status.json is written.
+        def read_then_move(folder):
+            out = read(folder)
+            shutil.move(str(folder), str(elsewhere))
+            return out
+        self.store.read_feedback = read_then_move
+        with self.assertRaisesRegex(si.UserError, gone):
+            self.store.set_pin(self.folder, 1, "done", "fixed")
+        with self.assertRaisesRegex(si.UserError, gone):
+            self.store.answer_pin(self.folder, 1, "still wrong")     # gone before the lock
+        self.assertFalse(self.folder.exists(), "no half-empty batch is left behind")
+        shutil.move(str(elsewhere), str(self.folder))
+        self.store.read_feedback = read
+
+        # Through the server: the page gets a 400 with the reason.
+        server = si.Server(("127.0.0.1", 0), si.make_handler(self.store, "127.0.0.1", 0, None))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        item_id = self.store.snapshot()[0]["feedback"][0]["id"]
+        find = self.store.feedback_by_id
+        def find_then_clear(item_id):                                # cleared between lookup and answer
+            item = find(item_id)
+            self.store.clear_feedback()
+            return item
+        self.store.feedback_by_id = find_then_clear
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/api/feedback/answer", json.dumps({"id": item_id, "pin": 1, "text": "Do it"}),
+                     {"X-Screenshot-Inbox": "1", "Content-Type": "application/json", "Origin": "http://localhost:5173"})
+        r = conn.getresponse()
+        body = json.loads(r.read())
+        conn.close()
+        self.assertEqual((r.status, body["error"]), (400, gone))
+
+        # Any other missing file is still a real error.
+        self.store.feedback_by_id = find
+        folder = Path(self.store.add_feedback(batch(), "http://localhost:5173")["path"])
+        def lose_status(folder):
+            out = read(folder)
+            (folder / "status.json").unlink(missing_ok=True)
+            folder.joinpath("status.json").mkdir()                    # the write cannot replace it
+            return out
+        self.store.read_feedback = lose_status
+        with self.assertRaises(OSError) as cm:
+            self.store.set_pin(folder, 1, "done", "fixed")
+        self.assertNotIsInstance(cm.exception, si.UserError)
+
     def test_reopening_a_declined_pin_keeps_the_reason(self):
         self.store.set_pin(self.folder, 1, "declined", "Out of scope for this page.")
         self.store.answer_pin(self.folder, 1, "It is in scope: the spec says so.")

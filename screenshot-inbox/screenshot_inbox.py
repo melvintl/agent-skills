@@ -1159,6 +1159,20 @@ class Store:
         have = ", ".join(names) or "none yet"
         raise UserError(f"no feedback {ref.strip()} (current: {have})")
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _batch_gone(folder: Path):
+        """A batch cleared or deleted while a pin was being updated: say so
+        (a UserError, so the CLI prints one line and the server answers 400)
+        instead of a FileNotFoundError traceback. Any other missing file is
+        still an error."""
+        try:
+            yield
+        except FileNotFoundError as e:
+            if (folder / "batch.json").is_file():
+                raise
+            raise UserError(f"feedback {folder.name} was cleared or deleted: it is no longer in the inbox") from e
+
     def set_pin(self, folder: Path, n: int, status: str | None, reply: str | None) -> dict:
         """Record the agent's status and reply for pin n; returns its entry.
         Declining needs a reason, which the user sees next to the pin."""
@@ -1166,7 +1180,7 @@ class Store:
             raise UserError(f"the status is one of {', '.join(PIN_STATUSES)}")
         if status == "declined" and not (reply or "").strip():
             raise UserError(f"declining pin {n} needs a reason: --reply \"why you won't change it\"")
-        with feedback_lock(folder), self.lock:
+        with self._batch_gone(folder), feedback_lock(folder), self.lock:
             # Read inside the lock, so an answer written meanwhile is kept.
             meta, current = self.read_feedback(folder)
             numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
@@ -1175,6 +1189,11 @@ class Store:
                 raise UserError(f"{meta['label']} has no pin {n} (pins: {have})")
             entry = dict(current["pins"].get(str(n)) or {})
             if status:
+                if status != entry.get("status", "open") and reply is None:
+                    # The last reply was about the old state (a reason to
+                    # decline, a question): drop it, keeping it in the thread.
+                    entry["thread"] = pin_thread(entry)
+                    entry.pop("reply", None)
                 entry["status"] = status
             if reply is not None:
                 reply = reply.strip()[:MAX_REPLY]
@@ -1193,7 +1212,7 @@ class Store:
         text = text.strip()[:MAX_REPLY]
         if not text:
             raise UserError("the answer is empty")
-        with feedback_lock(folder), self.lock:
+        with self._batch_gone(folder), feedback_lock(folder), self.lock:
             meta, current = self.read_feedback(folder)
             numbers = [pin_number(p, i) for i, p in enumerate(meta["pins"]) if isinstance(p, dict)]
             if n not in numbers:
@@ -2177,12 +2196,17 @@ def cmd_feedback(args) -> None:
             print(f"No feedback from this checkout ({here}); `feedback list` shows all {total}.")
             return
         now = time.time()
-        for i in items:
-            pins = len(i["pins"])
-            count = f"{pins} pin{'s' if pins != 1 else ''}" + (f", {pin_counts(p['status'] for p in i['pins'])}" if pins else "")
+        counts = [
+            f"{len(i['pins'])} pin{'s' if len(i['pins']) != 1 else ''}"
+            + (f", {pin_counts(p['status'] for p in i['pins'])}" if i["pins"] else "")
+            for i in items
+        ]
+        # As wide as the longest count, so the pages line up.
+        width = max(map(len, counts), default=0)
+        for i, count in zip(items, counts):
             page = re.sub(r"^https?://", "", i["url"])
             where = ", ".join(filter(None, [i["project"] + (f" › {i['worktree']}" if i["worktree"] else ""), "this checkout" if i["here"] else ""]))
-            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<18} {page}" + (f"  ({where})" if where else ""))
+            print(f"{i['label']:<4} {ago(now - i['t'] / 1000):<9} {count:<{width}} {page}" + (f"  ({where})" if where else ""))
         return
     if args.here:
         raise UserError("--here only goes with `feedback list`")
