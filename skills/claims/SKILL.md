@@ -14,6 +14,13 @@ can run. Workers end with claims, reviewers give each claim one verdict, and
 you route by verdicts instead of judging the diff. The checks are kept, so
 they can be run again once a batch has merged.
 
+Never read the diff or the changed code, even though the coordinator skill
+says to review output before merging: under this skill, the verdicts are that
+review. Once you read the code you start judging it, and disputes get settled
+by you instead of by evidence. If a verdict looks wrong, send it back to the
+reviewer with your reason. Running a sandboxed reviewer's scripts for it is
+fine; it still decides the verdict.
+
 ## Claim format
 
 ```
