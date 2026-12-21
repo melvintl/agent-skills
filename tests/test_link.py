@@ -227,12 +227,13 @@ class LinkTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         out = result.stdout
-        self.assertRegex(out, r"missing\s+claude\s+shared")
+        self.assertRegex(out, r"not linked\s+claude\s+shared")
         self.assertRegex(out, r"blocked\s+pi\s+shared")
         self.assertRegex(out, r"stale\s+claude\s+pi-only")
         self.assertRegex(out, r"ok\s+pi\s+pi-only")
         self.assertRegex(out, r"deps\s+-\s+skills/node")
         self.assertRegex(out, r"clash\s+pi\s+node")
+        self.assertIn("all but the 2 marked blocked or clash", out)
         self.assertFalse((self.claude / "shared").exists())
         self.assertTrue((self.claude / "pi-only").is_symlink())
 
@@ -276,7 +277,18 @@ class LinkTest(unittest.TestCase):
         self.command()
         result = self.run_link("--doctor")
         self.assertEqual(result.returncode, 1)
-        self.assertRegex(result.stdout, r"missing\s+bin\s+screenshot-inbox")
+        self.assertRegex(result.stdout, r"not linked\s+bin\s+screenshot-inbox")
+        self.assertIn("4 problem(s); run 'make link' to fix them", result.stdout)
+
+    def test_doctor_says_when_only_manual_fixes_remain(self):
+        self.link()
+        (self.claude / "shared").unlink()
+        (self.claude / "shared").mkdir()
+
+        result = self.run_link("--doctor")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("1 problem(s); fix the ones marked blocked or clash by hand", result.stdout)
 
     def test_unknown_option_is_a_usage_error(self):
         result = self.run_link("--force")
