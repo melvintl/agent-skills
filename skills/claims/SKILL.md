@@ -58,13 +58,16 @@ Say which level you picked, in one line, when you dispatch.
 Any agent can review. A different model or harness from the builder's gives
 a more independent read.
 
-- **Know what its sandbox allows** before the first R2, and adapt:
+- **Know what its sandbox allows** when you spawn it, and adapt:
+  - Writing outside its worktree (`mktemp -d /tmp/...`) raises a prompt:
+    when you spawn it, before R1 (or the first R2 at the light level), make
+    `.workmux/tmp/` (scratch) in its worktree.
   - It can't check out commits in its worktree: you do it before each round,
     `git -C <reviewer worktree> checkout -f --detach <sha>`, and name the SHA
     in R2.
   - It can't check out the base either, yet R2 needs the base to show a fix
     failing without it. Before the first R2, export the base source into its
-    worktree: make `.workmux/base/` and `.workmux/tmp/` (scratch) there, then
+    worktree: make `.workmux/base/` there, then
     `git -C <reviewer worktree> archive <base> <source dirs> | tar -x -C
     <reviewer worktree>/.workmux/base`. Tell it to put `.workmux/base`
     first on the import path for a base run and print which copy loaded: a
@@ -248,6 +251,9 @@ not look for it: don't open other worktrees, branches or PRs, don't use
 that list them (`git log --all`, `git branch -a`).
 
 <the task, verbatim, as the worker got it>
+
+<if it's sandboxed: "Use `.workmux/tmp/` for scratch. Run no command that
+raises a permission prompt; nobody will answer it.">
 
 Read the code to learn its shape, tests and conventions. Then write
 `.workmux/V-CLAIMS.md` at your worktree root (git-ignored; don't commit it):
