@@ -43,8 +43,8 @@ can't run here: credentials, hardware, a UI the reviewer can't drive);
 
 Say which level you picked, in one line, when you dispatch.
 
-- **Light (default).** The worker ends with claims (template W). A reviewer,
-  if you use one, starts once the work is committed (R2, with no V claims).
+- **Light (default).** The worker ends with claims (template W). Once its
+  work is committed, a reviewer checks them (R2, with no V claims).
 - **Strict.** Also start a reviewer at dispatch time that writes its own
   claims before any build exists (R1), then checks the build (R2). Use it when
   the change alters a rule much other code relies on (pricing, ordering,
@@ -59,12 +59,12 @@ Any agent can review. A different model or harness from the builder's gives
 a more independent read.
 
 - **Know what its sandbox allows** when you spawn it, and adapt:
-  - Writing outside its worktree (`mktemp -d /tmp/...`) raises a prompt:
-    when you spawn it, before R1 (or the first R2 at the light level), make
-    `.workmux/tmp/` (scratch) in its worktree.
-  - It can't check out commits in its worktree: you do it before each round,
-    `git -C <reviewer worktree> checkout -f --detach <sha>`, and name the SHA
-    in R2.
+  - Writing outside its worktree can raise a prompt: right after you spawn
+    it, make `.workmux/tmp/` (scratch) in its worktree.
+  - It may not be able to check out commits in its worktree, so you always
+    do it, before each round:
+    `git -C <reviewer worktree> checkout -f --detach <sha>`. Name the SHA in
+    R2.
   - It can't check out the base either, yet R2 needs the base to show a fix
     failing without it. Before the first R2, export the base source into its
     worktree: make `.workmux/base/` there, then
@@ -79,10 +79,11 @@ a more independent read.
   - A test that fails only inside its sandbox fails on the base too, so the
     base comparison in R2 already discounts it.
 - **Never answer another agent's permission prompt,** by keystroke or by
-  script: those prompts are the user's control over that agent. Write
-  prompts that need no command that raises one (stage what it needs, as
-  above). If one stalls on a prompt anyway, tell the user which command it
-  wants and let them decide.
+  script, even though the coordinator skill says to capture a waiting
+  dialog "before answering it yourself": those prompts are the user's
+  control over that agent. Write prompts that need no command that raises
+  one (stage what it needs, as above). If one stalls on a prompt anyway,
+  tell the user which command it wants and let them decide.
 - **Independence is by instruction.** A reviewer that can read the builder's
   worktree, or run `workmux`, `tmux` or `gh`, could look at the build early.
   R1 tells it not to.
@@ -94,6 +95,11 @@ a more independent read.
 
 ## Dispatch
 
+- Confirm `.workmux/` is ignored in the project
+  (`git check-ignore -q .workmux/x`); if not, add `.workmux/` to the repo's
+  `.git/info/exclude`. The templates tell agents it is, and an unignored
+  claims file fails the clean-tree test at collection.
+- Record the base SHA (`git rev-parse <base>`); Land needs it.
 - Write the task into the worker's prompt as usual, then append template W.
 - If the project records rules that must always hold (in CLAUDE.md or
   AGENTS.md, a doc, or property tests), name the ones this area touches in R1,
@@ -103,7 +109,9 @@ a more independent read.
   dispatch that changing them mid-batch invalidates verdicts.
 - Strict: spawn the reviewer with R1 in the same turn as the worker, in its own
   worktree (e.g. `review-<handle>`) on the same base. Never fork it from your
-  session or the worker's.
+  session or the worker's. Light: spawn it the same way once the work is
+  committed, without a prompt, and send R2 when its worktree is prepared
+  (the checkout and staging under Reviewers).
 - Don't show the worker the reviewer's V claims. A worker that sees the test
   builds to the test.
 
@@ -119,15 +127,24 @@ back if:
 - a check runs a script kept outside the repo and the worktree's
   `.workmux/checks/` (a session scratch dir, /tmp): the reviewer may not be
   able to read it, and the batch re-run won't find it;
-- `git status --porcelain` in its worktree isn't empty (the reviewer checks
-  out the branch, so it can't see uncommitted work).
+- `git status --porcelain` in its worktree isn't empty (the reviewer sees
+  only committed work);
+- `## Not done` lists part of the task (or ask the user whether to land
+  without it).
+
+Read the worker's `## Not done` and, at the strict level, the
+`## Ambiguities` R1 wrote. A choice between readings of the task that changes
+what gets built is the user's, not yours and not the agent's: ask in one
+batch before the first review round (ambiguities: as soon as R1 finishes,
+while the worker builds) and send the answer to both agents.
 
 Copy the worker's claims, and at the strict level the reviewer's V claims, to
-`.workmux/claims/<handle>.md` in your own checkout (confirm it's ignored with
-`git check-ignore -q .workmux/x`), and its `.workmux/checks/` to
-`.workmux/claims/probes/<handle>/builder/`. Copy R1's output before you send
-R2: from then on the V claims are fixed. The reviewer may add N claims but not
-drop or reword V claims.
+`.workmux/claims/<handle>.md` in your own checkout; copy the worker's claims
+again after each fix round. Before the first review round, copy the worker's
+`.workmux/checks/` both to `.workmux/claims/probes/<handle>/builder/` and to
+the same path in the reviewer's worktree, so each check runs as written. Copy
+R1's output before you send R2: from then on the V claims are fixed. The
+reviewer may add N claims but not drop or reword V claims.
 
 ## Review and route
 
@@ -140,12 +157,15 @@ Route by verdict:
 
 - **failed / unverified** (including N claims this change introduced): send
   the worker template F with only those claims and the reviewer's evidence.
-  Copy only the probe files their checks use into the worker's worktree
-  (`.workmux/fix-r<n>/`) and point F there, not at the whole probes
-  directory: the rest check V claims the worker mustn't build to. When it's
-  done, start the next round.
-- **pre-existing:** doesn't block. Log it where the project logs bugs, or
-  report it. Later rounds don't re-check it.
+  If review round 2 or a later one still has a failed or unverified claim,
+  the fix prompt that follows carries F's redesign line. Copy only the probe
+  files their checks use into the worker's worktree (`.workmux/fix-r<n>/`)
+  and point F there, not at the whole probes directory: the rest check V
+  claims the worker mustn't build to. When it's done, start the next round.
+- **pre-existing:** doesn't block, unless a V or B claim fails on it: then
+  the task covers it, and it goes to the worker with that claim. Otherwise
+  log it where the project logs bugs, or report it. Later rounds don't
+  re-check it.
 - **failed V or B claim with source "extra":** the reviewer's expectation,
   not the task's. Report it; it blocks only if the user says so. This never
   covers an N claim this change introduced, whatever its source says: a
@@ -156,8 +176,9 @@ Route by verdict:
   (accepted: <the user's condition>)`, never as verified, and never tell a
   reviewer to mark it verified. Check the condition (e.g. CI green) when you
   land.
-- **spec-ambiguous:** the user decides. Don't answer it yourself, because the
-  answer changes the task. Send their answer to both agents.
+- **spec-ambiguous**, or a worker's question that changes what gets built:
+  the user decides. Don't answer it yourself, because the answer changes the
+  task. Send their answer to both agents.
 
 **Rounds converge, or stop.**
 
@@ -165,51 +186,58 @@ Route by verdict:
   claim but hunts only in what the fix rounds changed. Without that, each
   round digs deeper into code the last one already passed, and the rounds
   never end. What this misses is the batch re-run's job.
-- **Ask for a redesign, not another patch,** when the same behaviour fails in
-  two rounds, even under a new claim ID (an N claim in the area a claim
-  failed in last round counts), or a fix round breaks the behaviour it was
-  fixing: send template F with its redesign line.
 - **Review round 3 is the last** without the user's say. If it still has
   failed or unverified claims, ask with concrete options: land the verified
   part and drop the rest, ask for a redesign, or allow N more rounds (say how
   many). Only an answer to that question approves more rounds; "keep going"
   doesn't, and approval for one more round covers only that round.
 
-**Done** when every V and B claim is verified (or blocked and accepted by the
-user) and no failed N claim is left, whatever its source. Landing with one
-needs the user's answer to a question that names it; reporting it afterwards
-isn't enough. Report each piece of work in one line, e.g. "fix-parser: 9 of 9
+**Done** when every V and B claim is verified, blocked and accepted by the
+user, or a failed `extra` claim you have reported, and no N claim this change
+introduced is failed or unverified. Landing with one of those needs the
+user's answer to a question that names it; reporting it afterwards isn't
+enough. Report each piece of work in one line, e.g. "fix-parser: 9 of 9
 claims verified, 1 old bug logged", plus any open decision.
 
 ## Land
 
-Land it however the project and the user say. If the branch is rebased after
-its last review, compare the patch with what was reviewed
-(`git range-diff <old-base>..<reviewed-sha> <new-base>..<branch>`):
+Land it however the project and the user say. If that rebases the branch,
+rebase before you land, as a step of its own: have the worker rebase
+(`workmux send <handle> --skill rebase`), not merge. The coordinator skill's
+merge step rebases and merges in one go, which leaves no moment to check what
+the rebase did to the reviewed patch. Then run
+`git range-diff <base SHA from dispatch>..<reviewed sha> <base>..<branch>`:
 
-- unchanged: land it;
-- changed (a conflict, a moved hunk that now does something else): send the
-  reviewer those hunks for one focused round, in which it re-runs every claim.
+- every line is marked `=`: land it;
+- anything else: send the reviewer one more R2 round, in which it re-runs
+  every claim and hunts only in the commits that changed. Don't judge the
+  change yourself. This round is outside the round cap.
 
 ## After a batch merges
 
 Once the pieces of work in a batch have all merged, spawn one fresh agent on
-the updated base with every saved claims file and its probes:
+the updated base with every saved claims file and its probes. Skip this for a
+batch of one: there is nothing for the change to interact with.
 
 ```
-These claims come from separate pieces of work that have now all merged.
-Their probes are in <path>/probes/. Run every check on the current base, in
-this worktree. Give each claim one verdict (verified / failed / blocked) with
-a one-line reason. For each failure, name the claims file it came from and say
-what the check showed. Change nothing.
+These claims come from separate pieces of work that have now all merged:
+<the saved claims files>. Run every check on the current base, in this
+worktree. A check that names `.workmux/probes/...` or `.workmux/checks/...`
+means the saved copy under <path>/probes/<claims file name>/ (for
+`.workmux/checks/`, its `builder/` directory). Where a probe has a base
+mode, run the current source only. Give each claim one verdict (verified /
+failed / blocked) with a one-line reason. These are known and logged, and
+expected to fail again; mark them `known`: <IDs>. For each failure, name the
+claims file it came from and say what the check showed. Write the table to
+`.workmux/BATCH-RERUN.md`. Change nothing.
 ```
 
 A failure here usually means two merged changes interact. Treat it as a new
 bug against the piece of work that owns the claim. Once the re-run shows no
 new failure, delete the batch's claims files, except for each finding you
-logged as a bug: keep its claim and probe under `.workmux/claims/logged/`
-until that bug is fixed, and give them to whoever fixes it as the
-reproduction.
+logged as a bug: keep its claim and what its probe needs to run under
+`.workmux/claims/logged/` until that bug is fixed, and cite that path in the
+bug entry as the reproduction.
 
 ## Templates
 
@@ -252,8 +280,8 @@ that list them (`git log --all`, `git branch -a`).
 
 <the task, verbatim, as the worker got it>
 
-<if it's sandboxed: "Use `.workmux/tmp/` for scratch. Run no command that
-raises a permission prompt; nobody will answer it.">
+Use `.workmux/tmp/` for scratch, never /tmp. Run no command that raises a
+permission prompt; nobody will answer it.
 
 Read the code to learn its shape, tests and conventions. Then write
 `.workmux/V-CLAIMS.md` at your worktree root (git-ignored; don't commit it):
@@ -267,8 +295,8 @@ named project rules, or "the project's documented rules this area
 touches">); and anything a user sees, checked the way the user would see it.
 
 ## Ambiguities
-A1, A2, ...: each place the task admits more than one reading, with the
-readings.
+A1, A2, ...: each place the task admits more than one reading that changes
+what gets built, with the readings.
 
 Don't write code. Then stop; the build comes later.
 ```
@@ -277,21 +305,21 @@ Don't write code. Then stop; the build comes later.
 
 ```
 Review branch <branch> (base <base>), round <n>.
-<If you check out for it: "Your worktree is already at <sha>.">
+Your worktree is already at <sha>; don't check out anything.
 <strict: Your claims are fixed as written in <path>. You may add N claims,
 but not drop or reword V claims.>
-The builder's claims are in <path>.
-<light: "The task, verbatim as the builder got it:" and the task.>
+The builder's claims are in <path>. Scripts its checks run are in
+`.workmux/checks/` in your worktree.
+The task, verbatim as the builder got it: <task>
 <decisions the user settled since dispatch, marked as settled: an
 ambiguity one of them settles isn't spec-ambiguous.>
 <if you staged the base: "The base source is in `.workmux/base`. For a base
-run, put it first on the import path and print which copy loaded. Use
-`.workmux/tmp/` for scratch. Run no command that raises a permission prompt;
-nobody will answer it.">
-<round 2+: Pre-existing findings already logged, don't re-check: <IDs>.>
+run, put it first on the import path and print which copy loaded.">
+<round 2+: Carry these forward as pre-existing without re-running: <IDs>.>
+Use `.workmux/tmp/` for scratch, never /tmp. Run no command that raises a
+permission prompt; nobody will answer it.
 
-- Work only in your own worktree. <Else: "Check out the branch detached
-  (`git checkout -f --detach <branch>`).> Record `git rev-parse HEAD`.
+- Work only in your own worktree. Record `git rev-parse HEAD`.
 - The builder's evidence is a pointer, not proof. Re-run every check.
 - For a fix, show the check fails with the fix reverted and passes with it.
 - <strict: For each V claim checked by a test, break the behaviour it covers
@@ -302,8 +330,8 @@ nobody will answer it.">
 - Save every probe you write under `.workmux/probes/` in your worktree (not
   /tmp), so the checks outlive this review, one file per claim where you
   can, and point each claim's check at it. If a probe reads files that can
-  change while you work (a data directory, a cache), copy them into a temp
-  dir first and record where they came from.
+  change while you work (a data directory, a cache), copy them into
+  `.workmux/tmp/` first and record where they came from.
 - Then hunt for what the change broke, <round 1: "anywhere it reaches" /
   round 2+: "only in what changed since round <n-1>
   (`git diff <previous sha>..HEAD`) and the behaviour those lines feed">.
@@ -338,8 +366,7 @@ your change introduced (from the reviewer's probe in `.workmux/fix-r<n>/`,
 if it has one), update `.workmux/CLAIMS.md`, commit, push if this work has a
 PR, and stop.
 
-<redesign, when the same behaviour failed twice or the fix broke what it
-fixed:
+<redesign line, from the fix round after review round 2 on:
 "Patching each case hasn't converged. Before changing code, find the root
 cause these failures share, and fix it with a design change rather than
 another special case. Say in CLAIMS.md what the root cause was.">
