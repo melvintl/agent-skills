@@ -119,15 +119,16 @@ before it. Before each round:
 2. Check out the worker's commit in the reviewer's worktree, which it may
    not be able to do itself:
    `git -C <reviewer worktree> checkout -f --detach <sha>`.
-3. Round 1 only: export the base there, because Check needs base runs. Make
+3. Copy the worker's `.workmux/checks/` to the same path in the reviewer's
+   worktree, so each check runs as written, and to
+   `.workmux/claims/probes/<handle>/worker/` in your checkout. Do it every
+   round: a fix can add a script.
+4. Round 1 only: export the base there, because Check needs base runs. Make
    `.workmux/base/` in the reviewer's worktree, then
    `git -C <reviewer worktree> archive <base> <source directories> |
    tar -x -C <reviewer worktree>/.workmux/base`. Check has it print which
    copy loaded: a base run that quietly loads the branch's source shows a
    fix "passing" on the base.
-4. Round 1 only: copy the worker's `.workmux/checks/` to the same path in the
-   reviewer's worktree, so each check runs as written, and to
-   `.workmux/claims/probes/<handle>/worker/` in your checkout.
 
 Send Check. When the reviewer reports, send it back unless every V, B and N
 claim has exactly one verdict and its `## Commit` equals
