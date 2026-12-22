@@ -62,11 +62,24 @@ a more independent read.
   - It can't check out commits in its worktree: you do it before each round,
     `git -C <reviewer worktree> checkout -f --detach <sha>`, and name the SHA
     in R2.
+  - It can't check out the base either, yet R2 needs the base to show a fix
+    failing without it. Before the first R2, export the base source into its
+    worktree: make `.workmux/base/` and `.workmux/tmp/` (scratch) there, then
+    `git -C <reviewer worktree> archive <base> <source dirs> | tar -x -C
+    <reviewer worktree>/.workmux/base`. Tell it to put `.workmux/base`
+    first on the import path for a base run and print which copy loaded: a
+    base run that quietly loads the branch's source shows a fix "passing"
+    on the base.
   - It can't run code: it writes each check as a script in its worktree, and
     you run them from there and send it the output. Read such a script only
     for safety (what it writes or deletes), never to judge the claim.
   - A test that fails only inside its sandbox fails on the base too, so the
     base comparison in R2 already discounts it.
+- **Never answer another agent's permission prompt,** by keystroke or by
+  script: those prompts are the user's control over that agent. Write
+  prompts that need no command that raises one (stage what it needs, as
+  above). If one stalls on a prompt anyway, tell the user which command it
+  wants and let them decide.
 - **Independence is by instruction.** A reviewer that can read the builder's
   worktree, or run `workmux`, `tmux` or `gh`, could look at the build early.
   R1 tells it not to.
@@ -100,14 +113,18 @@ back if:
 - a claim says more than its check shows (a general claim checked on one
   case);
 - a fix claim has no evidence that its check failed on the base;
+- a check runs a script kept outside the repo and the worktree's
+  `.workmux/checks/` (a session scratch dir, /tmp): the reviewer may not be
+  able to read it, and the batch re-run won't find it;
 - `git status --porcelain` in its worktree isn't empty (the reviewer checks
   out the branch, so it can't see uncommitted work).
 
 Copy the worker's claims, and at the strict level the reviewer's V claims, to
 `.workmux/claims/<handle>.md` in your own checkout (confirm it's ignored with
-`git check-ignore -q .workmux/x`). Copy R1's output before you send R2: from
-then on the V claims are fixed. The reviewer may add N claims but not drop or
-reword V claims.
+`git check-ignore -q .workmux/x`), and its `.workmux/checks/` to
+`.workmux/claims/probes/<handle>/builder/`. Copy R1's output before you send
+R2: from then on the V claims are fixed. The reviewer may add N claims but not
+drop or reword V claims.
 
 ## Review and route
 
@@ -120,13 +137,22 @@ Route by verdict:
 
 - **failed / unverified** (including N claims this change introduced): send
   the worker template F with only those claims and the reviewer's evidence.
-  When it's done, start the next round.
+  Copy only the probe files their checks use into the worker's worktree
+  (`.workmux/fix-r<n>/`) and point F there, not at the whole probes
+  directory: the rest check V claims the worker mustn't build to. When it's
+  done, start the next round.
 - **pre-existing:** doesn't block. Log it where the project logs bugs, or
   report it. Later rounds don't re-check it.
-- **failed, with source "extra":** the reviewer's expectation, not the
-  task's. Report it; it blocks only if the user says so.
+- **failed V or B claim with source "extra":** the reviewer's expectation,
+  not the task's. Report it; it blocks only if the user says so. This never
+  covers an N claim this change introduced, whatever its source says: a
+  regression (slower, a broken edge case) goes to the worker, or past the
+  round cap to the user.
 - **blocked:** the user decides whether to run it, accept it unchecked, or
-  drop it. Never send it to the worker.
+  drop it. Never send it to the worker. Record an accepted one as `blocked
+  (accepted: <the user's condition>)`, never as verified, and never tell a
+  reviewer to mark it verified. Check the condition (e.g. CI green) when you
+  land.
 - **spec-ambiguous:** the user decides. Don't answer it yourself, because the
   answer changes the task. Send their answer to both agents.
 
@@ -136,9 +162,10 @@ Route by verdict:
   claim but hunts only in what the fix rounds changed. Without that, each
   round digs deeper into code the last one already passed, and the rounds
   never end. What this misses is the batch re-run's job.
-- **Ask for a redesign, not another patch,** when the same claim fails in two
-  rounds or a fix round breaks the behaviour it was fixing: send template F
-  with its redesign line.
+- **Ask for a redesign, not another patch,** when the same behaviour fails in
+  two rounds, even under a new claim ID (an N claim in the area a claim
+  failed in last round counts), or a fix round breaks the behaviour it was
+  fixing: send template F with its redesign line.
 - **Review round 3 is the last** without the user's say. If it still has
   failed or unverified claims, ask with concrete options: land the verified
   part and drop the rest, ask for a redesign, or allow N more rounds (say how
@@ -146,9 +173,10 @@ Route by verdict:
   doesn't, and approval for one more round covers only that round.
 
 **Done** when every V and B claim is verified (or blocked and accepted by the
-user) and no failed N claim is left. Report each piece of work in one line,
-e.g. "fix-parser: 9 of 9 claims verified, 1 old bug logged", plus any open
-decision.
+user) and no failed N claim is left, whatever its source. Landing with one
+needs the user's answer to a question that names it; reporting it afterwards
+isn't enough. Report each piece of work in one line, e.g. "fix-parser: 9 of 9
+claims verified, 1 old bug logged", plus any open decision.
 
 ## Land
 
@@ -174,8 +202,11 @@ what the check showed. Change nothing.
 ```
 
 A failure here usually means two merged changes interact. Treat it as a new
-bug against the piece of work that owns the claim. Delete a batch's claims
-files once its re-run passes.
+bug against the piece of work that owns the claim. Once the re-run shows no
+new failure, delete the batch's claims files, except for each finding you
+logged as a bug: keep its claim and probe under `.workmux/claims/logged/`
+until that bug is fixed, and give them to whoever fixes it as the
+reproduction.
 
 ## Templates
 
@@ -193,9 +224,11 @@ One entry per thing that is now true, IDs B1, B2, ..., in this format:
 <claim format block>
 Claim observable behaviour, not activity, and claim only what the check
 shows: a claim about a whole class of cases needs a check that covers the
-class, not one example. Give every claim a check someone else can run. For a
-fix, the evidence includes the check failing on the base. Mark anything
-beyond the task `source: extra`.
+class, not one example. Give every claim a check someone else can run, and
+keep any script a check runs in the repo or under `.workmux/checks/` in your
+worktree, never in /tmp or a session scratch dir. For a fix, the evidence
+includes the check failing on the base. Mark anything beyond the task
+`source: extra`.
 
 ## Not done
 Parts of the task you didn't do or aren't sure about. A gap listed here is
@@ -242,6 +275,13 @@ Review branch <branch> (base <base>), round <n>.
 <strict: Your claims are fixed as written in <path>. You may add N claims,
 but not drop or reword V claims.>
 The builder's claims are in <path>.
+<light: "The task, verbatim as the builder got it:" and the task.>
+<decisions the user settled since dispatch, marked as settled: an
+ambiguity one of them settles isn't spec-ambiguous.>
+<if you staged the base: "The base source is in `.workmux/base`. For a base
+run, put it first on the import path and print which copy loaded. Use
+`.workmux/tmp/` for scratch. Run no command that raises a permission prompt;
+nobody will answer it.">
 <round 2+: Pre-existing findings already logged, don't re-check: <IDs>.>
 
 - Work only in your own worktree. <Else: "Check out the branch detached
@@ -254,10 +294,10 @@ The builder's claims are in <path>.
 - Run the project's full test suite. A failure counts only if it doesn't
   also fail on the base.
 - Save every probe you write under `.workmux/probes/` in your worktree (not
-  /tmp), so the checks outlive this review, and point each claim's check at
-  it. If a probe reads files that can change while you work (a data
-  directory, a cache), copy them into a temp dir first and record where they
-  came from.
+  /tmp), so the checks outlive this review, one file per claim where you
+  can, and point each claim's check at it. If a probe reads files that can
+  change while you work (a data directory, a cache), copy them into a temp
+  dir first and record where they came from.
 - Then hunt for what the change broke, <round 1: "anywhere it reaches" /
   round 2+: "only in what changed since round <n-1>
   (`git diff <previous sha>..HEAD`) and the behaviour those lines feed">.
@@ -288,10 +328,12 @@ you got.
 
 ```
 The reviewer found these problems. Fix them, add a repo test for each one
-your change introduced (from the reviewer's probe, if it has one), update
-`.workmux/CLAIMS.md`, commit, push if this work has a PR, and stop.
+your change introduced (from the reviewer's probe in `.workmux/fix-r<n>/`,
+if it has one), update `.workmux/CLAIMS.md`, commit, push if this work has a
+PR, and stop.
 
-<redesign, when the same claim failed twice or the fix broke what it fixed:
+<redesign, when the same behaviour failed twice or the fix broke what it
+fixed:
 "Patching each case hasn't converged. Before changing code, find the root
 cause these failures share, and fix it with a design change rather than
 another special case. Say in CLAIMS.md what the root cause was.">
