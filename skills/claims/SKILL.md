@@ -119,10 +119,9 @@ before it. Before each round:
 2. Check out the worker's commit in the reviewer's worktree, which it may
    not be able to do itself:
    `git -C <reviewer worktree> checkout -f --detach <sha>`.
-3. Copy the worker's `.workmux/checks/` to the same path in the reviewer's
-   worktree, so each check runs as written, and to
-   `.workmux/claims/probes/<handle>/worker/` in your checkout. Do it every
-   round: a fix can add a script.
+3. Copy the worker's `.workmux/checks/` (a fix can add a script) to the same
+   path in the reviewer's worktree, so each check runs as written, and to
+   `.workmux/claims/probes/<handle>/worker/` in your checkout.
 4. Round 1 only: export the base there, because Check needs base runs. Make
    `.workmux/base/` in the reviewer's worktree, then
    `git -C <reviewer worktree> archive <base> <source directories> |
