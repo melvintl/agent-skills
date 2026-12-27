@@ -1,0 +1,12 @@
+# Workmux
+
+Open **Workmux** from Pi Roam Home. This is an owner-only native app with a Home tile and a read-only server object; there is no external service, scheduler, or orchestration layer.
+
+- **Overview:** click the metric cards to filter the worktree feed, then expand a row for Git and terminal inspection. Active agents counts unique panes reporting `working`; Needs review counts worktrees with a `waiting` or `done` agent. It is not a branch or pull request approval state.
+- **Inventory:** discovers repositories through `workmux list --all --json` (projects with tracked agents) and Git checkouts immediately inside `~/myprojects`. It intersects Git’s registered worktrees with local Workmux metadata (`branch.*.workmux-base` or matching per-worktree mode and attachment/window metadata) and includes the primary checkout for each matching repository. Plain Git worktrees, unrelated repos, and Workmux worktrees without recognizable metadata are omitted. Agent status is read separately with `workmux status --all --json`.
+- **tmux and agents:** local default-server panes are matched by Workmux's reported workdir and live pane ID on the same tmux socket, or by the closest discovered worktree that contains the pane's current directory. No branch-name guessing. A matched shell is not necessarily a tracked agent; there is no remote socket discovery.
+- **Git changes:** selecting a worktree reads Git porcelain status for staged, unstaged, untracked and conflicted paths, and ahead/behind counts against the locally known upstream. No fetch, no index writes, and no fsmonitor hook. Git groups untracked directories, and the table shows the first 300 status entries.
+- **Terminal:** select a pane and choose **View output** to request a plain-text snapshot of up to 200 lines (also capped to 48,000 characters). No stdin, attach, process control, persistence, or RPC tracing. A snapshot can include sensitive terminal text; it is only fetched on demand for the Pi owner.
+- **Refresh:** rebuilds the inventory and updates the selected worktree's Git summary. Terminal snapshots refresh separately.
+
+Installed commands on this Mac: `/opt/homebrew/bin/workmux`, `/opt/homebrew/bin/tmux`, `/usr/bin/git`. Workmux also supports `capture --lines <N> <NAME>`; the app uses `tmux capture-pane -p` to inspect any verified pane, including non-agent shells. No Workmux configuration or worktree lifecycle commands are used.

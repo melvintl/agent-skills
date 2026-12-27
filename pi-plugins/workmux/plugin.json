@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "melvinl.workmux",
+	"version": "0.1.0",
+	"title": "Workmux",
+	"description": "Personal read-only Workmux dashboard for Pi Roam.",
+	"requires": ["pi.home"]
+}
