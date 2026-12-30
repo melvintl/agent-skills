@@ -8,6 +8,9 @@ It also holds [Screenshot Inbox](screenshot-inbox/README.md), a web app for
 passing screenshots, feedback and plans between me and agents on a remote dev
 box.
 
+`pi-plugins/` also holds Pi Roam integrations, including the read-only
+[Aven Task Queue session widget](pi-plugins/aven-task-queue/README.md).
+
 ## Setup
 
 ```sh

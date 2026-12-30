@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aven task queue</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7f8;--panel:#fff;--ink:#152229;--muted:#54646c;--line:#d8e0e4;--ready:#087658;--ready-bg:#e5f6ee;--blocked:#954325;--blocked-bg:#fff0e8;--focus:#2666be}
+@media(prefers-color-scheme:dark){:root{--bg:#121819;--panel:#1b2326;--ink:#edf2f3;--muted:#a5b3b9;--line:#354349;--ready:#8cdec0;--ready-bg:#19372f;--blocked:#ffb597;--blocked-bg:#412a22;--focus:#95bfff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:clamp(14px,3.5vw,40px)}header{display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:12px}h1{font-size:clamp(25px,5vw,38px);line-height:1.08;margin:6px 0 8px;letter-spacing:-.05em}.eyebrow,.meta,.label{color:var(--muted)}.eyebrow,.label{font-size:11px;text-transform:uppercase;letter-spacing:.11em;font-weight:750}.meta{font-size:12px;margin:0}.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:22px 0 14px}button,select,input{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:0}button,select,summary{cursor:pointer}button:disabled{cursor:wait;opacity:.65}:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.stat{text-align:left;padding:10px 12px}.stat strong{display:block;font-size:24px;line-height:1.2}.stat[aria-pressed=true]{box-shadow:inset 0 0 0 1px currentColor}.stat.ready,.tag.ready{color:var(--ready);background:var(--ready-bg)}.stat.blocked,.tag.blocked{color:var(--blocked);background:var(--blocked-bg)}.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:8px}.controls label{display:grid;gap:4px}.count{margin:14px 0 10px;color:var(--muted);font-size:12px}.project{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;overflow:hidden}.project>summary{padding:12px 14px;font-size:15px;font-weight:750;overflow-wrap:anywhere}.subtotal{font-size:12px;font-weight:500;color:var(--muted);margin-left:8px}.bands{padding:0 10px 10px}.priority{border-top:1px solid var(--line);padding:8px 4px}.priority>h3{margin:0 0 6px}.status+ .status{margin-top:9px}.status>h4{font-size:12px;color:var(--muted);margin:0 0 4px}.task{border:1px solid var(--line);border-left:3px solid var(--line);border-radius:7px;margin:4px 0;overflow-wrap:anywhere}.task.ready{border-left-color:var(--ready)}.task.blocked{border-left-color:var(--blocked)}.task>summary{padding:7px 9px}.ref{font:11px ui-monospace,monospace;color:var(--muted);margin-right:7px}.title{font-weight:620}.tag{display:inline-block;font-size:11px;border-radius:5px;padding:1px 5px;background:var(--bg);margin-left:6px;vertical-align:1px}.detail{padding:0 10px 8px 22px;color:var(--muted);font-size:12px}.empty{border:1px dashed var(--line);border-radius:10px;padding:18px;color:var(--muted)}#refresh-msg{margin-top:7px}footer{margin-top:14px}
+</style></head>
+<body><main>
+<header><div><div class="eyebrow" id="source">Aven · Read-only</div><h1>Task queue</h1><p id="stamp" class="meta">Loading Aven snapshot…</p></div><button id="refresh" type="button">↻ Refresh from Aven</button></header>
+<p class="meta" id="refresh-msg" role="status" hidden></p>
+<section class="stats" aria-label="Queue views"><button class="stat" data-view="all" aria-pressed="true"><strong id="total">–</strong>All tasks</button><button class="stat ready" data-view="ready" aria-pressed="false"><strong id="ready">–</strong>Ready</button><button class="stat blocked" data-view="blocked" aria-pressed="false"><strong id="blocked">–</strong>Blocked</button></section>
+<section class="controls" aria-label="Filters">
+<label><span class="label">Search</span><input id="query" type="search" placeholder="Title or task ID"></label>
+<label><span class="label">Project</span><select id="project"></select></label>
+<label><span class="label">Priority</span><select id="priority"></select></label>
+<label><span class="label">Status</span><select id="status"></select></label>
+</section>
+<p id="count" class="count" aria-live="polite"></p><section id="groups" aria-label="Grouped tasks"></section>
+<footer class="meta">Ready and blocked follow Aven’s own CLI filters. Refresh asks the session to re-read Aven; this view can’t edit tasks.</footer>
+</main><script>
+'use strict';
+const $=id=>document.getElementById(id), el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
+const priorities=['urgent','high','medium','low','none'], statuses=['active','todo','inbox','backlog','done','canceled'];
+const cap=x=>x?x[0].toUpperCase()+x.slice(1):'Unknown', plural=(n,s)=>n+' '+s+(n===1?'':'s');
+let snapshot, view='all', timer; const collapsed=new Set(), opened=new Set();
+function projectName(key){return key ? (Object.hasOwn(snapshot.projects,key)?snapshot.projects[key]:key) : 'No project';}
+function options(id,values,first,display){const node=$(id),prev=node.value;node.replaceChildren();for(const [key,name] of [['*',first],...values.map(x=>[x,display(x)])]){const item=el('option','',name);item.value=key;node.append(item)}node.value=values.includes(prev)?prev:'*'}
+function buckets(items,key){const map=new Map();for(const t of items){const k=key(t);if(!map.has(k))map.set(k,[]);map.get(k).push(t)}return map}
+function byOrder(map,order){return [...map.keys()].sort((a,b)=>(order.includes(a)?order.indexOf(a):99)-(order.includes(b)?order.indexOf(b):99)||a.localeCompare(b))}
+function row(t){
+ const kind=t.blocked?'blocked':t.ready?'ready':'';const card=el('details','task '+kind), title=el('summary');
+ card.open=opened.has(t.ref);card.ontoggle=()=>card.open?opened.add(t.ref):opened.delete(t.ref);
+ title.append(el('span','ref',t.ref),el('span','title',t.title));
+ if(kind)title.append(el('span','tag '+kind,kind==='ready'?'Ready':'Blocked'));
+ if(t.upcoming)title.append(el('span','tag','Upcoming'));if(t.is_epic)title.append(el('span','tag','Epic'));
+ const info=[cap(t.status),t.priority==='none'?'No priority':cap(t.priority)+' priority'];
+ if(t.blocked)info.push(t.blocked_by>0?plural(t.blocked_by,'incomplete dependency').replace('dependencys','dependencies'):'Has incomplete dependencies');
+ if(t.available_at)info.push('Available '+t.available_at);if(t.due_on)info.push('Due '+t.due_on);
+ if(t.labels?.length)info.push('Labels: '+t.labels.join(', '));card.append(title,el('div','detail',info.join(' · ')));return card;
+}
+function render(){
+ if(!snapshot)return;
+ const {tasks}=snapshot, project=$('project').value, priority=$('priority').value,status=$('status').value,q=$('query').value.trim().toLowerCase();
+ const base=tasks.filter(t=>(project==='*'||(t.project||'')===project)&&(priority==='*'||t.priority===priority)&&(status==='*'||t.status===status)&&(!q||[t.title,t.ref].some(x=>String(x).toLowerCase().includes(q))));
+ $('total').textContent=base.length;for(const k of ['ready','blocked'])$(k).textContent=base.filter(t=>t[k]).length;
+ document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===view)));
+ const visible=view==='all'?base:base.filter(t=>t[view]);$('count').textContent=plural(visible.length,'task')+' shown · Grouped by project → priority → status';
+ const root=$('groups');root.replaceChildren();
+ if(!visible.length){root.append(el('p','empty',view==='blocked'?'No dependency-blocked tasks match this view.':view==='ready'?'No ready tasks match this view.':'No tasks match this view.'));return}
+ const projects=buckets(visible,t=>t.project||'');
+ for(const key of [...projects.keys()].sort((a,b)=>!a?1:!b?-1:projectName(a).localeCompare(projectName(b)))){
+  const items=projects.get(key),section=el('details','project'),summary=el('summary','',projectName(key));
+  section.open=!collapsed.has(key);section.ontoggle=()=>section.open?collapsed.delete(key):collapsed.add(key);
+  summary.append(el('span','subtotal',plural(items.length,'task')));const bands=el('div','bands');section.append(summary,bands);root.append(section);
+  const pp=buckets(items,t=>t.priority||'none');for(const p of byOrder(pp,priorities)){
+   const band=el('section','priority');band.append(el('h3','label',p==='none'?'No priority':cap(p)+' priority'));bands.append(band);
+   const ss=buckets(pp.get(p),t=>t.status||'unknown');for(const s of byOrder(ss,statuses)){
+    const lane=el('section','status');lane.append(el('h4','',cap(s)));for(const t of ss.get(s).sort((a,b)=>Number(b.ready)-Number(a.ready)||Number(b.blocked)-Number(a.blocked)||a.title.localeCompare(b.title)))lane.append(row(t));band.append(lane);
+   }
+  }
+ }
+}
+function note(text){$('refresh-msg').textContent=text;$('refresh-msg').hidden=!text}
+$('query').oninput=render;for(const id of ['project','priority','status'])$(id).onchange=render;
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render()});
+$('refresh').onclick=async()=>{const b=$('refresh');b.disabled=true;note('Requesting a fresh read from Aven…');try{await pi.send({action:'refresh-aven-task-queue'});if(b.disabled)timer=setTimeout(()=>{b.disabled=false;note('Still showing the last snapshot. You can retry the refresh.');},45000)}catch(e){b.disabled=false;note('Could not request a refresh. Ask Pi to refresh the Aven task queue.')}};
+pi.state.watch(state=>{
+ if(state.refreshError){clearTimeout(timer);$('refresh').disabled=false;note('Could not read Aven. Still showing the last successful snapshot.');}
+ const data=state.snapshot;if(!data||data.refreshed===snapshot?.refreshed)return;snapshot=data;clearTimeout(timer);$('refresh').disabled=false;note('');
+ $('source').textContent='Aven · '+data.workspace+' workspace · Read-only';$('stamp').textContent='Last read '+new Date(data.refreshed).toLocaleString();
+ const projects=[...new Set(data.tasks.map(t=>t.project||''))].sort((a,b)=>projectName(a).localeCompare(projectName(b)));
+ options('project',projects,'All projects',projectName);options('priority',priorities,'All priorities',p=>p==='none'?'No priority':cap(p));options('status',statuses,'All statuses',cap);render();
+});
+</script></body></html>
