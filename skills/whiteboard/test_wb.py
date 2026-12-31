@@ -6,6 +6,7 @@ import html.parser
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -39,7 +40,7 @@ class EditorCommandTests(unittest.TestCase):
 const input = JSON.parse(process.argv[1]);
 const M = {repo: input.repo};
 const H = {test: {file: input.file, symbols: [], added: 1, removed: 0, new_start: 7, index: 1}};
-const hunkChapter = {}, hid = s => s;
+const hunkChapter = {}, hid = s => s, SAMPLED = new Set();
 let hunkInstance = 0;
 const esc = s => String(s).replace(/[&<>"']/g,
     c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
@@ -88,7 +89,8 @@ def spec_fixture():
                                    "links": {"New guard": "file#1"},
                                    "pins": [{"node": "New guard", "kind": "risk", "level": "medium", "top": True,
                                              "label": "Unsigned callers break",
-                                             "text": "Scripts that never signed requests now get refused."}]}},
+                                             "text": "Scripts that never signed requests now get refused.",
+                                             "do": "Sign scripts before deploying"}]}},
         "chapters": [{
             "id": "guard", "title": "Every request meets the guard", "risk": "low",
             "caption": "Requests from the old entry point now meet the guard first.",
@@ -116,7 +118,7 @@ def render_spec(spec, data=None):
         (out / "spec.json").write_text(json.dumps(spec))
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
-            wb.cmd_render(argparse.Namespace(out=tmp, check=False, shot=False, no_open=True))
+            wb.cmd_render(argparse.Namespace(out=tmp, check=False, shot=False, no_open=True, browser=None))
         page = (out / "index.html").read_text()
         return json.loads(page.split("const D = ", 1)[1].split(";\nconst S =", 1)[0]), page, stdout.getvalue()
 
@@ -320,7 +322,7 @@ class SchemaTests(unittest.TestCase):
         _, _, stdout = render_spec(spec_fixture())
         self.assertIn("words:", stdout)
         self.assertIn("2 diagrams, 2 pins (1 top)", stdout)
-        self.assertRegex(stdout, r"words: 30s \d+ \(max 75\) · deep \+\d+")
+        self.assertRegex(stdout, r"words: 30s \d+ \(max 80\) · deep \+\d+ · \d+ behind node notes · \d+ in evidence rows")
 
     def test_retired_prose_fields_are_rejected(self):
         for key in wb.RETIRED:
@@ -400,7 +402,7 @@ class SchemaTests(unittest.TestCase):
         for status in ("passed", "failed", "blocked", "skipped", "invented"):
             with self.subTest(status=status):
                 spec = spec_fixture()
-                spec["verdict"]["evidence"][0]["status"] = status
+                spec["verdict"]["evidence"][0].update(status=status, label="unit tests")
                 self.assertEqual(bool(wb.spec_errors(spec)), status == "invented")
         for key in ("because", "unverified"):
             spec = spec_fixture()
@@ -422,7 +424,7 @@ class ZoomTests(unittest.TestCase):
     Deep adds the rest and never restates it."""
 
     def top_pin(self, **change):
-        pin = {"node": "Old entry point", "kind": "risk", "level": "medium", "top": True,
+        pin = {"node": "Old entry point", "kind": "risk", "level": "medium", "top": True, "do": "List callers that bypass it",
                "label": "Old callers stay unguarded", "text": "Anything that bypasses the old entry point skips the guard."}
         return {**pin, **change}
 
@@ -433,7 +435,7 @@ class ZoomTests(unittest.TestCase):
         spec["architecture"]["after"]["pins"].append(self.top_pin(label="A third top pin", text="Too many."))
         self.assertTrue(any("at most 2" in e for e in wb.spec_errors(spec)))
         spec = spec_fixture()
-        spec["chapters"][0]["diagram"]["pins"][0]["top"] = True
+        spec["chapters"][0]["diagram"]["pins"][0].update(top=True, do="Watch the error rate")
         self.assertTrue(any("architecture picture" in e for e in wb.spec_errors(spec)))
         spec = spec_fixture()
         spec["architecture"]["after"]["pins"][0]["top"] = "yes"
@@ -458,12 +460,12 @@ class ZoomTests(unittest.TestCase):
         spec = spec_fixture()
         spec["tagline"] = " ".join(f"t{i}" for i in range(25))
         spec["architecture"]["after"]["pins"][0].update(label=" ".join(f"a{i}" for i in range(8)),
-                                                        text=" ".join(f"b{i}" for i in range(20)))
-        self.assertEqual(wb.spec_errors(spec), [])  # 53 words
+                                                        text=" ".join(f"b{i}" for i in range(16)))
+        self.assertEqual(wb.spec_errors(spec), [])  # 53 words: 25 + 8 + 16 + the 4-word action
         spec["architecture"]["after"]["pins"].append(self.top_pin(
-            label=" ".join(f"c{i}" for i in range(8)), text=" ".join(f"d{i}" for i in range(20))))
+            label=" ".join(f"c{i}" for i in range(8)), text=" ".join(f"d{i}" for i in range(15))))
         errors = wb.spec_errors(spec)
-        self.assertIn("budget: the 30-second view has 81 words (max 75); shorten the tagline or the top pins", errors)
+        self.assertIn("budget: the 30-second view has 81 words (max 80); shorten the tagline or the top pins", errors)
         rejects(self, spec)
 
     def test_restated_facts_are_rejected(self):
@@ -482,7 +484,13 @@ class ZoomTests(unittest.TestCase):
 
     def test_each_level_shows_its_own_words(self):
         counts = wb.word_count(spec_fixture())
-        self.assertEqual(counts["30s"], 10 + 3 + 8)  # tagline and the top pin
+        self.assertEqual(counts["30s"], 10 + 3 + 8 + 4)  # tagline and the top pin with its action
+        self.assertEqual(counts["evidence"], 3)  # counted apart: honest evidence never costs prose
+        spec = spec_fixture()
+        spec["verdict"]["evidence"].append({"command": "make e2e", "status": "skipped", "label": "browser tests",
+                                            "result": "No browser on this machine."})
+        self.assertEqual(wb.word_count(spec)["30s"], counts["30s"] + 2)  # a check that did not pass is named up front
+        self.assertEqual(wb.word_count(spec)["deep"], counts["deep"])
         self.assertEqual(counts["notes"], 3)
         self.assertGreater(counts["deep"], 0)
 
@@ -493,7 +501,8 @@ class ZoomTests(unittest.TestCase):
             self.assertIn(snippet, template)
         self.assertNotIn("3 min", template)
         self.assertEqual([(name, zoom) for name, zoom, _ in wb.SHOTS],
-                         [("screenshot.png", 1), ("screenshot-deep.png", 2)])
+                         [("screenshot.png", 1), ("screenshot-deep.png", 2), ("screenshot-drawer.png", 2)])
+        self.assertEqual(wb.SCREEN, (1440, 900))
         self.assertEqual(dict((n, h) for n, _, h in wb.SHOTS)["screenshot.png"], 900)  # one screen
 
 
@@ -522,18 +531,22 @@ class VerdictTests(unittest.TestCase):
     def test_bulk_groups_count_as_coverage(self):
         spec = spec_fixture()
         spec["chapters"][0]["hunks"] = []
-        spec["bulk"] = [{"label": "Copied file", "text": "Identical to its source.", "hunks": ["file"]}]
+        spec["bulk"] = [{"label": "Copied file", "text": "Identical to its source.", "hunks": ["file"], "basis": "mechanical"}]
         restored, _, stdout = render_spec(spec)
         self.assertEqual(restored["unexplained"], [])
-        self.assertIn("(1 as bulk)", stdout)
+        self.assertIn("coverage: 1 hunks, each counted once: 1 mechanical; 0 structurally unchanged, 0 unexplained", stdout)
         spec["bulk"][0]["role"] = "copied"
         self.assertTrue(wb.spec_errors(spec))
+        spec["bulk"][0].pop("role")
+        for basis in (None, "trusted"):  # how it was verified is required: a label is not evidence
+            spec["bulk"][0]["basis"] = basis
+            self.assertTrue(any("basis must be one of" in e for e in wb.spec_errors(spec)))
 
     def test_unknown_references_fail_everywhere(self):
         mutations = [
             lambda s: s["chapters"][0]["diagram"]["pins"][0].__setitem__("hunks", ["missing#1"]),
             lambda s: s["architecture"]["after"]["links"].__setitem__("New guard", "missing#1"),
-            lambda s: s.__setitem__("bulk", [{"label": "x", "text": "y", "hunks": ["missing"]}]),
+            lambda s: s.__setitem__("bulk", [{"label": "x", "text": "y", "hunks": ["missing"], "basis": "reference"}]),
             lambda s: s["verdict"].__setitem__("unverified", "See [this](#hunk:missing#1)."),
             lambda s: s["chapters"][0]["diagram"]["notes"].__setitem__("Request", "See [this](#hunk:missing#2)."),
         ]
@@ -562,8 +575,13 @@ class PinAndMapTests(unittest.TestCase):
 
     def test_file_roles(self):
         cases = {
-            "src/app.py": "logic", "bin/link.sh": "logic", "Makefile": "logic",
+            "src/app.py": "logic", "bin/link.sh": "logic", "src/package.py": "logic",
             "tests/test_link.py": "tests", "pkg/foo_test.go": "tests", "web/a.spec.ts": "tests",
+            # test support is not shipped logic
+            "app/fixtures/modal.html": "tests", "web/__mocks__/api.js": "tests", "e2e/login.ts": "tests",
+            "pkg/testdata/in.json": "tests", "tests/conftest.py": "tests",
+            "Makefile": "build", ".github/workflows/check.yml": "build", "bin/check.sh": "build",
+            "web/package.json": "build", "Dockerfile": "build",
             "README.md": "docs", "docs/specs/plan.md": "docs", "docs/diagram.png": "docs",
             "skills/x/package-lock.json": "bulk", "go.sum": "bulk", "vendor/lib/a.go": "bulk",
             "static/app.min.js": "bulk",
@@ -585,7 +603,7 @@ class PinAndMapTests(unittest.TestCase):
         spec["chapters"][0]["diagram"]["pins"][0]["level"] = "medium"
         spec["chapters"][0]["hunks"] = ["src/a.py#1"]
         spec["verdict"]["call"] = "insufficient evidence"
-        spec["bulk"] = [{"label": "Vendored library", "text": "Copied unchanged.", "hunks": ["vendored/x/lib.js"]}]
+        spec["bulk"] = [{"label": "Vendored library", "text": "Copied unchanged.", "hunks": ["vendored/x/lib.js"], "basis": "mechanical"}]
         with tempfile.TemporaryDirectory() as tmp:
             restored, _, _ = render_spec(spec, fixture_data(tmp, hunks, files))
         areas = {a["name"]: a for a in restored["map"]}
@@ -615,7 +633,7 @@ def template_parts(*names):
 PAGE_HARNESS = """
 const D = JSON.parse(process.argv[1]), S = D.spec, M = D.meta, H = D.hunks, X = D.excerpts;
 const chapters = S.chapters, bulk = S.bulk || [], PINS = D.pins;
-const totalA = 0, totalR = 0, color = i => 'red';
+const totalA = 0, totalR = 0;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const md = esc, mdInline = esc, tx = esc, plain = s => String(s ?? ''), RISK = r => r;
 const hunkCard = id => `<div class="hunk">${id}</div>`;
@@ -629,8 +647,10 @@ def page_html(restored):
     functions = template_parts(
         "renderMain", "verdictStrip", "archBlock", "zoomNext", "mapBlock", "pinIndex", "evidenceBlock", "diagramCard",
         "pinList", "codeBlock", "VERDICT_CLASS", "PIN_ORDER", "pinClass", "pinKind", "tierAttr", "pinBadge",
-        "STATUS_LEGEND", "diagramN", "diagrams", "chapterBoard", "allHunks", "dockBlock", "excerptCard",
-        "docks", "shellQuote", "editorCommand", "askBtn", "rvBtn")
+        "STATUS_NAMES", "statusesOf", "legendFor", "diagramN", "diagrams", "chapterBoard", "allHunks", "dockBlock",
+        "excerptCard", "docks", "shellQuote", "editorCommand", "askBtn", "rvBtn",
+        "pinKey", "ROUTE", "SAMPLED", "whenLabel", "pinDo", "MERGED_CALL", "plural", "hiddenPins", "evidenceTally",
+        "routeBlock", "dayMonth", "identityLine", "EVIDENCE_KINDS", "evidenceRow", "DEPTHS", "coverageLine")
     return subprocess.run(["node", "-e", PAGE_HARNESS + functions + "\nrenderMain(); console.log(main.innerHTML);",
                            json.dumps(restored)], capture_output=True, text=True, check=True).stdout
 
@@ -705,7 +725,8 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
             spec["architecture"]["before"] = {"mermaid": 'flowchart LR\n  A["Old entry point"]'}
             restored, _, _ = render_spec(spec, fixture_data(tmp))
         html = page_html(restored)
-        order = ["ready to merge", "<header>Before", "<header>After", 'class="zoom-next" data-only="glance"',
+        # 30 s shows one picture, the change as it is now; Before joins it in Deep.
+        order = ["ready to merge", 'data-n="0"><header>After', 'data-tier="deep"><header>Before', 'class="zoom-next" data-only="glance"',
                  '<div id="deep" data-tier="deep">', 'id="ch-guard"', 'id="risks"', 'id="decisions"', 'id="evidence"']
         positions = [html.lower().index(marker.lower()) for marker in order]
         self.assertEqual(positions, sorted(positions))
@@ -713,14 +734,15 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         visible = re.sub(r'title="[^"]*"', "", html)
         for pin in (spec["architecture"]["after"]["pins"][0], spec["chapters"][0]["diagram"]["pins"][0]):
             self.assertEqual(visible.count(pin["text"]), 1)
-            self.assertEqual(visible.count(pin["label"]), 2)  # pin list and Main risks index
+            # pin list and Main risks index; a pin with an action is also a stop on the review route
+            self.assertEqual(visible.count(pin["label"]), 3 if pin.get("do") else 2)
         self.assertEqual(visible.count(spec["tagline"]), 1)
         self.assertIn('class="pin-n pc-medium" data-pin="1" title', html)  # top pin: shown at 30 s
         self.assertIn('class="pin-n pc-low" data-pin="2" data-tier="deep"', html)
         self.assertIn('<li class="pc-medium" data-hunk', html)
         self.assertIn('<li class="pc-low" data-tier="deep"', html)
         self.assertIn('<p class="why" data-tier="deep">' + spec["verdict"]["because"], html)
-        self.assertIn("+1 more in Deep", html)
+        self.assertIn("+1 low risk in Deep", html)  # what Deep holds, by kind: never a bare "+1 more"
         self.assertIn("External integration behavior was not exercised.", html)
         # No chapter dumps its hunks: one quiet link keeps them reachable.
         self.assertIn('<details class="code all"><summary>All 1 hunk in this chapter', html)
@@ -745,11 +767,15 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         self.assertIn('<span class="pos">1 of 2</span>', chapter)
         self.assertIn('app.py<span>:L12-13</span>', chapter)
         self.assertIn('data-hunk="app.py#1" title="Open the whole hunk', chapter)
-        # The pane names the pin by number and label; its text stays said once, under the diagram.
+        # The pane carries the pin's claim beside its code: the drawer covers the list under the diagram.
         pin = spotted_spec()["chapters"][0]["diagram"]["pins"][0]
-        self.assertEqual(chapter.count(pin["text"]), 1)
+        self.assertEqual(chapter.count(pin["text"]), 2)
         pane = chapter[chapter.index('data-pane="0"'):chapter.index('data-pane="1"')]
-        self.assertIn(f'<b>{pin["label"]}</b><span class="k">low risk</span></div>', pane)
+        self.assertIn(f'<b>{pin["label"]}</b><span class="k">low risk</span>', pane)
+        self.assertIn(pin["text"], pane)
+        # One selector: the full spot list is folded behind the header's position and node name.
+        self.assertIn('<b class="cur">Check the guard</b>', chapter)
+        self.assertLess(chapter.index('<details class="spotlist">'), chapter.index('<ol class="spots">'))
         self.assertIn("Refuses unsigned requests.", pane)  # the node's note
         # The pinned spot leads, colored by its pin; the plain one follows a hairline.
         self.assertIn('<div class="spot-pane pinned pc-low" data-pane="0">', chapter)
@@ -784,6 +810,600 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
         self.assertLess(pane.index('<div class="xc badged pc-low" data-x="app.py#2:L41-41">'),
                         pane.index('<div class="xc" data-x="app.py#1:L12-13">'))
         self.assertIn('<div class="xc-head"><span class="pin-n pc-low" data-pin="2"', pane)
+
+
+def git_repo(path, branch="main"):
+    """A throwaway repository; g(...) runs git in it with a fixed author."""
+    path.mkdir(parents=True, exist_ok=True)
+
+    def g(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                               "-C", str(path), *args], check=True, capture_output=True, text=True).stdout.strip()
+    g("init", "-q", "-b", branch)
+    return g
+
+
+def render_errors(spec, data):
+    """What a rejected render tells the author, as printed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        (out / "hunks.json").write_text(json.dumps(data))
+        (out / "spec.json").write_text(json.dumps(spec))
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            try:
+                wb.cmd_render(argparse.Namespace(out=tmp, check=False, shot=False, no_open=True, browser=None))
+            except SystemExit:
+                pass
+        return said.getvalue()
+
+
+def node_eval(names, expression, restored=None, extra=""):
+    """Evaluate an expression against functions lifted from the page script."""
+    script = PAGE_HARNESS + extra + template_parts(*names) + f"\nconsole.log(JSON.stringify({expression}));"
+    restored = restored or {"spec": {"chapters": [], "verdict": {"evidence": []}}, "meta": {}, "hunks": {}, "excerpts": {}, "pins": []}
+    return json.loads(subprocess.run(["node", "-e", script, json.dumps(restored)],
+                                     capture_output=True, text=True, check=True).stdout)
+
+
+class IdentityTests(unittest.TestCase):
+    """The page says which change it explains and how old the explanation is."""
+
+    def test_a_linked_worktree_reports_the_repository_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            g = git_repo(Path(tmp) / "real-project")
+            g("commit", "-q", "--allow-empty", "-m", "first")
+            g("worktree", "add", "-q", str(Path(tmp) / "wt-scratch"), "-b", "side")
+            self.assertEqual(wb.repo_name(str(Path(tmp) / "wt-scratch")), "real-project")
+            self.assertEqual(wb.repo_name(str(Path(tmp) / "real-project")), "real-project")
+
+    def test_pr_number_and_merged_state_come_from_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            g = git_repo(Path(tmp) / "r")
+            g("commit", "-q", "--allow-empty", "-m", "first")
+            g("commit", "-q", "--allow-empty", "-m", "Merge pull request #32 from someone/branch")
+            merged = wb.identity(str(Path(tmp) / "r"), "HEAD")
+            self.assertEqual((merged["pr"], merged["merged"], merged["head_subject"]),
+                             (32, True, "Merge pull request #32 from someone/branch"))
+            self.assertRegex(merged["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+            self.assertRegex(merged["head_date"], r"^\d{4}-\d\d-\d\dT")
+            g("checkout", "-q", "-b", "feature")
+            g("commit", "-q", "--allow-empty", "-m", "Tidy the parser (#7)")
+            squash = wb.identity(str(Path(tmp) / "r"), "HEAD")
+            self.assertEqual((squash["pr"], squash["merged"]), (7, False))
+            self.assertEqual(wb.identity(str(Path(tmp) / "r"), "HEAD", pr=99)["pr"], 99)  # --pr wins
+            g("commit", "-q", "--allow-empty", "-m", "no number here")
+            self.assertIsNone(wb.identity(str(Path(tmp) / "r"), "HEAD")["pr"])
+
+    def test_the_page_names_the_change_and_ages_with_the_clock(self):
+        restored, _, _ = render_spec(spec_fixture())
+        restored["meta"].update(repo_name="real-project", pr=32, merged=True, head_sha="2b6a75a1234", head="2b6a75a",
+                                commits=["aaa1111 one", "bbb2222 two"])
+        html = page_html(restored)
+        ident = html[html.index('class="eyebrow ident"'):html.index("<h1>")]
+        for part in ("<b>real-project</b>", "PR #32, merged", ">2b6a75a</span>", "2 commits", '<span id="age"></span>'):
+            self.assertIn(part, ident)
+        # Advice to merge arrives late once head is in the default branch: say what it means now.
+        self.assertIn('<span class="call">Merged · no blocker found</span>', html)
+        self.assertNotIn(">ready to merge<", html)
+        self.assertIn("<li><code>aaa1111</code> one</li>", html)
+        now = "Date.parse('2026-01-10T12:00:00Z')"
+        self.assertEqual(node_eval(["ageText"], f"ageText('2026-01-10T09:00:00Z', {now})"), {"ago": "3 h ago", "stale": False})
+        self.assertEqual(node_eval(["ageText"], f"ageText('2026-01-08T09:00:00Z', {now})"), {"ago": "2 d ago", "stale": True})
+        self.assertIsNone(node_eval(["ageText"], "ageText(undefined)"))
+
+    def test_each_head_commit_gets_its_own_default_folder(self):
+        sha = "2b6a75a0c1d2e3f4"
+        self.assertEqual(wb.snapshot_name("feature/x", sha), "feature-x-2b6a75a0c")
+        self.assertNotEqual(wb.snapshot_name("feature/x", sha), wb.snapshot_name("feature/x", "9" + sha[1:]))
+        self.assertEqual(wb.snapshot_name("2b6a75a", sha), "2b6a75a")  # already named by its commit
+        self.assertEqual(wb.snapshot_name("WORKTREE", None), "WORKTREE-wt")
+
+    def test_review_state_is_kept_per_snapshot_not_per_head_alone(self):
+        template = (HERE / "template.html").read_text()
+        self.assertIn('`wb:${M.repo_name}:${(M.merge_base || M.base || "").slice(0, 12)}..${M.head_sha || M.head}`', template)
+
+
+class FirstScreenTests(unittest.TestCase):
+    """The verdict strip answers: can I merge, how risky, what do I do."""
+
+    def spec(self):
+        spec = spec_fixture()
+        spec["verdict"]["evidence"] += [
+            {"command": "make e2e", "status": "skipped", "label": "browser tests", "result": "No browser here."},
+            {"command": "gh pr checks", "status": "passed", "kind": "ci", "result": "Green on the PR."}]
+        return spec
+
+    def test_call_risk_and_actions_lead_and_unpassed_checks_are_named(self):
+        restored, _, _ = render_spec(self.spec())
+        html = page_html(restored)
+        head = html[html.index('<div class="vhead">'):html.index('<p class="sentence">')]
+        self.assertIn('<span class="call">ready to merge</span><span class="vrisk risk-low">low risk</span>'
+                      '<span class="vdo">1 thing to do</span>', head)
+        self.assertIn('<button class="ev ev-passed" data-evpop="passed">2 passed</button>'
+                      '<button class="ev ev-skipped" data-evpop="skipped">skipped: browser tests</button>'
+                      '<button class="ev ev-gap" data-evpop="all">not verified…</button>', html)
+        # The answer opens in place: the pills are buttons for a popover, not jumps into Deep.
+        template = (HERE / "template.html").read_text()
+        self.assertIn('if (evp) { e.preventDefault(); const r = evp.getBoundingClientRect(); return openEvidencePop(evp.dataset.evpop', template)
+        self.assertRegex(template, r"\.verdict \.call \{[^}]*font-size: 17px")
+        self.assertRegex(template, r'body\[data-zoom="glance"\] h1 \{[^}]*font-size: 21px')
+
+    def test_the_action_follows_an_arrow_with_when_it_applies(self):
+        spec = self.spec()
+        spec["architecture"]["after"]["pins"][0]["when"] = "after merge"
+        restored, _, _ = render_spec(spec)
+        html = page_html(restored)
+        self.assertIn('<span class="do"><span class="arr">→</span> Sign scripts before deploying'
+                      '<span class="when w-after">after merge</span></span>', html)
+        self.assertIn('<input type="checkbox" data-settle="1"', html)  # a stop on the review route
+        self.assertNotIn('data-settle="2"', html)                      # a pin with no action is not a judgment
+        restored["meta"]["merged"] = True
+        self.assertIn('<span class="when w-after">rollout</span>', page_html(restored))
+
+    def test_deep_is_summarised_by_kind_never_by_word_count(self):
+        pins = ([{"kind": "risk", "level": "low"}] * 4 + [{"kind": "decision"}] * 4 + [{"kind": "risk", "level": "medium", "top": True}])
+        said = node_eval(["plural", "hiddenPins"], "hiddenPins()", {"spec": {"chapters": []}, "meta": {}, "hunks": {}, "excerpts": {}, "pins": pins})
+        self.assertEqual(said, "+4 low risks and 4 decisions")
+        pins += [{"kind": "question"}, {"kind": "blocker"}]
+        said = node_eval(["plural", "hiddenPins"], "hiddenPins()", {"spec": {"chapters": []}, "meta": {}, "hunks": {}, "excerpts": {}, "pins": pins})
+        self.assertEqual(said, "+1 blocker, 1 question, 4 low risks and 4 decisions")
+        template = (HERE / "template.html").read_text()
+        top = re.search(r"^function renderTop\(.*?^\}", template, re.M | re.S).group()
+        self.assertNotIn("words", top)
+        self.assertIn("about ${deepMinutes()} min", top)
+        self.assertNotIn("words", re.search(r"^function zoomNext\(.*?^\}", template, re.M | re.S).group())
+
+    def test_chapter_numbers_carry_no_colour_and_legends_list_only_what_is_used(self):
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["pins"].append({"node": "Request", "kind": "decision", "basis": "inferred",
+                                                       "label": "Guard first", "text": "Chosen over a rewrite."})
+        restored, _, _ = render_spec(spec)
+        html = page_html(restored)
+        self.assertNotIn('class="chip" style="background', html)
+        self.assertIn('<span class="chip num">1</span>', html)
+        arch, chapter = html[html.index('data-n="0"'):html.index('class="zoom-next"')], html[html.index('id="ch-guard"'):]
+        legend = arch[arch.index('class="legend status-legend"'):arch.index("</div>", arch.index('class="legend status-legend"'))]
+        self.assertIn("new</span>", legend)
+        self.assertNotIn("removed", legend)
+        self.assertNotIn("changed", legend)
+        self.assertIn("risk or question", legend)
+        self.assertNotIn("decision", legend)  # no decision pin on this picture
+        self.assertIn('<span class="pk"><i class="pin-n pk-risk"></i>risk or question', legend)  # its top pin shows at 30 s
+        self.assertIn('<span class="pk" data-tier="deep"><i class="pin-n sq pk-decision"></i>decision', chapter)
+
+    def test_one_picture_at_30_seconds(self):
+        template = (HERE / "template.html").read_text()
+        self.assertNotIn("minmax(0, 1.25fr)", template)  # no two-column Before | After
+        self.assertIn('<div class="rolebar" id="rolebar" data-only="glance"></div>', template)
+        self.assertIn('<div class="tmap" id="tmap" data-tier="deep"></div>', template)
+        self.assertIn("const MIN_LABEL = 12;", template)
+
+
+class PinActionTests(unittest.TestCase):
+    def test_top_pins_need_an_action_and_when_needs_one_too(self):
+        spec = spec_fixture()
+        del spec["architecture"]["after"]["pins"][0]["do"]
+        self.assertTrue(any('a top pin needs "do"' in e for e in wb.spec_errors(spec)))
+        spec = spec_fixture()
+        chapter_pin = spec["chapters"][0]["diagram"]["pins"][0]
+        chapter_pin["when"] = "after merge"
+        self.assertTrue(any("when must be one of before merge, after merge" in e for e in wb.spec_errors(spec)))
+        chapter_pin["do"] = "Watch the error rate"
+        self.assertEqual(wb.spec_errors(spec), [])
+        chapter_pin["when"] = "someday"
+        self.assertTrue(wb.spec_errors(spec))
+        chapter_pin.update(when="before merge", do=" ")
+        self.assertTrue(any("do must be non-empty text" in e for e in wb.spec_errors(spec)))
+
+    def test_the_action_shares_the_pin_budget(self):
+        spec = spec_fixture()
+        pin = spec["architecture"]["after"]["pins"][0]
+        pin["text"] = " ".join(f"w{i}" for i in range(16))  # 16 + the 4-word action = 20
+        self.assertEqual(wb.spec_errors(spec), [])
+        pin["text"] += " more"
+        self.assertTrue(any(e.startswith("budget:") and "text and do have 21 words together (max 20" in e
+                            for e in wb.spec_errors(spec)))
+        pin.update(text="Short.", do="one two three four five six seven eight nine")
+        self.assertTrue(any(e.startswith("budget:") and "do has 9 words (max 8" in e for e in wb.spec_errors(spec)))
+
+    def test_pr_description_gets_actions_and_scoped_verification(self):
+        spec = spec_fixture()
+        spec["pr_description"] = "## What changed\nThe guard.\n\n## Known limits\nNeeds `:modal` support."
+        spec["architecture"]["after"]["pins"][0]["when"] = "after merge"
+        spec["chapters"][0]["diagram"]["pins"][0]["do"] = "Watch the error rate"
+        spec["verdict"]["evidence"] += [
+            {"command": "gh pr checks 3", "status": "passed", "kind": "ci", "result": "Green before the merge."},
+            {"command": "make e2e", "status": "skipped", "label": "browser tests", "result": "No browser here."}]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "hunks.json").write_text(json.dumps(fixture_data(tmp)))
+            (out / "spec.json").write_text(json.dumps(spec))
+            with contextlib.redirect_stdout(io.StringIO()):
+                wb.cmd_render(argparse.Namespace(out=tmp, check=False, shot=False, no_open=True, browser=None))
+            body = (out / "pr-description.md").read_text()
+        self.assertIn("## Known limits\nNeeds `:modal` support.", body)  # the author's text is kept whole
+        self.assertIn("## Before merging\n- **Watch the error rate.** Watch the error rate after deploy.", body)
+        self.assertIn("## After merging\n- **Sign scripts before deploying.**", body)
+        verification = body[body.index("## Verification"):]
+        self.assertLess(verification.index("**Run for this review**"), verification.index("**Earlier CI, not re-run**"))
+        self.assertIn("- passed: `gh pr checks 3`: Green before the merge.", verification.split("**Earlier CI, not re-run**")[1])
+        self.assertIn("- skipped: `make e2e`: No browser here.", verification.split("**Earlier CI, not re-run**")[0])
+        self.assertIn("**Not verified:** External integration behavior was not exercised.", verification)
+        # A hand-written verification list can drift from the evidence records: refused.
+        spec["pr_description"] += "\n\n### Verified\n- everything"
+        self.assertTrue(any("leave out the verification section" in e for e in wb.spec_errors(spec)))
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_a_check_that_did_not_pass_is_named_and_every_row_has_a_kind(self):
+        spec = spec_fixture()
+        spec["verdict"]["evidence"].append({"command": "make e2e", "status": "skipped", "result": "No browser."})
+        self.assertTrue(any("a check that did not pass needs a label" in e for e in wb.spec_errors(spec)))
+        spec["verdict"]["evidence"][1]["label"] = "browser tests"
+        self.assertEqual(wb.spec_errors(spec), [])
+        spec["verdict"]["evidence"][1]["label"] = "the whole local browser test suite"
+        self.assertTrue(any(e.startswith("budget:") and "(max 5" in e for e in wb.spec_errors(spec)))
+        spec["verdict"]["evidence"][1].update(label="browser tests", kind="vibes")
+        self.assertTrue(any("kind must be one of run, ci, manual, inspection" in e for e in wb.spec_errors(spec)))
+        for kind in wb.EVIDENCE_KINDS:
+            spec["verdict"]["evidence"][1]["kind"] = kind
+            self.assertEqual(wb.spec_errors(spec), [])
+
+    def test_evidence_rows_stay_out_of_the_prose_count(self):
+        spec = spec_fixture()
+        before = wb.word_count(spec)
+        spec["verdict"]["evidence"][0]["result"] = " ".join(["detail"] * 40)
+        after = wb.word_count(spec)
+        self.assertEqual((after["30s"], after["deep"]), (before["30s"], before["deep"]))
+        self.assertEqual(after["evidence"], 40)
+
+    def test_typed_commands_are_not_jargon(self):
+        prose = "Run make_check then node_test and read_file to see the save_draft call."
+        typed = "Run `make_check` then `node_test` and `read_file` to see the `save_draft` call."
+        self.assertGreater(wb.code_density(prose)[0], wb.JARGON_LIMIT)
+        self.assertEqual(wb.code_density(typed)[0], 0)
+
+
+class TableDiagramTests(unittest.TestCase):
+    """A comparison reads better as a table than as a drawing: a chapter's
+    diagram may be one, and its rows take pins, notes and code like nodes."""
+
+    def spec(self):
+        spec = spotted_spec()
+        d = spec["chapters"][0]["diagram"]
+        del d["mermaid"]
+        d["table"] = {"columns": ["Caller", "Before", "After"],
+                      "rows": [{"label": "Request", "cells": ["Went straight in", "Meets the guard"], "status": "changed"},
+                               {"label": "Check the guard", "cells": ["Did not exist", "Refuses unsigned calls"], "status": "added"}]}
+        return spec
+
+    def test_a_table_is_validated_like_a_picture(self):
+        self.assertEqual(wb.spec_errors(self.spec()), [])
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["mermaid"] = "flowchart LR\n  A --> B"
+        self.assertTrue(wb.spec_errors(spec))  # one or the other
+        spec = self.spec()
+        del spec["chapters"][0]["diagram"]["table"]
+        self.assertTrue(wb.spec_errors(spec))
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["table"]["rows"][0]["cells"] = ["only one"]
+        self.assertTrue(any("needs a label and 2 cells" in e for e in wb.spec_errors(spec)))
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["pins"][0]["node"] = "No such row"
+        self.assertTrue(any("not a row of the table" in e for e in wb.spec_errors(spec)))
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["table"]["rows"] *= 5
+        self.assertTrue(any("2-8 rows" in e for e in wb.spec_errors(spec)))
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["table"]["rows"][0]["cells"][0] = " ".join(["long"] * 13)
+        self.assertTrue(any(e.startswith("budget:") and "(max 12" in e for e in wb.spec_errors(spec)))
+        spec = self.spec()
+        spec["chapters"][0]["diagram"]["table"]["rows"][0]["status"] = "new"
+        self.assertTrue(any("status must be added, changed or removed" in e for e in wb.spec_errors(spec)))
+
+    def test_rows_carry_pins_code_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(self.spec(), sliced_data(tmp))
+        d = restored["spec"]["chapters"][0]["diagram"]
+        self.assertEqual([s["node"] for s in d["spots"]], ["Check the guard", "Request"])
+        page = page_html(restored)
+        self.assertIn('<div class="card diagram is-table"', page)
+        self.assertNotIn('data-enlarge="1"', page)  # nothing to enlarge
+        html = node_eval(["nodeIndex", "plainNote", "pinClass", "pinKind", "tierAttr", "pinBadge", "tableHtml"],
+                         "(d => { d.spots.forEach((s, k) => { s.k = k; s.dock = 'ch-guard'; }); return tableHtml(d, 1); })(chapters[0].diagram)",
+                         restored)
+        self.assertIn('<th scope="col">Caller</th><th scope="col">Before</th><th scope="col">After</th>', html)
+        row = html[html.index('<tr class="added wb-node"'):]
+        self.assertIn('data-node="1|check the guard" data-spot="ch-guard|0"', row)
+        self.assertIn('data-pinmark="2" data-tier="deep"', row)
+        self.assertIn("<td>Did not exist</td><td>Refuses unsigned calls</td>", row)
+        self.assertIn('<tr class="changed wb-node" data-hunk="app.py#2" data-spot="ch-guard|1"', html)
+
+
+class ContextRefTests(unittest.TestCase):
+    """A claim can rest on code the change did not touch, or on what the code
+    was before: `path:L1-2@head` and `@base` show those lines, read from git."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "r"
+        g = git_repo(self.repo)
+        (self.repo / "app.py").write_text("def save():\n    try:\n        write()\n    except OSError:\n        pass\n")
+        g("add", "."); g("commit", "-q", "-m", "base")
+        self.base = g("rev-parse", "HEAD")
+        (self.repo / "app.py").write_text("def save():\n    try:\n        write_all()\n    except OSError:\n        pass\n")
+        g("add", "."); g("commit", "-q", "-m", "head")
+        self.meta = {"repo": str(self.repo), "head_sha": g("rev-parse", "HEAD"), "merge_base": self.base}
+
+    def test_lines_come_from_the_named_side(self):
+        [head] = wb.slice_context("app.py:L3-5@head", self.meta, {})
+        self.assertEqual(head["patch"], "     write_all()\n except OSError:\n     pass")
+        self.assertEqual((head["context"], head["of"], head["added"], head["removed"], head["lines"], head["dedent"]),
+                         ("head", None, 0, 0, "L3-5", 4))
+        [base] = wb.slice_context("app.py:L3@base", self.meta, {})
+        self.assertEqual((base["patch"], base["context"], base["id"]), (" write()", "base", "app.py:L3-3@base"))
+        for ref in ("app.py:L4-9@head", "missing.py:L1@head", "app.py:L1-41@head", "app.py:L3"):
+            with self.subTest(ref=ref):
+                self.assertIsNone(wb.slice_context(ref, self.meta, {}))
+
+    def data(self):
+        hunk = {"id": "app.py#1", "file": "app.py", "index": 1, "old_path": "app.py", "new_path": "app.py",
+                "old_start": 1, "new_start": 1, "added": 1, "removed": 1, "symbols": [], "noise": False,
+                "patch": " def save():\n     try:\n-        write()\n+        write_all()\n     except OSError:\n         pass"}
+        return {"meta": {**self.meta, "repo_name": "r", "base": "main", "head": "HEAD"}, "hunks": [hunk],
+                "files": [{"path": "app.py", "old_path": "app.py", "status": "modified", "binary": False,
+                           "added": 1, "removed": 1, "hunks": ["app.py#1"]}]}
+
+    def spec(self, refs):
+        spec = spec_fixture()
+        spec["architecture"]["after"]["links"] = {}
+        spec["chapters"][0]["hunks"] = ["app.py"]
+        spec["chapters"][0]["diagram"]["links"] = {}
+        spec["chapters"][0]["diagram"]["code"] = {"Check the guard": refs}
+        return spec
+
+    def test_a_spot_shows_unchanged_context_beside_the_change(self):
+        restored, _, _ = render_spec(self.spec(["app.py:L3", "app.py:L4-5@head", "app.py:L3@base"]), self.data())
+        [spot] = restored["spec"]["chapters"][0]["diagram"]["spots"]
+        self.assertEqual(spot["excerpts"], ["app.py#1:L3-3", "app.py:L4-5@head", "app.py:L3-3@base"])
+        self.assertEqual(restored["excerpts"]["app.py:L4-5@head"]["patch"], " except OSError:\n     pass")
+        self.assertEqual(restored["pins"][1]["hunks"], ["app.py#1"])  # a pin's hunks are changed code only
+        html = page_html(restored)
+        card = html[html.index('data-x="app.py:L4-5@head"'):]
+        card = card[:card.index("</div>")]
+        self.assertIn('<span class="ctx-tag">unchanged, for context</span>', card)
+        self.assertNotIn("data-hunk", card)  # there is no hunk to open
+        self.assertIn('<span class="ctx-tag">before this change</span>', html)
+
+    def test_context_that_is_not_there_is_refused_with_the_way_out(self):
+        said = render_errors(self.spec(["app.py:L3", "app.py:L30-31@head"]), self.data())
+        self.assertIn("app.py:L30-31@head", said)
+        said = render_errors(self.spec(["app.py:L1-2"]), self.data())  # unchanged lines without @head
+        self.assertIn("@head", said)
+
+    def test_line_refs_may_be_reused_across_pictures(self):
+        spec = self.spec(["app.py:L3"])
+        spec["architecture"]["after"]["code"] = {"New guard": ["app.py:L3"]}
+        restored, _, _ = render_spec(spec, self.data())
+        self.assertEqual(restored["spec"]["architecture"]["after"]["spots"][0]["excerpts"], ["app.py#1:L3-3"])
+        self.assertEqual(restored["spec"]["chapters"][0]["diagram"]["spots"][0]["excerpts"], ["app.py#1:L3-3"])
+
+
+class CoverageTests(unittest.TestCase):
+    """Every hunk is counted once, and how closely it was read is said apart
+    from where it is mapped."""
+
+    def two_hunks(self, tmp):
+        hunks = [{"id": "a.py#1", "file": "a.py", "noise": False, "added": 5, "removed": 0},
+                 {"id": "a.py#2", "file": "a.py", "noise": False, "added": 9, "removed": 0},
+                 {"id": "docs/plan.md#1", "file": "docs/plan.md", "noise": False, "added": 80, "removed": 0}]
+        files = [{"path": "a.py", "status": "modified", "added": 14, "removed": 0, "hunks": ["a.py#1", "a.py#2"]},
+                 {"path": "docs/plan.md", "status": "added", "added": 80, "removed": 0, "hunks": ["docs/plan.md#1"]}]
+        return fixture_data(tmp, hunks, files)
+
+    def spec(self):
+        spec = spec_fixture()
+        spec["architecture"]["after"]["links"] = {}
+        first = spec["chapters"][0]
+        first["diagram"]["links"] = {}
+        first["hunks"] = ["a.py"]
+        second = json.loads(json.dumps(first))
+        second.update(id="again", title="The same code from the caller's side", caption="Callers see one refusal.",
+                      hunks=["a.py#1"], group="Callers")
+        second["diagram"]["pins"] = []
+        second["diagram"]["notes"] = {}
+        spec["chapters"].append(second)
+        spec["bulk"] = [{"label": "Plan", "text": "The design note.", "hunks": ["docs/plan.md"], "basis": "reference"}]
+        return spec
+
+    def test_a_hunk_in_two_chapters_counts_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, out = render_spec(self.spec(), self.two_hunks(tmp))
+        self.assertEqual(restored["coverage"], {"read": 2, "sampled": 0, "reference": 1, "mechanical": 0,
+                                                "total": 3, "noise": 0, "unexplained": 0})
+        self.assertIn("coverage: 3 hunks, each counted once: 2 read, 1 reference; 0 structurally unchanged, 0 unexplained", out)
+        html = page_html(restored)
+        self.assertIn("3 hunks, each mapped once: <b>2</b> read line by line, <b>1</b> reference documents", html)
+        self.assertIn('<span class="badge basis b-reference"', html)
+
+    def test_sampled_hunks_are_disclosed(self):
+        spec = self.spec()
+        spec["chapters"][0]["sampled"] = ["a.py#2"]
+        with tempfile.TemporaryDirectory() as tmp:
+            restored, _, _ = render_spec(spec, self.two_hunks(tmp))
+            self.assertEqual((restored["coverage"]["read"], restored["coverage"]["sampled"]), (1, 1))
+            self.assertIn("1 sampled, not read in full", page_html(restored))
+            spec["chapters"][0]["sampled"] = ["docs/plan.md#1"]
+            self.assertIn("which is not among its hunks", render_errors(spec, self.two_hunks(tmp)))
+
+    def test_chapters_group_under_subsystem_headings(self):
+        template = (HERE / "template.html").read_text()
+        self.assertIn('if (i && c.group && c.group !== chapters[i - 1].group) h += `</ol><div class="group">${esc(c.group)}</div><ol>`;', template)
+        spec = self.spec()
+        spec["chapters"][1]["group"] = ""
+        self.assertTrue(any("group must be non-empty text" in e for e in wb.spec_errors(spec)))
+
+
+class RoleTests(unittest.TestCase):
+    """The change map says how much is product code; the author can correct
+    a file the path rules got wrong."""
+
+    def render(self, mutate=lambda spec: None):
+        hunks = [{"id": "app/browser.mjs#1", "file": "app/browser.mjs", "noise": False, "added": 120, "removed": 0},
+                 {"id": "app/core.js#1", "file": "app/core.js", "noise": False, "added": 10, "removed": 0},
+                 {"id": "app/core.js#2", "file": "app/core.js", "noise": False, "added": 30, "removed": 0},
+                 {"id": "app/core.js#3", "file": "app/core.js", "noise": False, "added": 4, "removed": 0},
+                 {"id": "docs/a.md#1", "file": "docs/a.md", "noise": False, "added": 50, "removed": 0},
+                 {"id": "gen/out.js#1", "file": "gen/out.js", "noise": False, "added": 900, "removed": 0}]
+        files = [{"path": p, "status": "modified", "added": sum(h["added"] for h in hunks if h["file"] == p), "removed": 0,
+                  "hunks": [h["id"] for h in hunks if h["file"] == p]} for p in dict.fromkeys(h["file"] for h in hunks)]
+        spec = spec_fixture()
+        spec["architecture"]["after"]["links"] = {}
+        spec["chapters"][0]["diagram"]["links"] = {"Check the guard": "app/core.js#2"}
+        spec["chapters"][0]["hunks"] = ["app/browser.mjs", "app/core.js"]
+        spec["bulk"] = [{"label": "Notes", "text": "Design notes.", "hunks": ["docs/a.md"], "basis": "reference"},
+                        {"label": "Generated", "text": "Build output.", "hunks": ["gen/out.js"], "basis": "mechanical"}]
+        mutate(spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = fixture_data(tmp, hunks, files)
+            try:
+                restored, _, _ = render_spec(spec, data)
+            except SystemExit:
+                return render_errors(spec, data)
+        return {f["path"]: f for a in restored["map"] for f in a["files"]}
+
+    def test_the_author_can_move_a_file_and_basis_decides_bulk(self):
+        by_path = self.render()
+        self.assertEqual(by_path["app/browser.mjs"]["role"], "logic")  # the path alone cannot tell
+        self.assertEqual(by_path["docs/a.md"]["role"], "docs")         # reference reading keeps its own role
+        self.assertEqual(by_path["gen/out.js"]["role"], "bulk")        # mechanical: copied or generated
+        by_path = self.render(lambda s: s.__setitem__("roles", {"app/browser.mjs": "tests"}))
+        self.assertEqual(by_path["app/browser.mjs"]["role"], "tests")
+        self.assertTrue(any("roles must map file paths" in e for e in wb.spec_errors({**spec_fixture(), "roles": {"a": "rig"}})))
+        self.assertIn("roles: 'nowhere.js' is not a file in this diff",
+                      self.render(lambda s: s.__setitem__("roles", {"nowhere.js": "tests"})))
+
+    def test_render_prints_the_roles_for_the_author_to_check(self):
+        areas = [{"files": [{"path": "app/core.js", "lines": 44, "role": "logic"}, {"path": "app/browser.mjs", "lines": 120, "role": "logic"},
+                            {"path": "t/x_test.js", "lines": 30, "role": "tests"}]}]
+        self.assertEqual(wb.map_line(areas), 'product code 164 · tests 30; product code is app/browser.mjs 120, app/core.js 44; '
+                                             'move a file the path rules got wrong with "roles"')
+
+    def test_a_file_opens_on_its_most_relevant_hunk(self):
+        self.assertEqual(self.render()["app/core.js"]["hunk"], "app/core.js#2")  # the pinned one, not the first
+        def leave_one_out(spec):
+            spec["chapters"][0]["hunks"] = ["app/browser.mjs", "app/core.js#1", "app/core.js#2"]
+            spec["verdict"]["call"] = "insufficient evidence"
+        self.assertEqual(self.render(leave_one_out)["app/core.js"]["hunk"], "app/core.js#3")  # unexplained first
+
+    def test_the_map_keeps_exact_proportions(self):
+        template = (HERE / "template.html").read_text()
+        self.assertIn("style=\"flex:${sums0[k]} 0 0\"", template)
+        self.assertRegex(template, r'const ROLES = \{ logic: "Product code", tests: "Tests", docs: "Docs", build: "Build and CI"')
+
+
+class OnePassTests(unittest.TestCase):
+    def test_every_budget_and_reference_problem_is_reported_together(self):
+        spec = spec_fixture()
+        spec["tagline"] = " ".join(f"t{i}" for i in range(26))
+        spec["chapters"][0]["title"] = " ".join(f"c{i}" for i in range(13))
+        spec["chapters"][0]["caption"] = " ".join(f"k{i}" for i in range(46))
+        spec["chapters"][0]["diagram"]["links"]["Check the guard"] = "missing#1"
+        with tempfile.TemporaryDirectory() as tmp:
+            said = render_errors(spec, fixture_data(tmp))
+        for part in ("tagline has 26 words", "title has 13 words", "caption has 46 words", "unknown hunk reference 'missing#1'"):
+            self.assertIn(part, said)
+
+
+class BrowserTests(unittest.TestCase):
+    def fake(self, tmp, name="fake-browser", body="exit 0"):
+        path = Path(tmp) / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_a_named_browser_wins_over_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one, two = self.fake(tmp, "one"), self.fake(tmp, "two")
+            old = os.environ.pop("WB_BROWSER", None)
+            try:
+                self.assertEqual(wb.find_browser(one), one)
+                self.assertIsNone(wb.find_browser(str(Path(tmp) / "absent")))  # a wrong path is not silently replaced
+                os.environ["WB_BROWSER"] = two
+                self.assertEqual(wb.find_browser(), two)
+                self.assertEqual(wb.find_browser(one), one)
+            finally:
+                os.environ.pop("WB_BROWSER", None)
+                if old is not None:
+                    os.environ["WB_BROWSER"] = old
+        self.assertIn("Google Chrome.app/Contents/MacOS/Google Chrome", wb.MAC_BROWSERS)
+        self.assertIn("--browser", wb.NO_BROWSER)
+
+    def check(self, glance, deep):
+        """Run check_page against a stand-in browser that reports these statuses."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dom = lambda st: '<script type="application/json" id="wb-status">' + json.dumps(st) + "</script>"
+            (Path(tmp) / "glance.html").write_text(dom(glance))
+            (Path(tmp) / "deep.html").write_text(dom(deep))
+            browser = self.fake(tmp, body='case "$*" in *"#zoom=1"*) cat "$(dirname "$0")/glance.html";; *) cat "$(dirname "$0")/deep.html";; esac')
+            (Path(tmp) / "index.html").write_text("")
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                failed = wb.check_page(Path(tmp), False, browser)
+            return failed, said.getvalue()
+
+    def test_the_check_fails_on_what_the_page_measured(self):
+        ok = {"errors": [], "diagrams": 2, "labels": [{"title": "After", "zoom": "glance", "px": 14.2}], "height": 880}
+        failed, said = self.check(ok, {**ok, "labels": [{"title": "After", "zoom": "deep", "px": 16}]})
+        self.assertFalse(failed)
+        self.assertIn("check: 2 diagram(s) rendered, 0 error(s); diagram labels 14.2-16 px", said)
+        failed, said = self.check({**ok, "height": 1294}, ok)
+        self.assertTrue(failed)
+        self.assertIn("the 30-second view is 1294 px tall on a 900 px screen", said)
+        small = 'diagram "After": labels would render at 7.5 px (min 12) at 30 s; use fewer nodes'
+        failed, said = self.check({**ok, "errors": [small]}, ok)
+        self.assertTrue(failed)
+        self.assertIn(small, said)
+
+    def test_the_page_records_small_labels_overlaps_and_dead_status_colours(self):
+        fit = re.search(r"^function fitDiagram\(.*?^\}", (HERE / "template.html").read_text(), re.M | re.S).group()
+        for message in ("labels would render at", "coloured no node", "arrow labels overlap"):
+            self.assertIn(message, fit)
+        self.assertIn("status.labels.push", fit)
+
+
+class RoutingTests(unittest.TestCase):
+    """Search, links, Back and reload share one address for a pin, spot or hunk."""
+
+    def test_the_address_names_the_destination(self):
+        template = (HERE / "template.html").read_text()
+        route = re.search(r"^async function applyHash\(.*?^\}", template, re.M | re.S).group()
+        for part in ("q.pin", "q.spot", "q.hunk", "document.getElementById(raw)"):
+            self.assertIn(part, route)
+        self.assertIn('nav("#pin=" + n);', template)
+        self.assertIn('nav("#hunk=" + encodeURIComponent(id));', template)
+        self.assertIn('addEventListener("popstate"', template)
+
+    def test_search_reaches_pins_spots_notes_and_checks_and_keeps_same_named_symbols_apart(self):
+        template = (HERE / "template.html").read_text()
+        palette = re.search(r"^function buildPalette\(.*?^\}", template, re.M | re.S).group()
+        for kind in ('type: "pin"', 'type: "spot"', 'type: "note"', 'type: "check"'):
+            self.assertIn(kind, palette)
+        self.assertIn('seen.has(s.name + "\\n" + h.file)', palette)
+        self.assertIn('$$("section.block")', palette)  # sections of both zoom levels, not only the visible ones
+
+
+class ChapterBudgetTests(unittest.TestCase):
+    def test_each_chapter_is_measured_on_its_own(self):
+        spec = spec_fixture()
+        base = wb.chapter_words(spec)
+        chapter, [pin] = spec["chapters"][0], spec["chapters"][0]["diagram"]["pins"]
+        self.assertEqual(base, {"guard": sum(map(wb.words, (chapter["title"], chapter["caption"], pin["label"], pin["text"])))})
+        spec["verdict"]["evidence"][0]["result"] = " ".join(["x"] * 60)  # evidence is not chapter prose
+        self.assertEqual(wb.chapter_words(spec), base)
+        self.assertEqual(wb.CHAPTER_WORDS, 150)
 
 
 if __name__ == "__main__":

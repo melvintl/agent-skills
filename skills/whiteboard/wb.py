@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 """whiteboard: turn a git diff into a diagram-led review page with two zoom levels.
 
-  wb.py collect [--base REF] [--head REF | --worktree] [--repo DIR] [--out DIR]
+  wb.py collect [--base REF] [--head REF | --worktree] [--repo DIR] [--out DIR] [--pr N]
       Parse the diff into addressable hunks, map each hunk to the symbols it
       touches, and use difftastic (structural, tree-sitter based) to flag hunks
       with no detected structural change. Writes <out>/hunks.json and prints a
       compact listing for the agent to plan the walkthrough from.
 
-  wb.py render [--out DIR] [--no-open] [--check] [--shot]
+  wb.py render [--out DIR] [--no-open] [--check] [--shot] [--browser PATH]
       Validate <out>/spec.json against hunks.json (every hunk must be explained,
       in a chapter or a bulk group, or flagged as noise; every reference must
-      exist; every line ref must hold a changed line; every text field must
-      fit its word budget; the 30-second tier keeps to its limit; no fact is
-      written twice), slice each node's and pin's lines from the diff into key
-      spots, compute the change map, then write index.html and
-      pr-description.md and open the page. --check
-      loads the page in headless Chromium and reports diagram/link errors;
-      --shot also saves screenshot.png (30 s) and screenshot-deep.png.
+      exist; a line ref holds a changed line, or names unchanged context with
+      @head or @base; every text field fits its word budget; the 30-second
+      tier keeps to its limit; no fact is written twice), reporting every
+      problem in one pass. Slice each node's and pin's lines into key spots,
+      compute the change map and the coverage by review depth, then write
+      index.html and pr-description.md (the author's text plus the actions and
+      the verification list, generated from the pins and evidence rows) and
+      open the page. --check loads the page in a headless Chromium-based
+      browser and fails on diagram or link errors, labels under 12 px or drawn
+      over each other, and a 30-second view taller than one screen; --shot
+      also saves screenshot.png (30 s), screenshot-deep.png (the whole Deep
+      page) and screenshot-drawer.png (Deep with a key spot open).
 
 Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
 
 import argparse
 import codecs
+import datetime
 import json
 import os
 import re
@@ -288,6 +294,53 @@ def default_base(repo):
     sys.exit("wb: could not guess a base branch; pass --base")
 
 
+def repo_name(repo):
+    """The repository's own name, not the folder of a linked worktree."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False).strip()
+    if common and Path(common).name == ".git":
+        return Path(common).parent.name
+    return Path(repo).name
+
+
+def default_branch(repo):
+    for ref in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        if git(repo, "rev-parse", "--verify", "-q", ref, check=False).strip():
+            return ref
+    return None
+
+
+PR_SUBJECT = re.compile(r"^Merge pull request #(\d+)\b|\(#(\d+)\)$")
+
+
+def identity(repo, head, pr=None):
+    """Which change this is and how fresh the page is: when it was made, the
+    head commit's date and subject, the PR number (given, or read from a merge
+    or squash subject) and whether head is already in the default branch."""
+    out = {"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+           "head_date": None, "head_subject": None, "pr": pr, "merged": False}
+    if head is None:
+        return out
+    log = git(repo, "log", "-1", "--format=%cI%n%s", head, check=False).splitlines()
+    if len(log) == 2:
+        out["head_date"], out["head_subject"] = log
+        m = PR_SUBJECT.search(log[1])
+        if m and not pr:
+            out["pr"] = int(m.group(1) or m.group(2))
+    main = default_branch(repo)
+    if main:
+        r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", head, main], capture_output=True)
+        out["merged"] = r.returncode == 0
+    return out
+
+
+def snapshot_name(head_label, sha):
+    """The default output folder: one per head commit, so explaining a branch
+    again after it moved never overwrites the page for the commit before."""
+    if sha is None:
+        return slug(head_label + "-wt")  # uncommitted work has no stable identity
+    return slug(head_label) if sha.startswith(head_label) else f"{slug(head_label)}-{sha[:9]}"
+
+
 def slug(s):
     return re.sub(r"[^\w.-]+", "-", s).strip("-") or "head"
 
@@ -300,7 +353,8 @@ def cmd_collect(a):
     head_label = head if a.worktree else git(repo, "rev-parse", "--abbrev-ref", head, check=False).strip()
     if head_label in ("HEAD", ""):
         head_label = git(repo, "rev-parse", "--short", head).strip()
-    out = Path(a.out).resolve() if a.out else CACHE / repo.name / slug(head_label + ("-wt" if a.worktree else ""))
+    sha = None if a.worktree else git(repo, "rev-parse", head).strip()
+    out = Path(a.out).resolve() if a.out else CACHE / repo_name(repo) / snapshot_name(head_label, sha)
     out.mkdir(parents=True, exist_ok=True)
 
     with tempfile.NamedTemporaryFile("w", suffix=".gitattributes", delete=False) as af:
@@ -385,11 +439,12 @@ def cmd_collect(a):
         })
 
     meta = {
-        "repo": str(repo), "repo_name": repo.name, "base": base, "merge_base": mb,
+        "repo": str(repo), "repo_name": repo_name(repo), "base": base, "merge_base": mb,
         "head": head_label, "worktree": a.worktree,
-        "head_sha": None if a.worktree else git(repo, "rev-parse", head).strip(),
+        "head_sha": sha,
         "commits": [] if a.worktree else git(repo, "log", "--format=%h %s", f"{mb}..{head}").splitlines(),
         "difftastic": bool(shutil.which("difft")),
+        **identity(repo, None if a.worktree else head, getattr(a, "pr", None)),
     }
     (out / "hunks.json").write_text(json.dumps({"meta": meta, "files": files_out, "hunks": hunks_out}, indent=1))
 
@@ -430,8 +485,9 @@ def expand_ref(ref, by_id, by_file):
 
 # Code a node shows when selected: `path:L18-24` or `path:L18`, numbered as in
 # the new file (what the reader's editor shows). render slices it from the diff.
-LINES_RE = re.compile(r"^(?P<path>.+):L(?P<a>\d+)(?:-(?P<b>\d+))?$", re.S)
+LINES_RE = re.compile(r"^(?P<path>.+):L(?P<a>\d+)(?:-(?P<b>\d+))?(?:@(?P<rev>head|base))?$", re.S)
 SPOT_HINT = 40  # changed lines; a spot showing more than this isn't an excerpt
+CONTEXT_MAX = 40  # lines of unchanged context one ref may show
 
 
 def slice_lines(ref, by_id, by_file):
@@ -440,7 +496,7 @@ def slice_lines(ref, by_id, by_file):
     a valid hunk of its own. None if the reference is malformed or names no
     changed line."""
     m = LINES_RE.match(ref)
-    if not m or m["path"] not in by_file:
+    if not m or m["rev"] or m["path"] not in by_file:
         return None
     a = int(m["a"]); b = int(m["b"] or a)
     if a < 1 or b < a:
@@ -488,6 +544,42 @@ def slice_lines(ref, by_id, by_file):
     return excerpts or None
 
 
+def slice_context(ref, meta, cache):
+    """`path:L18-24@head` or `@base` -> one excerpt of lines as they stand at
+    that revision, changed or not: the unchanged code a claim depends on (a
+    caller, a swallowed error), or the old behaviour a pin is about. Read from
+    git, never from the spec. None if the file or the lines are not there."""
+    m = LINES_RE.match(ref)
+    if not m or not m["rev"]:
+        return None
+    path, rev = m["path"], m["rev"]
+    a = int(m["a"]); b = int(m["b"] or a)
+    if a < 1 or b < a or b - a + 1 > CONTEXT_MAX:
+        return None
+    if (rev, path) not in cache:
+        repo = meta.get("repo") or "."
+        if rev == "head" and meta.get("worktree"):
+            f = Path(repo) / path
+            cache[rev, path] = f.read_text(errors="replace") if f.is_file() else ""
+        else:
+            sha = meta.get("head_sha") if rev == "head" else meta.get("merge_base")
+            cache[rev, path] = git(repo, "show", f"{sha}:{path}", check=False) if sha else ""
+    lines = cache[rev, path].splitlines()
+    if b > len(lines):
+        return None
+    kept = lines[a - 1:b]
+    indents = [re.match(r"[ \t]*", l).group() for l in kept if l.strip()]
+    cut = len(os.path.commonprefix(indents)) if indents else 0
+    return [{
+        "file": path, "old_path": path, "new_path": path, "symbols": [], "noise": False,
+        "id": f"{path}:L{a}-{b}@{rev}", "of": None, "ref": ref, "dedent": cut, "context": rev,
+        "lines": f"L{a}" + (f"-{b}" if b > a else ""),
+        "header": f"@@ -{a},{len(kept)} +{a},{len(kept)} @@",
+        "old_start": a, "new_start": a, "added": 0, "removed": 0,
+        "patch": "\n".join(" " + l[cut:] for l in kept),
+    }]
+
+
 def code_refs(value):
     """A node's code or a pin's lines: one line ref or a list of them ([] = deliberately none)."""
     return [value] if isinstance(value, str) else value
@@ -510,18 +602,32 @@ JARGON_LIMIT = 5  # code terms per 100 words in visible text
 # breaks one. Node notes are click-to-reveal, so they get the roomiest budget.
 # Fields shown at 30 seconds (the tagline and the top pins) get tighter ones.
 BUDGET = {
-    "tagline": 25, "top pin label": 8, "top pin text": 20,
+    "tagline": 25, "top pin label": 8, "top pin text": 20, "top pin do": 8,
     "verdict.because": 40, "verdict.unverified": 40,
-    "chapter title": 12, "caption": 45, "pin label": 8, "pin text": 30,
-    "node note": 50, "bulk label": 6, "bulk text": 25, "evidence result": 25,
+    "chapter title": 12, "caption": 45, "pin label": 8, "pin text": 30, "pin do": 8,
+    "node note": 50, "bulk label": 6, "bulk text": 25, "evidence result": 25, "evidence label": 5,
+    "table cell": 12,
 }
+# A pin's consequence and its action share one budget, so an action never grows the page.
+PIN_WORDS = {True: 20, False: 30}  # top pin / other pins: text + do
 CAPTION_SENTENCES = 2
 # Two zoom levels. 30 s shows the verdict, the tagline, the architecture
 # picture and its top pins; Deep adds everything else and never restates it.
 TIERS = ("30s", "deep")
-GLANCE_WORDS = 75  # hard limit: a 30-second view that needs reading has failed
-DEEP_WORDS_TARGET = 500  # words Deep adds, excluding node notes and code
+# Hard limit: a 30-second view that needs reading has failed. It covers the
+# tagline, the top pins with their actions, and the name of each check that
+# did not pass.
+GLANCE_WORDS = 80
+# Deep is budgeted per chapter, not in total: more checks or more chapters
+# never force a judgment to be cut. Evidence rows and node notes sit behind a
+# click and are bounded per field only.
+CHAPTER_WORDS = 150  # title + caption + pins + table cells of one chapter
 MAX_TOP_PINS = 2
+WHEN = ("before merge", "after merge")  # a pin's action: a judgment before approval, or a rollout step
+EVIDENCE_KINDS = {"run": "Run for this review", "ci": "Earlier CI, not re-run",
+                  "manual": "Hand-run scenario", "inspection": "Read, not run"}
+BULK_BASIS = ("mechanical", "reference", "sampled")
+TABLE_ROWS, TABLE_COLS = 8, 6
 SHINGLE = 6  # this many words in a row, found in two fields, is a restated fact
 VERDICTS = ("ready to merge", "changes needed", "insufficient evidence")
 PIN_KINDS = ("blocker", "risk", "question", "decision")
@@ -529,7 +635,7 @@ LEVELS = ("low", "medium", "high")
 BASES = ("documented", "inferred", "unknown")
 STATUSES = ("passed", "failed", "blocked", "skipped")
 RANK = {None: 0, "low": 1, "medium": 2, "high": 3}
-MAP_ROLES = ("logic", "tests", "docs", "bulk")  # "bulk" = copied, generated or mechanical
+MAP_ROLES = ("logic", "tests", "docs", "build", "bulk")  # "bulk" = copied, generated or mechanical
 # Keys of the retired prose-first format. Their content now lives in pins,
 # node notes and captions; refusing them keeps old habits from creeping back.
 RETIRED = {
@@ -558,12 +664,13 @@ def sentences(text):
 
 
 def code_density(text):
-    """Code terms (backtick spans and bare identifiers) per 100 words."""
+    """Bare identifiers per 100 words. A backtick span is a command, flag or
+    file the reader would type: it counts as one word and never as jargon."""
     text = re.sub(r"\]\(#hunk:[^)]*\)", "]", text or "")
     spans = re.findall(r"`[^`]+`", text)
     rest = re.sub(r"`[^`]+`", " ", text)
     count = len(re.findall(r"[A-Za-z']+", rest)) + len(spans)
-    return (len(spans) + len(CODE_TERM.findall(rest))) * 100 / max(count, 1), count
+    return len(CODE_TERM.findall(rest)) * 100 / max(count, 1), count
 
 
 def is_text(value):
@@ -591,11 +698,17 @@ def visible_fields(spec):
         if p.get("top") is True:
             yield "30s", f"{where} pin {i + 1} label", "top pin label", p.get("label")
             yield "30s", f"{where} pin {i + 1} text", "top pin text", p.get("text")
+            yield "30s", f"{where} pin {i + 1} do", "top pin do", p.get("do")
+    evidence = [e for e in verdict.get("evidence") or [] if isinstance(e, dict)]
+    for i, e in enumerate(evidence):  # a check that did not pass is named on the first screen
+        if e.get("status") != "passed":
+            yield "30s", f"evidence {i + 1} label", "evidence label", e.get("label")
     yield "deep", "verdict.because", "verdict.because", verdict.get("because")
     yield "deep", "verdict.unverified", "verdict.unverified", verdict.get("unverified")
-    for i, e in enumerate(verdict.get("evidence") or []):
-        if isinstance(e, dict):
-            yield "deep", f"evidence {i + 1} result", "evidence result", e.get("result")
+    for i, e in enumerate(evidence):
+        yield "evidence", f"evidence {i + 1} result", "evidence result", e.get("result")
+        if e.get("status") == "passed":
+            yield "evidence", f"evidence {i + 1} label", "evidence label", e.get("label")
     for i, b in enumerate(spec.get("bulk") or []):
         if isinstance(b, dict):
             yield "deep", f"bulk {i + 1} label", "bulk label", b.get("label")
@@ -607,10 +720,15 @@ def visible_fields(spec):
     for where, d in spec_diagrams(spec):
         for label, note in (d.get("notes") or {}).items() if isinstance(d.get("notes"), dict) else ():
             yield "deep", f"{where} note {label!r}", "node note", note
+        table = d.get("table") if isinstance(d.get("table"), dict) else {}
+        for r, row in enumerate(table.get("rows") or []):
+            for c, cell in enumerate(row.get("cells") or [] if isinstance(row, dict) else []):
+                yield "deep", f"{where} table row {r + 1} cell {c + 1}", "table cell", cell
     for where, i, p in pins:
         if p.get("top") is not True:
             yield "deep", f"{where} pin {i + 1} label", "pin label", p.get("label")
             yield "deep", f"{where} pin {i + 1} text", "pin text", p.get("text")
+            yield "deep", f"{where} pin {i + 1} do", "pin do", p.get("do")
 
 
 def plain_language_report(spec):
@@ -626,11 +744,27 @@ def plain_language_report(spec):
 def word_count(spec):
     """Words each zoom level shows, plus those behind click-to-reveal node notes.
     Deep counts only what it adds to the 30-second view."""
-    counts = {"30s": 0, "deep": 0, "notes": 0}
+    counts = {"30s": 0, "deep": 0, "notes": 0, "evidence": 0}
     for tier, _, key, text in visible_fields(spec):
         if isinstance(text, str):
             counts["notes" if key == "node note" else tier] += words(text)
     return counts
+
+
+def chapter_words(spec):
+    """Visible words per chapter: its title, caption, pins and table cells."""
+    out = {}
+    for ch in spec.get("chapters") or []:
+        if not isinstance(ch, dict):
+            continue
+        d = ch.get("diagram") if isinstance(ch.get("diagram"), dict) else {}
+        texts = [ch.get("title"), ch.get("caption")]
+        for p in d.get("pins") or []:
+            texts += [p.get(k) for k in ("label", "text", "do")] if isinstance(p, dict) else []
+        for row in ((d.get("table") or {}).get("rows") or []) if isinstance(d.get("table"), dict) else []:
+            texts += row.get("cells") or [] if isinstance(row, dict) else []
+        out[ch.get("id")] = sum(words(t) for t in texts if isinstance(t, str))
+    return out
 
 
 def shingles(text):
@@ -689,8 +823,10 @@ def pin_rank(p):
 
 def diagram_errors(where, d):
     errors = []
-    if not isinstance(d, dict) or not is_text(d.get("mermaid")):
-        return [f"{where}: diagram needs a mermaid source"]
+    if not isinstance(d, dict) or ("table" in d) == is_text(d.get("mermaid")):
+        return [f"{where}: diagram needs a mermaid source, or a table instead (one of the two)"]
+    if "table" in d:
+        errors += table_errors(where, d)
     for key in ("links", "notes"):
         value = d.get(key, {})
         if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
@@ -718,19 +854,87 @@ def diagram_errors(where, d):
         for key in ("label", "text"):
             if not is_text(p.get(key)):
                 errors.append(f"{at}: {key} must be non-empty text")
+        if "do" in p and not is_text(p["do"]):
+            errors.append(f"{at}: do must be non-empty text: what the reader does, starting with a verb")
+        if "when" in p and (p["when"] not in WHEN or "do" not in p):
+            errors.append(f"{at}: when must be one of {', '.join(WHEN)}, and goes with a \"do\"")
+        if p.get("top") is True and not is_text(p.get("do")):
+            errors.append(f"{at}: a top pin needs \"do\": the reader's action in at most "
+                          f"{BUDGET['top pin do']} words, starting with a verb")
+        if is_text(p.get("text")) and is_text(p.get("do")):
+            top = p.get("top") is True
+            both = words(p["text"]) + words(p["do"])
+            if both > PIN_WORDS[top]:
+                errors.append(f"budget: {at} text and do have {both} words together (max {PIN_WORDS[top]}"
+                              f"{' at 30s' if top else ''}); the action shares the pin's budget")
         if not isinstance(p.get("hunks", []), list) or not all(isinstance(r, str) for r in p.get("hunks", [])):
             errors.append(f"{at}: hunks must be a list of strings")
         if not line_refs_ok(p.get("lines", [])):
             errors.append(f"{at}: lines must be line refs like [\"path:L18-24\"] (new-file line numbers), "
                           "or [] for an area")
+    if "table" in d and not errors:
+        rows = {r["label"].strip().lower() for r in d["table"]["rows"]}
+        for kind, labels in (("links", d.get("links", {})), ("notes", d.get("notes", {})), ("code", d.get("code", {})),
+                             ("pins", [p.get("node") for p in pins if isinstance(p, dict)])):
+            for label in labels:
+                if isinstance(label, str) and label.strip().lower() not in rows:
+                    errors.append(f"{where}: {kind} name {label!r}, which is not a row of the table")
+    return errors
+
+
+def table_errors(where, d):
+    """A comparison table in place of a picture: one row per state, surface or
+    case, one column per thing compared. Rows take pins, notes and code the
+    way diagram nodes do."""
+    t = d["table"]
+    if (not isinstance(t, dict) or not isinstance(t.get("columns"), list) or not isinstance(t.get("rows"), list)
+            or not all(is_text(c) for c in t.get("columns", []))):
+        return [f"{where}: table needs columns (texts) and rows"]
+    errors = []
+    cols, rows = t["columns"], t["rows"]
+    if not 2 <= len(cols) <= TABLE_COLS or not 2 <= len(rows) <= TABLE_ROWS:
+        errors.append(f"{where}: a table has 2-{TABLE_COLS} columns and 2-{TABLE_ROWS} rows; "
+                      "past that it is a document, not a picture")
+    seen = set()
+    for i, r in enumerate(rows):
+        at = f"{where} table row {i + 1}"
+        if (not isinstance(r, dict) or not is_text(r.get("label")) or not isinstance(r.get("cells"), list)
+                or len(r["cells"]) != len(cols) - 1 or not all(isinstance(c, str) for c in r["cells"])):
+            errors.append(f"{at}: needs a label and {len(cols) - 1} cells, one per column after the first")
+            continue
+        if r.get("status") not in (None, "added", "changed", "removed"):
+            errors.append(f"{at}: status must be added, changed or removed")
+        if r["label"].strip().lower() in seen:
+            errors.append(f"{at}: label {r['label']!r} is used twice")
+        seen.add(r["label"].strip().lower())
     return errors
 
 
 def spec_errors(spec):
-    """Structure and word-budget errors, checked before any reference is resolved."""
+    """Structure and word-budget errors, all in one pass: a draft over several
+    budgets hears about every one of them at once."""
+    errors = structure_errors(spec)
+    if not isinstance(spec, dict) or any(not e.startswith("budget:") for e in errors):
+        return errors  # the totals below need a well-formed spec
+    for tier, where, key, text in visible_fields(spec):
+        if isinstance(text, str) and words(text) > BUDGET[key]:
+            errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]}"
+                          f"{' at 30s' if tier == '30s' else ''}); cut it, or move detail into a node note")
+    glance = word_count(spec)["30s"]
+    if glance > GLANCE_WORDS:
+        errors.append(f"budget: the 30-second view has {glance} words (max {GLANCE_WORDS}); "
+                      "shorten the tagline or the top pins")
+    return errors + top_pin_errors(spec) + repetition_errors(spec)
+
+
+def structure_errors(spec):
+    """Shape errors, plus the budgets that are part of a field's shape."""
     if not isinstance(spec, dict):
         return ["spec must be a JSON object"]
     errors = [f"{k!r} is retired in the diagram-led format; use {v}" for k, v in RETIRED.items() if k in spec]
+    roles = spec.get("roles", {})
+    if not isinstance(roles, dict) or not all(isinstance(k, str) and v in MAP_ROLES for k, v in roles.items()):
+        errors.append(f"roles must map file paths to one of {', '.join(MAP_ROLES)}")
     for key in ("title", "tagline"):
         if not is_text(spec.get(key)):
             errors.append(f"{key} must be non-empty text")
@@ -756,10 +960,18 @@ def spec_errors(spec):
         if not isinstance(evidence, list):
             errors.append("verdict.evidence must be a list (empty if no checks attempted)")
             evidence = []
-        for e in evidence:
+        for i, e in enumerate(evidence):
             if (not isinstance(e, dict) or e.get("status") not in STATUSES
                     or not is_text(e.get("command")) or not is_text(e.get("result"))):
                 errors.append(f"each evidence entry needs command, status ({'/'.join(STATUSES)}) and result")
+                continue
+            if e.get("kind", "run") not in EVIDENCE_KINDS:
+                errors.append(f"evidence {i + 1}: kind must be one of {', '.join(EVIDENCE_KINDS)}")
+            if "label" in e and not is_text(e["label"]):
+                errors.append(f"evidence {i + 1}: label must be non-empty text")
+            if e["status"] != "passed" and not is_text(e.get("label")):
+                errors.append(f"evidence {i + 1}: a check that did not pass needs a label of at most "
+                              f"{BUDGET['evidence label']} words (\"full local check\"); the first screen names it")
     bulk = spec.get("bulk", [])
     if not isinstance(bulk, list):
         errors.append("bulk must be a list")
@@ -769,8 +981,12 @@ def spec_errors(spec):
                 or not isinstance(b.get("hunks"), list) or not b["hunks"]
                 or not all(isinstance(r, str) for r in b["hunks"])):
             errors.append(f"bulk {i + 1}: needs label, text and a non-empty hunks list")
-        elif b.get("role", "bulk") not in MAP_ROLES:
+        elif "role" in b and b["role"] not in MAP_ROLES:
             errors.append(f"bulk {i + 1}: role must be one of {', '.join(MAP_ROLES)}")
+        elif b.get("basis") not in BULK_BASIS:
+            errors.append(f"bulk {i + 1}: basis must be one of {', '.join(BULK_BASIS)}: mechanical (copied or "
+                          "generated, and the text says how you verified that), reference (documents read as "
+                          "context) or sampled (not read line by line; the text says what you did read)")
     chapters = spec.get("chapters")
     if not isinstance(chapters, list):
         errors.append("chapters must be a list")
@@ -790,22 +1006,19 @@ def spec_errors(spec):
             errors.append(f"{at}: every chapter needs exactly one diagram")
         else:
             errors += diagram_errors(at, ch["diagram"])
-        if not isinstance(ch.get("hunks", []), list) or not all(isinstance(r, str) for r in ch.get("hunks", [])):
-            errors.append(f"{at}: hunks must be a list of strings")
+        for key in ("hunks", "sampled"):
+            if not isinstance(ch.get(key, []), list) or not all(isinstance(r, str) for r in ch.get(key, [])):
+                errors.append(f"{at}: {key} must be a list of strings")
+        if "group" in ch and not is_text(ch["group"]):
+            errors.append(f"{at}: group must be non-empty text")
         if is_text(ch.get("caption")) and sentences(ch["caption"]) > CAPTION_SENTENCES:
             errors.append(f"{at}: caption has {sentences(ch['caption'])} sentences; "
                           f"keep {CAPTION_SENTENCES} and move the rest into node notes")
-    for tier, where, key, text in visible_fields(spec):
-        if isinstance(text, str) and words(text) > BUDGET[key]:
-            errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]} at {tier}); "
-                          f"cut it, or move detail into a node note")
-    if errors:
-        return errors
-    glance = word_count(spec)["30s"]
-    if glance > GLANCE_WORDS:
-        errors.append(f"budget: the 30-second view has {glance} words (max {GLANCE_WORDS}); "
-                      "shorten the tagline or the top pins")
-    return errors + top_pin_errors(spec) + repetition_errors(spec)
+    if is_text(spec.get("pr_description")) and re.search(r"^#+\s*(Verification|Verified|Not verified)\b",
+                                                         spec["pr_description"], re.M | re.I):
+        errors.append("pr_description: leave out the verification section; render writes it from "
+                      "verdict.evidence and verdict.unverified, so the two cannot disagree")
+    return errors
 
 
 def collect_pins(spec):
@@ -898,12 +1111,22 @@ ROLE_PATTERNS = [
                         r"|\.min\.(js|css)$|\.snap$|_pb2\.py$|\.pb\.go$"
                         r"|(^|/)(vendor|third_party|generated|__generated__)/")),
     ("docs", re.compile(r"\.(md|mdx|rst|adoc|txt)$|(^|/)(LICENSE|NOTICE|CHANGELOG)[^/]*$", re.I)),
-    ("tests", re.compile(r"(^|/)(tests?|__tests__|spec|specs)/|(^|/)test_[^/]*$|_test\.\w+$|\.(test|spec)\.\w+$")),
+    # Tests include what only tests use: fixtures, mocks, recorded data.
+    ("tests", re.compile(r"(^|/)(tests?|__tests__|spec|specs|fixtures?|testdata|__mocks__|__fixtures__|e2e)/"
+                         r"|(^|/)(test_[^/]*|conftest\.py)$|_test\.\w+$|\.(test|spec)\.\w+$")),
     ("docs", re.compile(r"(^|/)docs?/")),
+    # Build and CI: it decides what runs, but none of it ships.
+    ("build", re.compile(r"(^|/)(\.github|\.circleci|\.buildkite)/|(^|/)bin/check[^/]*$"
+                         r"|(^|/)(Makefile|Justfile|Dockerfile|\.gitlab-ci\.yml|package\.json|pyproject\.toml"
+                         r"|setup\.(py|cfg)|tox\.ini|\.pre-commit-config\.yaml)$")),
 ]
 
 
-def file_role(path):
+def file_role(path, roles=None):
+    """A file's role on the change map. Path rules guess; the spec's `roles`
+    corrects them (a test rig that is not named like a test)."""
+    if roles and path in roles:
+        return roles[path]
     return next((role for role, pat in ROLE_PATTERNS if pat.search(path)), "logic")
 
 
@@ -930,16 +1153,24 @@ def change_map(data, spec, pins, unexplained):
         for h in p.get("hunks") or []:
             if RANK[level] > RANK[risk.get(h)]:
                 risk[h] = level
-    areas = {}
+    areas, roles, pinned = {}, spec.get("roles") or {}, {}
+    for p in pins:
+        for h in p.get("hunks") or []:
+            pinned[h] = min(pinned.get(h, 9), pin_rank(p))
     for f in data["files"]:
         ids = [h for h in f["hunks"] if h in hunks]
         groups = {bulk_of.get(h) for h in ids}
-        if ids and None not in groups and len(groups) == 1:
-            role = spec["bulk"][groups.pop()].get("role", "bulk")
+        group = spec["bulk"][next(iter(groups))] if ids and None not in groups and len(groups) == 1 else {}
+        if f["path"] in roles:
+            role = roles[f["path"]]
+        elif "role" in group or group.get("basis") == "mechanical":
+            role = group.get("role", "bulk")
         elif ids and all(hunks[h]["noise"] for h in ids):
             role = "noise"
         else:
             role = file_role(f["path"])
+        # A click lands on what most needs a look: an unexplained hunk, else the most severely pinned one.
+        target = min(ids, key=lambda h: (h not in unexplained, pinned.get(h, 9), ids.index(h)), default=None)
         areas.setdefault(area_of(f["path"]), []).append({
             "path": f["path"], "status": f["status"], "role": role,
             "lines": f["added"] + f["removed"], "added": f["added"], "removed": f["removed"],
@@ -947,7 +1178,7 @@ def change_map(data, spec, pins, unexplained):
             "chapters": sorted({chapter_of[h] for h in ids if h in chapter_of}),
             "bulk": sorted({bulk_of[h] for h in ids if h in bulk_of}),
             "unexplained": sum(h in unexplained for h in ids),
-            "hunk": ids[0] if ids else None,
+            "hunk": target,
         })
     out = [{"name": name, "lines": sum(f["lines"] for f in files),
             "files": sorted(files, key=lambda f: -f["lines"])} for name, files in areas.items()]
@@ -971,9 +1202,13 @@ def cmd_render(a):
         print("wb: spec errors (fix these and re-run render):", *errors, sep="\n  ", file=sys.stderr)
         sys.exit(1)
 
+    browser = find_browser(getattr(a, "browser", None)) if a.check or a.shot else None
+    if (a.check or a.shot) and not browser:
+        print(NO_BROWSER)
+    if structure_errors(spec) and any(not e.startswith("budget:") for e in structure_errors(spec)):
+        fail(spec_errors(spec))
+    # From here every problem is collected and reported together, once.
     errors = spec_errors(spec)
-    if errors:
-        fail(errors)
 
     by_id = {h["id"]: h for h in data["hunks"]}
     by_file = {}
@@ -988,13 +1223,43 @@ def cmd_render(a):
             return []
         return ids
 
+    # Each hunk has one owner for the accounting: the first chapter that lists
+    # it, else its bulk group. Other chapters may link to it; it counts once.
+    owner, depth = {}, {}
     for ci, ch in enumerate(spec["chapters"]):
         ch.setdefault("id", f"ch{ci + 1}")
-        ch["hunks"] = [i for r in ch.get("hunks", []) for i in resolve(r, f"chapter {ch['id']!r}")]
+        ch["hunks"] = list(dict.fromkeys(i for r in ch.get("hunks", []) for i in resolve(r, f"chapter {ch['id']!r}")))
+        ch["sampled"] = list(dict.fromkeys(i for r in ch.get("sampled", [])
+                                           for i in resolve(r, f"chapter {ch['id']!r} sampled")))
+        for h in ch["sampled"]:
+            if h not in ch["hunks"]:
+                errors.append(f"chapter {ch['id']!r}: sampled names {h}, which is not among its hunks")
         covered.update(ch["hunks"])
+        for h in ch["hunks"]:
+            if h not in owner:
+                owner[h] = ch["id"]
+                depth[h] = "sampled" if h in ch["sampled"] else "read"
     for i, b in enumerate(spec.get("bulk", [])):
-        b["hunks"] = [h for r in b["hunks"] for h in resolve(r, f"bulk {i + 1}")]
+        b["hunks"] = list(dict.fromkeys(h for r in b["hunks"] for h in resolve(r, f"bulk {i + 1}")))
         covered.update(b["hunks"])
+        for h in b["hunks"]:
+            if h not in owner:
+                owner[h] = f"bulk {i + 1}"
+                depth[h] = b["basis"]
+    for path in spec.get("roles") or {}:
+        if path not in by_file:
+            errors.append(f"roles: {path!r} is not a file in this diff")
+    context_cache = {}
+
+    def excerpt(ref):
+        return slice_context(ref, data["meta"], context_cache) if LINES_RE.match(ref)["rev"] else slice_lines(ref, by_id, by_file)
+
+    def no_lines(where, ref):
+        if LINES_RE.match(ref)["rev"]:
+            return (f"{where}: {ref!r} names no lines at that revision (the file or lines are missing, "
+                    f"or the range is over {CONTEXT_MAX} lines)")
+        return (f"{where}: {ref!r} names no changed line in this diff (line refs use new-file numbers and must "
+                "include a + or - line; for unchanged code a claim depends on, add @head or @base)")
     for where, d in spec_diagrams(spec):
         d["links"] = {k: (resolve(v, f"{where} link {k!r}") or [None])[0] for k, v in d.get("links", {}).items()}
         for p in d.get("pins", []):
@@ -1004,26 +1269,24 @@ def cmd_render(a):
                 p["lines"] = code_refs(p["lines"])
             p["excerpts"] = []
             for ref in p.get("lines", []):
-                got = slice_lines(ref, by_id, by_file)
+                got = excerpt(ref)
                 if got is None:
-                    errors.append(f"{where} pin {p['label']!r}: lines {ref!r} name no changed line in this diff "
-                                  "(line refs use new-file numbers and must include a + or - line)")
+                    errors.append(no_lines(f"{where} pin {p['label']!r} lines", ref))
                     continue
                 for x in got:
                     excerpts[x["id"]] = x
                     p["excerpts"].append(x["id"])
             if not p["hunks"] and p["excerpts"]:
-                p["hunks"] = list(dict.fromkeys(excerpts[x]["of"] for x in p["excerpts"]))
+                p["hunks"] = list(dict.fromkeys(excerpts[x]["of"] for x in p["excerpts"] if excerpts[x]["of"]))
         # A node's code: the few changed lines behind it, shown when it is selected.
         d["code"] = {k: code_refs(v) for k, v in d.get("code", {}).items()}
         d["excerpts"] = {}
         for node, refs in d["code"].items():
             d["excerpts"][node] = []
             for ref in refs:
-                got = slice_lines(ref, by_id, by_file)
+                got = excerpt(ref)
                 if got is None:
-                    errors.append(f"{where} code {node!r}: {ref!r} names no changed line in this diff "
-                                  "(line refs use new-file numbers and must include a + or - line)")
+                    errors.append(no_lines(f"{where} code {node!r}", ref))
                     continue
                 for x in got:
                     excerpts[x["id"]] = x
@@ -1031,6 +1294,7 @@ def cmd_render(a):
         # A node's link defaults to the hunk its code, or its pin's lines, come from.
         sources = [*d["excerpts"].items(), *((p["node"], p["excerpts"]) for p in d.get("pins", []))]
         for node, ids in sources:
+            ids = [x for x in ids if excerpts[x]["of"]]  # context excerpts come from no hunk
             if ids and not any(k.strip().lower() == node.strip().lower() for k in d["links"]):
                 d["links"][node] = excerpts[ids[0]]["of"]
 
@@ -1058,9 +1322,13 @@ def cmd_render(a):
         fail(errors)
 
     counts = word_count(spec)
+    coverage = {k: sum(1 for h in data["hunks"] if depth.get(h["id"]) == k) for k in ("read", *reversed(BULK_BASIS))}
+    coverage.update(total=len(data["hunks"]), noise=len(noise), unexplained=len(unexplained))
+    if spec.get("pr_description"):
+        spec["pr_description"] = pr_description(spec, pins)
     page = {"meta": data["meta"], "files": data["files"], "hunks": by_id, "spec": spec,
             "noise": noise, "unexplained": unexplained, "pins": pins, "excerpts": excerpts,
-            "tiers": {"30s": counts["30s"], "deep": counts["deep"]},
+            "tiers": {"30s": counts["30s"], "deep": counts["deep"]}, "coverage": coverage,
             "map": change_map(data, spec, pins, set(unexplained))}
     template = (HERE / "template.html").read_text()
     # Escape every '<': HTML script parsing also treats '<!-- <script>' specially.
@@ -1076,26 +1344,27 @@ def cmd_render(a):
     print(f"page: {out / 'index.html'}")
     if pr:
         print(f"pr description: {out / 'pr-description.md'}")
-    print(f"words: 30s {counts['30s']} (max {GLANCE_WORDS}) · deep +{counts['deep']} "
-          f"(target {DEEP_WORDS_TARGET} or fewer) · {counts['notes']} behind node notes; "
+    print(f"words: 30s {counts['30s']} (max {GLANCE_WORDS}) · deep +{counts['deep']} · "
+          f"{counts['notes']} behind node notes · {counts['evidence']} in evidence rows; "
           f"{sum(1 for _ in spec_diagrams(spec))} diagrams, {len(pins)} pins ({sum(p['top'] for p in pins)} top)")
-    if counts["deep"] > DEEP_WORDS_TARGET:
-        print("words: deep over target; turn sentences into nodes, pins or notes")
+    for cid, n in chapter_words(spec).items():
+        if n > CHAPTER_WORDS:
+            print(f"words: chapter {cid!r} shows {n} words (aim for {CHAPTER_WORDS} or fewer per chapter); "
+                  "turn sentences into nodes, rows or notes")
     for where, n, count in plain_language_report(spec):
         print(f"plain language: {where} has {n} code terms per 100 words (aim for 5 or fewer; "
               f"say it in everyday words and let the node link reach the code)")
     for line in code_report(spec, by_id, excerpts):
         print(line)
-    in_bulk = sum(len(b["hunks"]) for b in spec.get("bulk", []))
-    print(f"coverage: {len(covered)}/{len(data['hunks'])} hunks explained ({in_bulk} as bulk), "
-          f"{len(noise)} structurally unchanged, {len(unexplained)} unexplained (accounting, not correctness)")
+    print("map: " + map_line(page["map"]))
+    print("coverage: " + coverage_line(coverage) + " (accounting, not correctness)")
     if unexplained:
         print("unexplained hunks (assign them to a chapter or bulk group, or the page shows them in red):")
         for u in unexplained:
             print(f"  {u}")
     failed = False
     if a.check or a.shot:
-        failed = check_page(out, a.shot)
+        failed = check_page(out, a.shot, browser)
     if failed:
         sys.exit(2)
     if not a.no_open:
@@ -1105,45 +1374,128 @@ def cmd_render(a):
                              stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def find_browser():
-    for b in ("chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave"):
+BROWSER_NAMES = ("chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave", "brave-browser",
+                 "microsoft-edge")
+# Where macOS keeps them: an app bundle is never on PATH.
+MAC_BROWSERS = ("Google Chrome.app/Contents/MacOS/Google Chrome", "Chromium.app/Contents/MacOS/Chromium",
+                "Brave Browser.app/Contents/MacOS/Brave Browser", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+NO_BROWSER = ("check: NOT VERIFIED — no Chromium-based browser found on PATH or in /Applications; "
+              "pass --browser PATH or set WB_BROWSER")
+
+
+def find_browser(explicit=None):
+    """A Chromium-based browser: the one named (--browser, then WB_BROWSER),
+    else one on PATH, else an installed macOS app."""
+    for given in (explicit, os.environ.get("WB_BROWSER")):
+        if given:
+            return shutil.which(given) or (given if os.access(given, os.X_OK) else None)
+    for b in BROWSER_NAMES:
         if shutil.which(b):
             return shutil.which(b)
+    for root in (Path("/Applications"), Path.home() / "Applications"):
+        for app in MAC_BROWSERS:
+            if os.access(root / app, os.X_OK):
+                return str(root / app)
     return None
 
 
-# One shot per zoom level, code collapsed. The 30-second view must fit one screen.
-SHOTS = (("screenshot.png", 1, 900), ("screenshot-deep.png", 2, 7000))
+MAP_NAMES = {"logic": "product code", "tests": "tests", "docs": "docs", "build": "build and CI",
+             "bulk": "copied or generated", "noise": "formatting only"}
 
 
-def check_page(out, shot):
-    """Render the page headlessly; report errors the page recorded. Returns True on failure."""
-    b = find_browser()
+def map_line(areas):
+    """Changed lines per role, as the first screen states them, with the
+    largest files counted as product code: the author checks these."""
+    files = [f for area in areas for f in area["files"]]
+    sums = {k: sum(f["lines"] for f in files if f["role"] == k) for k in MAP_NAMES}
+    logic = sorted((f for f in files if f["role"] == "logic"), key=lambda f: -f["lines"])[:6]
+    return (" · ".join(f"{MAP_NAMES[k]} {n}" for k, n in sums.items() if n)
+            + ("; product code is " + ", ".join(f"{f['path']} {f['lines']}" for f in logic)
+               + "; move a file the path rules got wrong with \"roles\"" if logic else ""))
+
+
+def coverage_line(c):
+    """Every hunk is mapped to one owner; how closely it was read is said apart."""
+    depth = [f"{c[k]} {k}" for k in ("read", "sampled", "reference", "mechanical") if c.get(k)]
+    return (f"{c['total']} hunks, each counted once: " + (", ".join(depth) or "none mapped")
+            + f"; {c['noise']} structurally unchanged, {c['unexplained']} unexplained")
+
+
+def pr_description(spec, pins):
+    """The author's PR body plus what render alone writes, from the same
+    records the page shows: the reviewer's actions (pins with a "do") and the
+    verification list, grouped by how each result was obtained."""
+    out = [spec["pr_description"].strip()]
+    for when, title in (("before merge", "Before merging"), ("after merge", "After merging")):
+        rows = [p for p in pins if p.get("do") and p.get("when", "before merge") == when]
+        if rows:
+            out.append(f"## {title}\n" + "\n".join(f"- **{p['do'].rstrip('.')}.** {p['text']}" for p in rows))
+    verdict, lines = spec["verdict"], []
+    for kind, title in EVIDENCE_KINDS.items():
+        rows = [e for e in verdict["evidence"] if e.get("kind", "run") == kind]
+        if rows:
+            lines.append(f"**{title}**")
+            lines += [f"- {e['status']}: `{e['command']}`: {e['result']}" for e in rows]
+    lines.append(f"**Not verified:** {verdict['unverified']}")
+    out.append("## Verification\n" + "\n".join(lines))
+    return "\n\n".join(out) + "\n"
+
+
+# The window every check and shot uses: the 30-second view must fit this one screen.
+SCREEN = (1440, 900)
+SHOTS = (("screenshot.png", 1, 900), ("screenshot-deep.png", 2, None), ("screenshot-drawer.png", 2, 900))
+MAX_SHOT = 16000  # px; taller pages are cut here, and the check says so
+
+
+def page_status(base, url):
+    """Load the page headlessly and read the status it records about itself."""
+    r = None
+    for _ in range(2):  # one retry: CDN fetches occasionally fail in headless runs
+        r = subprocess.run(base + [f"--window-size={SCREEN[0]},{SCREEN[1]}", "--dump-dom", url],
+                           capture_output=True, text=True, timeout=180)
+        if "not loaded" not in r.stdout:
+            break
+    m = re.search(r'<script type="application/json" id="wb-status">(.*?)</script>', r.stdout, re.S)
+    return json.loads(m.group(1)) if m else None
+
+
+def check_page(out, shot, browser=None):
+    """Render the page headlessly at both zoom levels; report the errors the
+    page recorded about itself: failed diagrams, labels it could not find,
+    labels too small to read or drawn over each other, status colours that
+    reached no node, and a 30-second view taller than one screen. Returns
+    True on failure."""
+    b = browser or find_browser()
     if not b:
-        print("check: NOT VERIFIED — no Chromium-based browser found")
+        print(NO_BROWSER)
         return True
     page = (out / "index.html").as_uri()
     with tempfile.TemporaryDirectory() as prof:
         base = [b, "--headless=new", "--disable-gpu", f"--user-data-dir={prof}",
                 "--virtual-time-budget=25000", "--hide-scrollbars"]
-        for _ in range(2):  # one retry: CDN fetches occasionally fail in headless runs
-            r = subprocess.run(base + ["--dump-dom", page + "#expand"], capture_output=True, text=True, timeout=180)
-            if "not loaded" not in r.stdout:
-                break
+        deep = page_status(base, page + "#expand")        # every diagram, every code card
+        glance = page_status(base, page + "#zoom=1")      # the first screen as it opens
+        plain = page_status(base, page + "#zoom=2") if shot and deep else None
         if shot:
-            for name, zoom, height in SHOTS:
-                subprocess.run(base + [f"--window-size=1400,{height}", f"--screenshot={out / name}",
-                                       f"{page}#zoom={zoom}"], capture_output=True, text=True, timeout=180)
+            height = min(max((plain or {}).get("height") or 7000, SCREEN[1]), MAX_SHOT)
+            for name, zoom, h in SHOTS:
+                frag = f"#zoom={zoom}" + ("&spot=first&shot" if "drawer" in name else "")
+                subprocess.run(base + [f"--window-size={SCREEN[0]},{h or height}", f"--screenshot={out / name}",
+                                       page + frag], capture_output=True, text=True, timeout=180)
                 print(f"screenshot: {out / name}")
-    m = re.search(r'<script type="application/json" id="wb-status">(.*?)</script>', r.stdout, re.S)
-    if not m:
+    if not deep or not glance:
         print("check: page did not finish rendering (CDN unreachable or script error)")
         return True
-    st = json.loads(m.group(1))
-    print(f"check: {st['diagrams']} diagram(s) rendered, {len(st['errors'])} error(s)")
-    for e in st["errors"]:
+    errors = list(deep["errors"]) + [e for e in glance["errors"] if e not in deep["errors"]]
+    if glance.get("height", 0) > SCREEN[1] + 2:
+        errors.append(f"the 30-second view is {glance['height']} px tall on a {SCREEN[1]} px screen; "
+                      "shorten the tagline or the top pins, or simplify the picture")
+    sizes = sorted({round(l["px"], 1) for st in (glance, deep) for l in st.get("labels", [])})
+    print(f"check: {deep['diagrams']} diagram(s) rendered, {len(errors)} error(s)"
+          + (f"; diagram labels {sizes[0]}-{sizes[-1]} px" if sizes else ""))
+    for e in errors:
         print(f"  {e}")
-    return bool(st["errors"])
+    return bool(errors)
 
 
 def main():
@@ -1155,11 +1507,14 @@ def main():
     c.add_argument("--head")
     c.add_argument("--worktree", action="store_true", help="diff merge-base against uncommitted working tree")
     c.add_argument("--out")
+    c.add_argument("--pr", type=int, help="the pull request this range is, when its number is not in the head commit's subject")
     r = sub.add_parser("render")
     r.add_argument("--out")
     r.add_argument("--no-open", action="store_true")
     r.add_argument("--check", action="store_true", help="verify diagrams render in headless Chromium")
-    r.add_argument("--shot", action="store_true", help="--check plus screenshot.png (30 s) and screenshot-deep.png")
+    r.add_argument("--shot", action="store_true",
+                   help="--check plus screenshot.png (30 s), screenshot-deep.png and screenshot-drawer.png")
+    r.add_argument("--browser", help="Chromium-based browser to check with (default: WB_BROWSER, PATH, then /Applications)")
     a = p.parse_args()
     {"collect": cmd_collect, "render": cmd_render}[a.cmd](a)
 
