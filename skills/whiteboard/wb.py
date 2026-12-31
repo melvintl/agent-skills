@@ -33,7 +33,6 @@ Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
 
 import argparse
-import difflib
 import posixpath
 import codecs
 import datetime
@@ -640,34 +639,38 @@ def touched_lines(path, a, b, by_id, by_file):
     return ranges([n for hid in by_file.get(path, ()) for n in new_side_changes(by_id[hid]) if a <= n <= b])
 
 
-COMPARE_MAX = 20000  # lines of a file that differ in position; more than this is not compared
-
-
-def rewritten_lines(old_text, new_text):
-    """Line numbers of new_text that are not in old_text at the matching place:
-    the lines a change added or rewrote, found by comparing the two texts. The
-    answer never depends on a patch having been printed for the file. Only
-    lines that compare equal, in order, are left out, so a line is called
-    unchanged only when it was seen to be. None when the texts are too large
-    to compare."""
-    old, new = old_text.splitlines(), new_text.splitlines()
-    head = 0
-    while head < len(old) and head < len(new) and old[head] == new[head]:
-        head += 1
-    tail = 0
-    while tail < len(old) - head and tail < len(new) - head and old[len(old) - 1 - tail] == new[len(new) - 1 - tail]:
-        tail += 1
-    a, b = old[head:len(old) - tail], new[head:len(new) - tail]
-    if not b:
-        return []
-    if not a:
-        return list(range(head + 1, head + len(b) + 1))
-    if len(a) + len(b) > COMPARE_MAX:
+def rewritten_lines(repo, old, new):
+    """Line numbers of blob `new` that are not in blob `old` at the matching
+    place: the lines a change added or rewrote. Each blob is named as git names
+    it, `<commit>:<path>`. git compares the two as text whatever the file's
+    attributes say (`-diff`, `binary`), byte for byte and line by line as it
+    numbers them, so the answer never depends on a patch having been printed
+    for the file, and it comes in the time git takes to diff. Every line is
+    new when `old` does not exist. None when git could not compare them: no
+    answer is never read as "unchanged"."""
+    quiet = dict(capture_output=True, text=True, errors="replace")
+    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", new], **quiet).returncode:
         return None
-    same = set()
-    for i, j, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
-        same.update(range(j, j + n))
-    return [head + j + 1 for j in range(len(b)) if j not in same]
+    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", old], **quiet).returncode:
+        data = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", new], capture_output=True).stdout
+        return list(range(1, data.count(b"\n") + (not data.endswith(b"\n") and bool(data)) + 1))
+    r = subprocess.run(["git", "-C", str(repo), "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color",
+                        "--no-renames", "-U0", old, new], **quiet)
+    if r.returncode:
+        return None
+    out = []
+    for line in r.stdout.split("\n"):
+        m = HUNK_RE.match(line)
+        if m:
+            out.extend(range(int(m[3]), int(m[3]) + int(m[4] if m[4] is not None else 1)))
+    return out
+
+
+def file_lines(text):
+    """A file's lines as git numbers them: a line ends at a newline and nowhere
+    else, so L12 here is line 12 in the patch, the editor and `git show`."""
+    lines = text.split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
 
 
 def text_key(text):
@@ -836,24 +839,26 @@ def slice_context(ref, meta, cache, by_id=None, by_file=None):
     text = context_text(rev, path, meta, by_id, by_file, cache)
     if "\0" in text:
         raise RefError("is in a binary file, which has no lines to show")
-    lines = text.splitlines()
+    lines = file_lines(text)
     if b > len(lines):
         raise RefError("names no lines at that revision (the file is missing there, or shorter than the range)")
-    if rev == "head":
-        # "Unchanged" is said only of lines the two revisions were compared on and found equal. The collected
-        # patch alone cannot say it: git prints none for a file marked -diff or binary, and silence is not a finding.
+    # "Unchanged" is said only of lines the two revisions were compared on and found equal. The collected patch
+    # alone cannot say it: git prints none for a file marked -diff or binary, and silence is not a finding.
+    # Uncommitted work needs no second comparison: its text here is the base file plus that very patch.
+    if rev == "head" and not meta.get("worktree"):
         was = by_id[by_file[path][0]].get("old_path") if by_file.get(path) else None
         if ("changed", path) not in cache:
-            cache["changed", path] = rewritten_lines(context_text("base", was or path, meta, by_id, by_file, cache), text)
+            cache["changed", path] = rewritten_lines(meta.get("repo") or ".", f"{meta.get('merge_base')}:{was or path}",
+                                                     f"{meta.get('head_sha')}:{path}")
         changed = cache["changed", path]
         if changed is None:
-            raise RefError("cannot be shown as unchanged context: the file differs from its old text in too many places "
-                           f"to compare (over {COMPARE_MAX} lines); cite lines of a hunk instead")
+            raise RefError("cannot be shown as unchanged context: git could not compare the file with its old text; "
+                           "cite lines of a hunk instead")
         hit = ranges(n for n in changed if a <= n <= b)
         if hit:
             raise RefError(said.format(ranges_text(hit)) + ("" if any(by_id[i].get("patch") for i in by_file.get(path, ())) else
                            " (git printed no patch for this file, so there are no changed lines to cite: link its hunk instead)"))
-    kept = lines[a - 1:b]
+    kept = [l[:-1] if l.endswith("\r") else l for l in lines[a - 1:b]]
     indents = [re.match(r"[ \t]*", l).group() for l in kept if l.strip()]
     cut = len(os.path.commonprefix(indents)) if indents else 0
     return [{

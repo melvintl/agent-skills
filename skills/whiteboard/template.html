@@ -1072,7 +1072,11 @@ addEventListener("popstate", e => {
   applyHash().then(async ok => {
     if (!ok) shutDock();
     if (st.zoom && st.zoom !== zoom) await setZoom(st.zoom, { persist: false, keep: false });
-    if (typeof st.y === "number") scrollTo({ top: st.y, behavior: "instant" });
+    if (typeof st.y === "number") {
+      scrollTo({ top: st.y, behavior: "instant" });
+      // A smooth scroll the jump started may still be running and move the page once more: land again after it.
+      for (let i = 0; i < 3; i++) { await new Promise(r => requestAnimationFrame(r)); if (Math.abs(scrollY - st.y) > 1) scrollTo({ top: st.y, behavior: "instant" }); }
+    }
     backStack.length = Math.min(backStack.length, want); updatePill();
   });
 });
@@ -1116,7 +1120,11 @@ function onScroll() {
     }
     const max = document.documentElement.scrollHeight - innerHeight;
     $("#readbar").style.width = (max > 0 ? 100 * scrollY / max : 0) + "%";
-    clearTimeout(saveT); saveT = setTimeout(() => store.set("pos", { id: s.id, off: Math.round(scrollY - pageTop(s.el)) }), 400);
+    clearTimeout(saveT); saveT = setTimeout(() => {
+      store.set("pos", { id: s.id, off: Math.round(scrollY - pageTop(s.el)) });
+      // The same place, kept with this history entry: a reload, or leaving and coming back, returns to it.
+      if (!routing) try { history.replaceState({ ...history.state, y: Math.round(scrollY), zoom }, ""); } catch {}
+    }, 400);
   });
 }
 function restorePos() {
@@ -1891,8 +1899,11 @@ function excerptCard(x, pin) {  // pin: the pin whose own lines these are
 }
 async function selectSpot(id, k, { scroll = false } = {}) {
   const dk = docks[id], el = $(`#dock-${CSS.escape(id)}`); if (!dk || !el) return;
+  const sel = (k + dk.spots.length) % dk.spots.length, hash = `#spot=${encodeURIComponent(id)}|${sel}`;
+  // A jump records where it began before anything moves: a pin clicked in the 30-second list opens Deep first.
+  if (scroll && !routing && !leaving && location.hash !== hash) pushBack();
   if (scroll) await reveal(el);  // a top pin clicked at 30 s opens Deep on its code
-  dk.sel = (k + dk.spots.length) % dk.spots.length;
+  dk.sel = sel;
   $$(".spots li", el).forEach((li, i) => li.classList.toggle("on", i === dk.sel));
   $$(".spot-pane", el).forEach((p, i) => { p.hidden = i !== dk.sel; if (i === dk.sel) drawIn(p); });
   $(".pos", el).textContent = `${dk.sel + 1} of ${dk.spots.length}`;
@@ -1912,7 +1923,7 @@ async function selectSpot(id, k, { scroll = false } = {}) {
   // Then the selected node itself: on a tall picture the board can be in view while the node is not.
   const node = $(`[data-spot="${CSS.escape(id + "|" + dk.sel)}"]`);
   if (node && offView(node)) node.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
-  nav(`#spot=${encodeURIComponent(id)}|${dk.sel}`, !scroll);
+  nav(hash, !scroll);
   // The drawer is next in the Tab order from wherever it was opened: its tick box and code follow in a few presses.
   if (!el.contains(document.activeElement)) el.focus({ preventScroll: true });
 }
@@ -2491,7 +2502,13 @@ addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => {
   await renderDiagrams();
   for (const p of $$(".spot-pane:not([hidden])")) drawIn(p);
   if ("expand" in flags) { for (const d of $$("details.code")) { d.open = true; drawIn(d); } for (const p of $$(".spot-pane")) drawIn(p); }
-  else if (!(await applyHash())) restorePos();
+  else {
+    // The browser is told not to restore positions (Back is the page's own), so a reload restores the place
+    // this history entry was last left at. With no address, the saved reading position does it.
+    const st = history.state, here = !!location.hash && typeof st?.y === "number";
+    if (!(await applyHash()) && !here) restorePos();
+    if (here) { if (st.zoom && st.zoom !== zoom) await setZoom(st.zoom, { persist: false, keep: false }); scrollTo({ top: st.y, behavior: "instant" }); }
+  }
   onScroll();
   initQA();
   // A headless screenshot of a scrolled page comes out blank: for a shot, bring the place into

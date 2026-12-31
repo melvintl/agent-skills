@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -2152,25 +2153,85 @@ class ComparedContextTests(unittest.TestCase):
             [x] = wb.slice_context("plain.py:L1@head", data["meta"], {}, by_id, by_file)
             self.assertEqual(x["patch"], " x = 1")
 
+    def pair(self, tmp, files):
+        """A repository holding each file's old bytes on main and new bytes on feat; returns the comparison of one."""
+        repo = Path(tmp) / "r"
+        g = git_repo(repo)
+        (repo / ".gitattributes").write_text("* -diff\n")
+        for name, (old, _) in files.items():
+            (repo / name).write_bytes(old)
+        g("add", "-A"); g("commit", "-q", "-m", "base"); g("checkout", "-q", "-b", "feat")
+        for name, (_, new) in files.items():
+            (repo / name).write_bytes(new)
+        g("add", "-A"); g("commit", "-q", "-m", "feat")
+        return repo, lambda name: wb.rewritten_lines(repo, f"main:{name}", f"feat:{name}")
+
     def test_lines_are_compared_not_looked_up(self):
-        same = "a\nb\nc\nd\n"
-        self.assertEqual(wb.rewritten_lines(same, same), [])
-        self.assertEqual(wb.rewritten_lines(same, "a\nB\nc\nd\n"), [2])
-        self.assertEqual(wb.rewritten_lines(same, "a\nb\nnew\nc\nd\n"), [3])
-        self.assertEqual(wb.rewritten_lines(same, "a\nd\n"), [])                 # a removal rewrites no new line
-        self.assertEqual(wb.rewritten_lines("", "a\nb\n"), [1, 2])               # a new file is all new
-        self.assertEqual(len(wb.rewritten_lines("x\ny\n", "y\nx\n")), 1)         # a move: one of the two is new where it stands
-        self.assertEqual(wb.rewritten_lines("a\r\nb\r\n", "a\nb\n"), [])         # line endings apart, as collect compares
-        with mock.patch.object(wb, "COMPARE_MAX", 10):
-            big_old = "".join(f"o{i}\n" for i in range(8)); big_new = "".join(f"n{i}\n" for i in range(8))
-            self.assertIsNone(wb.rewritten_lines(big_old, big_new))             # too much to compare: no answer, never "unchanged"
-            self.assertEqual(wb.rewritten_lines("keep\n" + big_old, "keep\n" + big_old), [])
+        same = b"a\nb\nc\nd\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, changed = self.pair(tmp, {
+                "same": (same, same), "edit": (same, b"a\nB\nc\nd\n"), "insert": (same, b"a\nb\nnew\nc\nd\n"),
+                "removal": (same, b"a\nd\n"), "move": (b"x\ny\n", b"y\nx\n"),
+                # Compared as git has them, byte for byte: none of these is "unchanged" (reviewer N19, and the old line-ending limit).
+                "latin": (b"name\ncaf\xe9 open\nend\n", b"name\ncaf\xe8 open\nend\n"),
+                "crlf": (b"a\r\nb\r\n", b"a\nb\n"), "eol": (b"a\nb", b"a\nb\n"),
+                # A line is what git numbers as one: a form feed or U+2028 does not start another.
+                "ff": (b"one\n\x0ctwo = 1\nthree\nfour\n", b"one\n\x0ctwo = 2\nthree\nfour\n"),
+                "ls": ("one\nlet s = 'a\u2028b';\nthree = 1\nfour\n".encode(), "one\nlet s = 'a\u2028b';\nthree = 2\nfour\n".encode()),
+            })
+            for name, want in (("same", []), ("edit", [2]), ("insert", [3]), ("removal", []), ("latin", [2]),
+                               ("crlf", [1, 2]), ("eol", [2]), ("ff", [2]), ("ls", [3])):
+                with self.subTest(name=name):
+                    self.assertEqual(changed(name), want)
+            self.assertEqual(len(changed("move")), 1)                                   # a move: one of the two is new where it stands
+            self.assertEqual(wb.rewritten_lines(repo, "main:absent", "feat:edit"), [1, 2, 3, 4])   # no old file: every line is new
+            self.assertIsNone(wb.rewritten_lines(repo, "main:edit", "feat:absent"))     # nothing to compare: no answer, never "unchanged"
+            self.assertEqual(wb.file_lines("one\n\x0ctwo\u2028three\nfour"), ["one", "\x0ctwo\u2028three", "four"])
+
+    def test_the_line_named_is_gits_line(self):
+        # Reviewer N19: with no patch printed, a form feed or U+2028 above a rewritten line moved the tool's line
+        # numbers off git's, and bytes that decode alike compared equal.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self.pair(tmp, {
+                "latin.dat": (b"name\ncaf\xe9 open\nend\n", b"name\ncaf\xe8 open\nend\n"),
+                "ff.dat": (b"one\n\x0ctwo = 1\nthree\nfour\n", b"one\n\x0ctwo = 2\nthree\nfour\n"),
+                "ls.dat": ("one\nlet s = 'a\u2028b';\nthree = 1\nfour\n".encode(), "one\nlet s = 'a\u2028b';\nthree = 2\nfour\n".encode()),
+            })
+            out = Path(tmp) / "out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                wb.cmd_collect(argparse.Namespace(repo=str(repo), base="main", head="feat", worktree=False, out=str(out), pr=None, replace=False))
+            data = json.loads((out / "hunks.json").read_text())
+            by_id, by_file = {h["id"]: h for h in data["hunks"]}, {}
+            for h in data["hunks"]:
+                by_file.setdefault(h["file"], []).append(h["id"])
+            for ref in ("latin.dat:L2@head", "latin.dat:L1-3@head", "ff.dat:L2@head", "ls.dat:L3@head"):
+                with self.subTest(ref=ref), self.assertRaises(wb.RefError) as stop:
+                    wb.slice_context(ref, data["meta"], {}, by_id, by_file)
+                self.assertIn("is shown as unchanged context, but this change adds or edits", str(stop.exception))
+            for ref, text in (("ff.dat:L3@head", " three"), ("ls.dat:L4@head", " four"), ("latin.dat:L3@head", " end")):
+                with self.subTest(ref=ref):
+                    [x] = wb.slice_context(ref, data["meta"], {}, by_id, by_file)
+                    self.assertEqual(x["patch"], text)
+
+    def test_a_large_file_is_compared_in_seconds(self):
+        # Reviewer N21: a 9,800-line lockfile-shaped file, half its lines a few repeated ones, took 104 s.
+        def lock(n, salt):
+            return "".join(f'    "pkg-{i}": {{\n      "version": "{(i * salt) % 7}.{i % 5}.0",\n      "dev": true,\n    }},\n' for i in range(n))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, changed = self.pair(tmp, {"deps.lock": (("first\n" + lock(2450, 3) + "last\n").encode(), ("FIRST\n" + lock(2450, 5) + "LAST\n").encode()),
+                                         "ab.lock": (("a\nb\n" * 4950).encode(), ("b\na\na\n" * 3300).encode())})
+            began = time.monotonic()
+            got = changed("deps.lock")
+            changed("ab.lock")
+            took = time.monotonic() - began
+            self.assertLess(took, 5, f"comparing two 9,800-line files took {took:.1f} s")
+            self.assertTrue(1 in got and 2 not in got and 4 not in got and len(got) > 1000, len(got))
 
     def test_when_it_cannot_compare_it_refuses(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(wb, "COMPARE_MAX", 1):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(wb, "rewritten_lines", return_value=None):
             data, by_id, by_file = self.collect(tmp)
             with self.assertRaises(wb.RefError) as stop:
-                wb.slice_context("plain.py:L1@head", data["meta"], {}, by_id, by_file)   # line 1 is equal, but line 2 could not be compared
+                wb.slice_context("deps.lock:L1@head", data["meta"], {}, by_id, by_file)
             self.assertIn("cannot be shown as unchanged context", str(stop.exception))
 
 
@@ -2210,6 +2271,38 @@ class JumpAndDrawerTests(unittest.TestCase):
         # The picture is fitted as the drawer shuts, before the place is restored, so the page does not move afterwards.
         self.assertIn("refitBoard(picOf(el)); clearTimeout(selectSpot.t); setTimeout(() => refitBoard(picOf(el)), 260);", template)       # or the browser scrolls back to where the push happened
         self.assertIn('for (const ev of ["keydown", "pointerdown"]) addEventListener(ev, () => { leaving = null; }, true);', template)
+
+    def test_a_pin_clicked_in_the_first_screens_list_records_where_it_began(self):
+        # Reviewer N22: the list's rows open a key spot directly; Deep opened before any place was recorded,
+        # so Back and `u` returned to Deep. The browser check is .workmux/probes/r4_pin_back.mjs.
+        template = (HERE / "template.html").read_text()
+        body = template[template.index("async function selectSpot("):template.index("const picOf = ")]
+        record = "if (scroll && !routing && !leaving && location.hash !== hash) pushBack();"
+        self.assertIn(record, body)
+        self.assertLess(body.index(record), body.index("await reveal(el)"), "the place is recorded before Deep opens")
+        self.assertIn("nav(hash, !scroll);", body)
+        # The same sequence as that click, through the page's own functions: the entry left holds the first screen.
+        states = self.run_js("""
+            scrollY = 0; zoom = 'glance';
+            if (!routing && !leaving && location.hash !== '#spot=arch|1') pushBack();
+            zoom = 'deep'; scrollY = 0;
+            nav('#spot=arch|1');""")
+        left = [st for kind, st, url in states if kind == "replace" and url is None][-1]
+        self.assertEqual((left["y"], left["zoom"]), (0, "glance"))
+
+    def test_a_reload_returns_to_the_place_kept_with_the_history_entry(self):
+        # Reviewer N24: the page restores positions itself, so it must also do so after a reload or a return
+        # to the page when the address has a hash. The browser check is .workmux/probes/r4_reload.mjs.
+        template = (HERE / "template.html").read_text()
+        self.assertIn("if (!routing) try { history.replaceState({ ...history.state, y: Math.round(scrollY), zoom }, \"\"); } catch {}", template)
+        self.assertIn('const st = history.state, here = !!location.hash && typeof st?.y === "number";', template)
+        self.assertIn("if (!(await applyHash()) && !here) restorePos();", template)
+        self.assertIn('scrollTo({ top: st.y, behavior: "instant" }); }\n  }\n  onScroll();', template)
+
+    def test_back_lands_again_once_a_running_scroll_has_stopped(self):
+        # Reviewer N23: Back within a second of a treemap click landed 5 to 72 px down. .workmux/probes/r4_strip_back.mjs.
+        template = (HERE / "template.html").read_text()
+        self.assertIn("await new Promise(r => requestAnimationFrame(r)); if (Math.abs(scrollY - st.y) > 1) scrollTo({ top: st.y, behavior: \"instant\" });", template)
 
     def test_an_address_that_is_not_valid_encoding_is_read_as_written(self):
         got = node_eval(["safeDecode", "hashFlags"], '["%E0%A4%A", "a%20b", "", "%", "plain"].map(safeDecode)')
