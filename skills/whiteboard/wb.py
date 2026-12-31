@@ -18,8 +18,9 @@
       tier keeps to its limit; no fact is written twice), reporting every
       problem in one pass. Slice each node's and pin's lines into key spots,
       compute the change map and the coverage by review depth, then write
-      index.html and pr-description.md (the author's text plus the actions and
-      the verification list, generated from the pins and evidence rows) and
+      index.html and pr-description.md (a generated count of the recorded
+      checks, the author's text as written, then the actions and the
+      "Verification (generated)" record from the pins and evidence rows) and
       open the page. --check loads the page in a headless Chromium-based
       browser and fails on diagram or link errors, labels under 12 px or drawn
       over each other or cut off, and a 30-second view taller than one screen,
@@ -32,9 +33,8 @@ Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
 
 import argparse
-import html
+import difflib
 import posixpath
-import unicodedata
 import codecs
 import datetime
 import hashlib
@@ -640,6 +640,36 @@ def touched_lines(path, a, b, by_id, by_file):
     return ranges([n for hid in by_file.get(path, ()) for n in new_side_changes(by_id[hid]) if a <= n <= b])
 
 
+COMPARE_MAX = 20000  # lines of a file that differ in position; more than this is not compared
+
+
+def rewritten_lines(old_text, new_text):
+    """Line numbers of new_text that are not in old_text at the matching place:
+    the lines a change added or rewrote, found by comparing the two texts. The
+    answer never depends on a patch having been printed for the file. Only
+    lines that compare equal, in order, are left out, so a line is called
+    unchanged only when it was seen to be. None when the texts are too large
+    to compare."""
+    old, new = old_text.splitlines(), new_text.splitlines()
+    head = 0
+    while head < len(old) and head < len(new) and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < len(old) - head and tail < len(new) - head and old[len(old) - 1 - tail] == new[len(new) - 1 - tail]:
+        tail += 1
+    a, b = old[head:len(old) - tail], new[head:len(new) - tail]
+    if not b:
+        return []
+    if not a:
+        return list(range(head + 1, head + len(b) + 1))
+    if len(a) + len(b) > COMPARE_MAX:
+        return None
+    same = set()
+    for i, j, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+        same.update(range(j, j + n))
+    return [head + j + 1 for j in range(len(b)) if j not in same]
+
+
 def text_key(text):
     """A file's text as compared between collect and render: line endings apart."""
     return hashlib.sha1(text.rstrip("\n").encode("utf-8", "replace")).hexdigest()
@@ -799,14 +829,30 @@ def slice_context(ref, meta, cache, by_id=None, by_file=None):
         raise RefError("has a line range that runs backwards or starts before line 1")
     if b - a + 1 > CONTEXT_MAX:
         raise RefError(f"asks for {b - a + 1} lines of context (max {CONTEXT_MAX}); show the few lines the claim depends on")
-    if rev == "head":
-        hit = touched_lines(path, a, b, by_id, by_file)
-        if hit:
-            raise RefError(f"is shown as unchanged context, but this change adds or edits {ranges_text(hit)} of it; "
-                           "drop @head so the lines show as the change they are")
-    lines = context_text(rev, path, meta, by_id, by_file, cache).splitlines()
+    said = ("is shown as unchanged context, but this change adds or edits {} of it; "
+            "drop @head so the lines show as the change they are")
+    if rev == "head" and touched_lines(path, a, b, by_id, by_file):
+        raise RefError(said.format(ranges_text(touched_lines(path, a, b, by_id, by_file))))
+    text = context_text(rev, path, meta, by_id, by_file, cache)
+    if "\0" in text:
+        raise RefError("is in a binary file, which has no lines to show")
+    lines = text.splitlines()
     if b > len(lines):
         raise RefError("names no lines at that revision (the file is missing there, or shorter than the range)")
+    if rev == "head":
+        # "Unchanged" is said only of lines the two revisions were compared on and found equal. The collected
+        # patch alone cannot say it: git prints none for a file marked -diff or binary, and silence is not a finding.
+        was = by_id[by_file[path][0]].get("old_path") if by_file.get(path) else None
+        if ("changed", path) not in cache:
+            cache["changed", path] = rewritten_lines(context_text("base", was or path, meta, by_id, by_file, cache), text)
+        changed = cache["changed", path]
+        if changed is None:
+            raise RefError("cannot be shown as unchanged context: the file differs from its old text in too many places "
+                           f"to compare (over {COMPARE_MAX} lines); cite lines of a hunk instead")
+        hit = ranges(n for n in changed if a <= n <= b)
+        if hit:
+            raise RefError(said.format(ranges_text(hit)) + ("" if any(by_id[i].get("patch") for i in by_file.get(path, ())) else
+                           " (git printed no patch for this file, so there are no changed lines to cite: link its hunk instead)"))
     kept = lines[a - 1:b]
     indents = [re.match(r"[ \t]*", l).group() for l in kept if l.strip()]
     cut = len(os.path.commonprefix(indents)) if indents else 0
@@ -1283,50 +1329,6 @@ def spec_errors(spec):
     return errors + top_pin_errors(spec) + action_errors(spec) + repetition_errors(spec)
 
 
-# render writes the verification section itself. These are the names such a
-# section goes by, compared with a line's plain text (see md_lines), never with its markup.
-VERIFICATION_NAMES = ("verification", "verified", "not verified", "test plan", "testing", "tested", "tests run",
-                      "checks run", "test results", "verification steps", "verification results", "how tested",
-                      "how this was tested", "qa")
-INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
-
-
-def md_lines(text):
-    """(plain text, is a heading) for each line of markdown: the words a
-    reader sees once the markup is rendered. Headings are ATX (#), Setext
-    (underlined) and HTML (<h2>); emphasis, code marks, links, entities,
-    escapes, quote and list markers and invisible characters are removed, so
-    one piece of text has one form however it was written."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    for i, raw in enumerate(lines):
-        line = INVISIBLE.sub("", unicodedata.normalize("NFKC", html.unescape(raw)))
-        line = re.sub(r"^(?:[ \t]*(?:>|[-+*][ \t]+|\d+[.)][ \t]+))*[ \t]*", "", line)  # quote and list markers
-        under = lines[i + 1].strip() if i + 1 < len(lines) else ""
-        heading = bool(re.match(r"#{1,6}(?:[ \t]|$)|<h[1-6]\b", line, re.I)
-                       or (line.strip() and re.fullmatch(r"=+|-+", under)))
-        line = re.sub(r"^#{1,6}[ \t]*|[ \t]*#*[ \t]*$", "", line)
-        line = re.sub(r"<[^>]*>", "", line)
-        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        line = re.sub(r"\\(.)", r"\1", line)
-        yield " ".join(re.sub(r"[*_~`]+", "", line).split()), heading
-
-
-def verification_line(text):
-    """The first line of a PR body that opens a verification section of the
-    author's own: one of VERIFICATION_NAMES standing as a heading or a label
-    (alone on its line, or followed by a colon, dash or bracket)."""
-    for plain, heading in md_lines(text):
-        low = plain.lower().rstrip(" .")
-        name = next((n for n in sorted(VERIFICATION_NAMES, key=len, reverse=True)
-                     if low == n or (low.startswith(n) and not low[len(n)].isalnum())), None)
-        if name is None:
-            continue
-        rest = low[len(name):].strip()
-        if not rest or rest[0] in ":-–—(/|":
-            return plain
-    return None
-
-
 def inline(text):
     """Author text placed inside one markdown line: on one line."""
     return " ".join(str(text).split())
@@ -1386,9 +1388,11 @@ def structure_errors(spec):
             if kind == "inspection" and "status" in e:
                 errors.append(f"{at}: an inspection is a reading, not a check that passed or failed: leave out "
                               "\"status\". Its result says what the code does; a problem it found is a pin")
-            if kind in ("run", "ci") and re.search(r"[\x00-\x1f\x7f\u2028\u2029]", e["command"]):
-                errors.append(f"{at}: command is one command on one line, ready to paste; this one has a line break "
-                              "or control character. Give each command its own evidence row")
+            if kind in ("run", "ci") and not e["command"].isprintable():
+                # Printable characters only: the one rule covers every line break, control character and
+                # invisible character (a no-break space, a zero-width or direction mark), listed or not.
+                errors.append(f"{at}: command is one command on one line, ready to paste; this one has a line break, "
+                              "a control character or an invisible character. Give each command its own evidence row")
             elif kind in ("run", "ci") and e["command"] != e["command"].strip():
                 errors.append(f"{at}: command starts or ends with a space; give the raw command")
             if kind in ("run", "ci") and "`" in e["command"]:
@@ -1450,10 +1454,8 @@ def structure_errors(spec):
         if is_text(ch.get("caption")) and sentences(ch["caption"]) > CAPTION_SENTENCES:
             errors.append(f"{at}: caption has {sentences(ch['caption'])} sentences; "
                           f"keep {CAPTION_SENTENCES} and move the rest into node notes")
-    own = verification_line(spec["pr_description"]) if is_text(spec.get("pr_description")) else None
-    if own is not None:
-        errors.append(f"pr_description: leave out the verification section ({own!r}); render writes it from "
-                      "verdict.evidence and verdict.unverified, so the two cannot disagree")
+    if "pr_description" in spec and not isinstance(spec["pr_description"], str):
+        errors.append("pr_description must be text (markdown), or left out")
     return errors
 
 
@@ -1934,21 +1936,57 @@ def coverage_line(c):
             + f"; {c['noise']} structurally unchanged, {c['unexplained']} unexplained")
 
 
+PR_RECORD = "## Verification (generated)"
+
+
+def evidence_summary(evidence):
+    """The recorded checks in one line, counted as the first screen counts
+    them: passed for this page, passed earlier, each check that did not pass
+    by name, and readings apart."""
+    group = {id(e): evidence_group(e) for e in evidence}
+    passed = [e for e in evidence if group[id(e)] != "inspection" and e.get("status") == "passed"]
+    fresh = sum(1 for e in passed if group[id(e)] in ("run", "manual"))
+    parts = []
+    if fresh:
+        parts.append(f"{fresh} passed for this page")
+    if len(passed) - fresh:
+        parts.append(f"{len(passed) - fresh} passed earlier")
+    for status in ("failed", "blocked", "skipped"):
+        rows = [e for e in evidence if group[id(e)] != "inspection" and e.get("status") == status]
+        if rows:
+            names = "; ".join(inline(e.get("label") or e["command"]) for e in rows[:NAMED_GAPS])
+            parts.append(f"{len(rows)} {status} ({names}{'; …' if len(rows) > NAMED_GAPS else ''})")
+    read = sum(1 for e in evidence if group[id(e)] == "inspection")
+    if read:
+        parts.append(f"{read} read, not run")
+    return ", ".join(parts) or "none"
+
+
 def pr_description(spec, pins, meta=None):
-    """The author's PR body plus what render alone writes, from the same
-    records the page shows: the review route (each action once, in order) and
-    the verification list, grouped by how each result was obtained. Raw
-    commands are quoted; hand-run scenarios and readings are prose."""
+    """The PR description: a first line and a last section that render alone
+    writes, from the same records the page shows, with the author's text
+    between them exactly as written.
+
+    The author's text is never searched for a verification section of its
+    own. Whatever it says about testing, in whatever words, the description
+    opens with the count of the recorded checks and names the generated
+    section as the record, so the generated rows are what a reader is told to
+    go by. The review route (each action once, in order) and that section
+    close it. Raw commands are quoted; hand-run scenarios and readings are
+    prose."""
     merged = bool((meta or {}).get("merged"))
-    out, route = [spec["pr_description"].strip()], review_route(pins)
+    verdict, route = spec["verdict"], review_route(pins)
+    out = [f"> **Checks recorded for this change:** {evidence_summary(verdict['evidence'])}. The record is "
+           f"\"{PR_RECORD[3:]}\" at the end, written by the review tool from its recorded results; "
+           "anything else said here about testing is the author's own summary.",
+           spec["pr_description"].strip()]
     for when, title in (("before merge", "To check" if merged else "Before merging"),
                         ("after merge", "Rollout" if merged else "After merging")):
         rows = [p for p in route if p.get("when", "before merge") == when]
         if rows:
             out.append(f"## {title}\n\n" + "\n".join(f"- **{inline(p['do']).rstrip('.')}.** {inline(p['text'])}" for p in rows))
-    verdict, parts = spec["verdict"], ["## Verification"]
-    if verdict.get("scope"):
-        parts.append(inline(verdict["scope"]))
+    parts = [PR_RECORD, "Written by the review tool from the checks recorded for this change, not by the author."
+             + (f" {inline(verdict['scope'])}" if verdict.get("scope") else "")]
     for group, title in EVIDENCE_GROUPS.items():
         rows = [e for e in verdict["evidence"] if evidence_group(e) == group]
         if not rows:
@@ -2029,9 +2067,12 @@ def check_page(out, shot, browser=None, chapters=()):
     if errors is None:
         print("check: page did not finish rendering (CDN unreachable or script error)")
         return True
-    sizes = sorted({round(l["px"], 1) for st in (glance, deep) for l in st.get("labels", [])})
+    labels = [l for st in (glance, deep) for l in st.get("labels", [])]
+    sizes = sorted({round(l["px"], 1) for l in labels if not l.get("pair")})
+    pair = sorted({round(l["px"], 1) for l in labels if l.get("pair")})
     print(f"check: {deep['diagrams']} diagram(s) rendered, {len(errors)} error(s)"
-          + (f"; diagram labels {sizes[0]}-{sizes[-1]} px" if sizes else ""))
+          + (f"; diagram labels {sizes[0]}-{sizes[-1]} px" if sizes else "")
+          + (f"; Before/After pair {pair[0]}-{pair[-1]} px, read with Enlarge" if pair else ""))
     for e in errors:
         print(f"  {e}")
     for pic in deep.get("pictures", []):

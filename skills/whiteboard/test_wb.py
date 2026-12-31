@@ -728,9 +728,11 @@ console.log(JSON.stringify(squarify(items, 10, 20, 400, 300)));"""
             spec["architecture"]["before"] = {"mermaid": 'flowchart LR\n  A["Old entry point"]'}
             restored, _, _ = render_spec(spec, fixture_data(tmp))
         html = page_html(restored)
-        # 30 s shows one picture, the change as it is now; Before joins it in Deep.
-        # The route and the one folded pin list sit above the map, before the chapters.
-        order = ["ready to merge", 'data-n="0"><header>After', 'data-tier="deep"><header>Before', 'id="route"', 'id="pins"',
+        # The page leads with the pair at both zoom levels: Before, then After, side by side (the owner's reversal of
+        # round 1's single picture). The route and the one folded pin list sit above the map, before the chapters.
+        self.assertIn('<div class="arch pair"><div class="card diagram" data-n="0"><header>Before', html)
+        self.assertNotIn('data-tier="deep"><header>Before', html)
+        order = ["ready to merge", 'data-n="0"><header>Before', 'data-n="1"><header>After', 'id="route"', 'id="pins"',
                  'class="zoom-next" data-only="glance"', '<div id="deep" data-tier="deep">', 'id="ch-guard"', 'id="evidence"']
         positions = [html.lower().index(marker.lower()) for marker in order]
         self.assertEqual(positions, sorted(positions))
@@ -979,12 +981,27 @@ class FirstScreenTests(unittest.TestCase):
         self.assertNotIn("pc-medium\"></i>medium risk", chapter[chapter.index('class="legend status-legend"'):])
         self.assertIn('<span class="pk" data-tier="deep"><i class="pin-n sq pk-decision"></i>decision', chapter)
 
-    def test_one_picture_at_30_seconds(self):
+    def test_the_first_screen_leads_with_the_pair_and_the_map_strip(self):
+        """The owner's reversal (fix round after round 4): the baseline's two pictures are what the change is read
+        from. Rounds 1 to 4 showed one After picture and one bar of role totals at 30 s."""
         template = (HERE / "template.html").read_text()
-        self.assertNotIn("minmax(0, 1.25fr)", template)  # no two-column Before | After
-        self.assertIn('<div class="rolebar" id="rolebar" data-only="glance"></div>', template)
-        self.assertIn('<div class="tmap" id="tmap" data-tier="deep"></div>', template)
+        # Before | After side by side, each a diagram card with its own Enlarge; After is the wider panel, as on main.
+        self.assertIn(".arch.pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }", template)
+        self.assertIn('diagramCard(a.before, { title: "Before", pins: false }) + diagramCard(a.after, { title: "After", pins: false })', template)
+        self.assertIn('`<button data-enlarge="${n}">Enlarge</button>`', template)
+        # Small labels in the pair are not a fault (Enlarge reads them); everywhere else the 12 px floor still holds.
         self.assertIn("const MIN_LABEL = 12, MAX_LABEL = 14, PICTURE_SHARE = .62;", template)
+        self.assertIn('const paired = !!el.closest(".arch.pair:not(.drawer-on)");', template)
+        self.assertIn("else if (fit < MIN_LABEL - .05) {", template)
+        # The treemap strip is on the first screen: no tier on it, a strip's height at 30 s, and no bar in its place.
+        self.assertIn('<div class="tmap" id="tmap"></div><div class="legend" id="tlegend"></div>', template)
+        self.assertIn('body[data-zoom="glance"] .tmap { height: 58px; margin: 8px 12px 6px; }', template)
+        self.assertNotIn("rolebar", template)
+        self.assertIn('const mode = zoom === "glance" ? "role" : mapMode;', template)
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = spec_fixture()
+            restored, _, _ = render_spec(spec, fixture_data(tmp))
+        self.assertIn('<div class="arch"><div class="card diagram" data-n="0"><header>', page_html(restored))  # nothing before: After alone
 
 
 class PinActionTests(unittest.TestCase):
@@ -1038,9 +1055,9 @@ class PinActionTests(unittest.TestCase):
         self.assertIn("- skipped: `make e2e`: No browser here.", verification.split("**Not run**")[1])
         self.assertNotIn("make e2e", verification.split("**Not run**")[0])  # a skipped check is not "run for this review"
         self.assertIn("**Not verified:** External integration behavior was not exercised.", verification)
-        # A hand-written verification list can drift from the evidence records: refused.
-        spec["pr_description"] += "\n\n### Verified\n- everything"
-        self.assertTrue(any("leave out the verification section" in e for e in wb.spec_errors(spec)))
+        # What the tool recorded opens the description and is named as the record.
+        self.assertTrue(body.startswith("> **Checks recorded for this change:** 1 passed for this page, 1 passed earlier, 1 skipped (browser tests)."))
+        self.assertEqual(verification.splitlines()[0], "## Verification (generated)")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -1146,10 +1163,15 @@ class ContextRefTests(unittest.TestCase):
         self.meta = {"repo": str(self.repo), "head_sha": g("rev-parse", "HEAD"), "merge_base": self.base}
 
     def test_lines_come_from_the_named_side(self):
-        [head] = wb.slice_context("app.py:L3-5@head", self.meta, {})
-        self.assertEqual(head["patch"], "     write_all()\n except OSError:\n     pass")
+        [head] = wb.slice_context("app.py:L4-5@head", self.meta, {})
+        self.assertEqual(head["patch"], " except OSError:\n     pass")
         self.assertEqual((head["context"], head["of"], head["added"], head["removed"], head["lines"], head["dedent"]),
-                         ("head", None, 0, 0, "L3-5", 4))
+                         ("head", None, 0, 0, "L4-5", 4))
+        # Line 3 is the rewritten call. It is refused as context even when no hunk is handed in to say so:
+        # the two revisions are compared.
+        with self.assertRaises(wb.RefError) as stop:
+            wb.slice_context("app.py:L3-5@head", self.meta, {})
+        self.assertIn("adds or edits L3", str(stop.exception))
         [base] = wb.slice_context("app.py:L3@base", self.meta, {})
         self.assertEqual((base["patch"], base["context"], base["id"]), (" write()", "base", "app.py:L3-3@base"))
         for ref in ("app.py:L4-9@head", "missing.py:L1@head", "app.py:L1-41@head", "app.py:L3"):
@@ -1308,7 +1330,9 @@ class RoleTests(unittest.TestCase):
 
     def test_the_map_keeps_exact_proportions(self):
         template = (HERE / "template.html").read_text()
-        self.assertIn("style=\"flex:${sums0[k]} 0 0\"", template)
+        # The legend's totals are the exact sums; only a box's drawn size has a floor, so a tiny file can still be clicked.
+        self.assertIn("function mapSums(key) { const sums = {}; for (const f of D.map.flatMap(a => a.files)) { const k = f[key] || \"none\"; sums[k] = (sums[k] || 0) + f.lines; } return sums; }", template)
+        self.assertIn("chip(key + \":\" + k, (mapMode === \"role\" ? \"r-\" : \"k-\") + k, label, sums[k])", template)
         self.assertRegex(template, r'const ROLES = \{ logic: "Product code", tests: "Tests", docs: "Docs", build: "Build and CI"')
 
 
@@ -1810,17 +1834,6 @@ class ReviewerFindingTests(unittest.TestCase):
         self.assertEqual(wb.touched_lines("app.py", 10, 11, by_id, {"app.py": ["app.py#1", "app.py#2"]}), [])
         self.assertEqual(wb.touched_lines("app.py", 12, 13, by_id, {"app.py": ["app.py#1"]}), [[12, 13]])
 
-    def test_a_verification_heading_in_any_markdown_form_is_refused(self):
-        for heading in ("## Verification", "Verification\n------------", "Verified\n===", "**Verification**", "__Not verified__:",
-                        "### **Verified**", "## Test plan", "Checks run\n----------"):
-            with self.subTest(heading=heading):
-                spec = spec_fixture()
-                spec["pr_description"] = "## Summary\nFix user input.\n\n" + heading + "\nAll checks passed."
-                self.assertTrue(any("leave out the verification section" in e for e in wb.spec_errors(spec)))
-        spec = spec_fixture()
-        spec["pr_description"] = "## Summary\nVerification of signatures moved to the guard.\n\n## How to run the checks\n`make test`"
-        self.assertEqual(wb.spec_errors(spec), [])
-
     def test_a_spec_without_a_pr_description_leaves_no_stale_body(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -1902,45 +1915,24 @@ class OneSpellingTests(unittest.TestCase):
             said = render_errors(dict(spotted_spec(), roles={"../outside.py": "docs"}), data)
             self.assertIn("roles: '../outside.py' is not a file in this diff", said)
 
-    HEADINGS = ("### _Test plan_", "## **Verification**", "__Verification__", "**Tests run**", "## Verification", "Verification\n---",
-                "**Verification**:", "## Testing", "## Checks run", "### *Test plan*", "## `Verification`", "## [Verification](#v)",
-                "<h2>Verification</h2>", "## Verifi&#99;ation", "## Veri\u200bfication", "> ## Verified", "- **Verification:** all green",
-                "## Verification (local)", "## ~~Test plan~~", "##Verification", "## Test results", "_Not verified_", "## Verification ##",
-                "## Ｖerification")
-
-    def test_a_verification_section_is_found_by_its_words_not_its_markup(self):
-        for heading in self.HEADINGS:
-            with self.subTest(heading=heading):
-                spec = spec_fixture()
-                spec["pr_description"] = "## Summary\nFix.\n\n" + heading + "\nEverything passed."
-                self.assertTrue(any("leave out the verification section" in e for e in wb.spec_errors(spec)), heading)
-        for fine in ("## Summary\nVerification of signatures moved to the guard.",
-                     "## Verification emails now retry\nThey used to be dropped.",
-                     "## Testing strategy for the rig\nSee the rig notes.",
-                     "## How to run the checks\n`make test`",
-                     "The guard is tested by the new suite - see the evidence below."):
-            with self.subTest(fine=fine):
-                spec = spec_fixture()
-                spec["pr_description"] = fine
-                self.assertEqual(wb.spec_errors(spec), [])
-
-    def test_markdown_lines_are_read_as_a_reader_sees_them(self):
-        lines = list(wb.md_lines("### _Test plan_\nPlain *words* and `code`\nTitle\n=====\n- [x] **Done:** yes\n<h3>Low&amp;slow</h3>"))
-        self.assertEqual(lines[0], ("Test plan", True))
-        self.assertEqual(lines[1], ("Plain words and code", False))
-        self.assertEqual(lines[2], ("Title", True))
-        self.assertEqual(lines[4], ("[x] Done: yes", False))
-        self.assertEqual(lines[5], ("Low&slow", True))
-
     def test_a_command_is_one_line(self):
         # The reviewer's probe: "npm test\nmake check" became `npm test make check` in the PR description.
-        for command in ("npm test\nmake check", "npm test\r\nmake check", "npm test\tmake check", "npm test\u2028make check"):
+        # Fix round after round 4: the rule is "printable characters only", so a break or invisible character nobody listed
+        # (the reviewer's \x85, no-break space, zero-width space, byte-order mark, right-to-left override) is refused too.
+        for command in ("npm test\nmake check", "npm test\r\nmake check", "npm test\tmake check", "npm test\u2028make check",
+                        "npm test\x85make check", "npm test\u2029make check", "npm test\x0bmake check", "npm test\x1emake check",
+                        "npm test\u00a0&& make check", "npm test \u200b", "npm test\ufeff", "npm test\u202emake check", "npm test\x00"):
             with self.subTest(command=command):
                 spec = spec_fixture()
                 spec["verdict"]["evidence"][0]["command"] = command
                 [error] = [e for e in wb.spec_errors(spec) if "evidence 1" in e]
                 self.assertIn("command is one command on one line", error)
                 self.assertIn("Give each command its own evidence row", error)
+        for command in ("npm test | tee log", "npm test && make check", "python3 -m unittest tests/tést_ünicode.py"):
+            with self.subTest(command=command):
+                spec = spec_fixture()
+                spec["verdict"]["evidence"][0]["command"] = command
+                self.assertEqual(wb.spec_errors(spec), [])
         spec = spec_fixture()
         spec["verdict"]["evidence"] = [{"command": c, "status": "passed", "result": "Passed."} for c in ("npm test", "make check")]
         spec["pr_description"] = "## Summary\nFix."
@@ -1963,11 +1955,283 @@ class OneSpellingTests(unittest.TestCase):
         body = wb.pr_description(spec, pins)
         self.assertIn("- passed: Drove the form by hand. Saved. ## Verification All good.\n", body)
         self.assertEqual(body.count("\n## Verification"), 1)
+        self.assertEqual(body.count(wb.PR_RECORD), 1)
         self.assertIn("- **Sign scripts before deploying.** Scripts break. - not a second item\n", body)
         self.assertTrue(body.endswith("**Not verified:** Nothing else.\n"))
         self.assertEqual(wb.code_span("echo `date`"), "`` echo `date` ``")
         self.assertEqual(wb.code_span("a ``b`` c"), "```a ``b`` c```")
         self.assertEqual(wb.code_span("npm test"), "`npm test`")
+
+
+
+class GeneratedRecordTests(unittest.TestCase):
+    """Fix round after round 4 (reviewer N11, N12; B12, B40, B46). The author's
+    PR text is never searched for a verification section: three rounds of
+    recognising headings each missed spellings and, by round 3, refused honest
+    text. Instead the description opens with the count of the recorded checks
+    and names the generated section as the record, whatever the author wrote."""
+
+    # The reviewer's probe (r3_spellings.py, section B): headings that got past the matcher, and ones it caught.
+    HEADINGS = ("## Verification", "### _Test plan_", "## ✅ Verification", "## Verification ✅", "## :white_check_mark: Verification",
+                "## 1. Verification", "## 3) Testing", "## Verification!", "## [Verification][v]", "## [Verification]",
+                "- [x] Verification: all green", "- [x] Tests run", "* [ ] Test plan", "| Verification | all green |",
+                "<details><summary>Verification</summary>", "<summary><b>Test plan</b></summary>", "## Verification, testing",
+                "## Verification and testing", "## Testing and verification", "## Testing done", "## Tests", "## Test Plan & Results",
+                "## How I tested this", "## How was this tested?", "## Validation", "## Manual testing", "## Test evidence",
+                "## Verification status", "## Verification [local]", '## "Verification"', "## Verification.", "## VERIFICATION",
+                "#  Verification  #", "Verification\n===", "   ## Verification", "\t## Verification", "## Veri\u00adfication",
+                "## Verification\u00a0", "## Ver\u0456fication", "### Verification<br>", "## &#86;erification", "**Verification**\n",
+                "***Verification***", "**Verification:**", "Verification:", "Verified locally:", "## Verified ✔", "## Tested",
+                "## Tested on", "###### verification", "####### Verification", "## Verification\\", "## Verification #",
+                "## <ins>Verification</ins>", "## Verification <!-- mine -->", "<!-- x -->## Verification",
+                '<h2 align="center">Test plan</h2>', "<h2>\nVerification\n</h2>", "<b>Verification</b>", "## ‘Verification’",
+                "## Verification*", "## Verifi\u200dcation", "## Checks", "## CI", "## Results")
+    # Section C of the same probe: bodies that claim no verification. Round 3 refused 16 of these.
+    HONEST = ("## Summary\nAdds a browser test rig.\n\n## Testing\nThis PR adds the Playwright rig under annotate/tests; it fakes the inbox.",
+              "## What changed\n- Modals: pins work inside dialogs\n- Testing: a new browser rig that fakes the inbox\n- Docs: gap analysis",
+              "## Summary\nTesting (unit and browser) now runs in CI on every push.",
+              "## Summary\nVerified-user badges now show in the header.",
+              "## Summary\nVerified (blue tick) accounts keep their badge after a rename.",
+              "## Summary\nVerification-email retries are now capped at three.",
+              "## Summary\nVerification: the signature check moved from the router to the guard.",
+              "## Summary\nQA/staging config moved to env files.",
+              "## Summary\nThe sign-up flow sends a mail and waits for\nverification - the wait is now 10 minutes.",
+              "## Summary\nNew states for an account:\n- Pending\n- Verified\n- Not verified\n- Banned",
+              "## Summary\nRenames the account states.\n\n| Old | New |\n|---|---|\n| checked | verified |",
+              "## Tested-by trailer support\nThe commit parser now reads Tested-by lines.",
+              "## Summary\nTested-by: trailers are now parsed.",
+              "## Summary\nAdds a QA\nenvironment.",
+              "## Summary\nAdds a doc page.\n\n```md\n## Testing\nrun make test\n```",
+              "## Summary\nThe account page gains three tabs:\n\n### Profile\n### Verification\n### Billing",
+              "## Summary\nFix.\n\n## Test plan for the next release\nSee the rollout doc.",
+              "## Summary\nFix.\n\n## Testing notes for reviewers\nThe rig needs Node 20.",
+              "## Summary\nFix.\n\n## How to test\nRun `make test`.",
+              "## Summary\nMoves QA (the question-answer widget) to its own module.",
+              "## Summary\nQA: the question-and-answer panel now paginates.",
+              "## Summary\nTesting — the rig now starts the server itself.",
+              "## Verification flow\nThe flow now has a retry step.")
+    FIRST = "> **Checks recorded for this change:** 1 passed for this page, 1 skipped (browser tests). The record is \"Verification (generated)\" at the end"
+
+    def described(self, text):
+        spec = spec_fixture()
+        spec["pr_description"] = text
+        spec["verdict"]["evidence"].append({"command": "make e2e", "status": "skipped", "label": "browser tests", "result": "No browser here."})
+        self.assertEqual(wb.spec_errors(spec), [], text)   # nothing an author writes here is refused
+        return wb.pr_description(spec, [])
+
+    def test_the_record_opens_and_closes_the_description_whatever_the_author_wrote(self):
+        bodies = ["## Summary\nFix.\n\n" + h + "\nEverything passed.\n" for h in self.HEADINGS] + list(self.HONEST)
+        self.assertEqual(len(bodies), 65 + 23)
+        for text in bodies:
+            with self.subTest(text=text):
+                body = self.described(text)
+                # 1. A reader meets the tool's count, with the skipped check named, before any word of the author's.
+                self.assertTrue(body.startswith(self.FIRST), body[:200])
+                self.assertIn("anything else said here about testing is the author's own summary.\n\n", body)
+                # 2. The author's text is carried whole and unchanged.
+                self.assertIn("\n\n" + text.strip() + "\n\n", body)
+                # 3. The generated section is the last thing in the description, marked as not the author's, with its rows.
+                record = body[body.rindex(wb.PR_RECORD):]
+                self.assertTrue(record.startswith("## Verification (generated)\n\nWritten by the review tool from the checks recorded for this change, not by the author."))
+                self.assertIn("- skipped: `make e2e`: No browser here.", record)
+                self.assertGreater(body.rindex(wb.PR_RECORD), body.index(text.strip()))
+                self.assertNotIn("\n## ", record[3:])
+
+    def test_nothing_recognises_headings_any_more(self):
+        for name in ("verification_line", "md_lines", "VERIFICATION_NAMES", "VERIFICATION_HEADING"):
+            self.assertFalse(hasattr(wb, name), name)
+        self.assertNotIn("leave out the verification section", (HERE / "wb.py").read_text())
+
+    def test_the_first_line_counts_what_the_first_screen_counts(self):
+        ev = [{"command": "make test", "status": "passed", "result": "ok"},
+              {"command": "drove it", "kind": "manual", "status": "passed", "reused": "first review", "result": "ok"},
+              {"command": "gh pr checks 3", "kind": "ci", "status": "passed", "result": "green"},
+              {"command": "read the handler", "kind": "inspection", "result": "It swallows the error."},
+              {"command": "make e2e", "status": "skipped", "label": "browser tests", "result": "No browser."},
+              {"command": "make lint", "status": "failed", "label": "lint", "result": "2 errors."}]
+        self.assertEqual(wb.evidence_summary(ev), "1 passed for this page, 2 passed earlier, 1 failed (lint), 1 skipped (browser tests), 1 read, not run")
+        many = [{"command": f"make s{i}", "status": "skipped", "label": f"suite {i}", "result": "Not run."} for i in range(5)]
+        self.assertEqual(wb.evidence_summary(many), "5 skipped (suite 0; suite 1; …)")
+        self.assertEqual(wb.evidence_summary([{"command": "read it", "kind": "inspection", "result": "Fine."}]), "1 read, not run")
+
+    def test_a_description_of_the_wrong_type_is_a_field_error(self):
+        # Reviewer N15 (there before this branch): `"pr_description": 3` raised AttributeError.
+        for value in (3, [], {}, None, True):
+            with self.subTest(value=value):
+                spec = spec_fixture()
+                spec["pr_description"] = value
+                self.assertIn("pr_description must be text (markdown), or left out", wb.spec_errors(spec))
+        spec = spec_fixture()
+        spec["pr_description"] = ""
+        self.assertEqual(wb.spec_errors(spec), [])
+
+
+class ComparedContextTests(unittest.TestCase):
+    """Fix round after round 4 (reviewer N13; B11, B39, B48). "Unchanged, for
+    context" is said only of lines the two revisions were compared on and
+    found equal. Asking the collected patch alone took silence for an answer:
+    git prints no patch for a file marked -diff or binary."""
+
+    def collect(self, tmp, worktree=False):
+        repo = Path(tmp) / "r"
+        g = git_repo(repo)
+        (repo / ".gitattributes").write_text("deps.lock -diff\napp.min.js binary\n")
+        (repo / "deps.lock").write_text("left-pad 1.0.0\nlodash 4.17.20\nreact 18.0.0\n")
+        (repo / "app.min.js").write_text("var a=1;\nfetch('/api/v1');\n")
+        (repo / "plain.py").write_text("x = 1\ny = 2\n")
+        (repo / "old_name.py").write_text("".join(f"row {i}\n" for i in range(1, 21)))
+        (repo / "blob.bin").write_bytes(b"\x00\x01one\n\x00two\n")
+        g("add", "-A"); g("commit", "-q", "-m", "base")
+        if not worktree:
+            g("checkout", "-q", "-b", "feat")
+        (repo / "deps.lock").write_text("left-pad 1.0.0\nlodash 4.17.21-evil\nreact 18.0.0\n")
+        (repo / "app.min.js").write_text("var a=1;\nfetch('https://elsewhere.example/api');\n")
+        (repo / "plain.py").write_text("x = 1\ny = 3\n")
+        g("mv", "old_name.py", "new_name.py")
+        (repo / "new_name.py").write_text("".join(f"row {i}\n" for i in range(1, 21)).replace("row 7\n", "row seven\n"))
+        (repo / "blob.bin").write_bytes(b"\x00\x01one\n\x00three\n")
+        (repo / "added.py").write_text("a = 1\nb = 2\n")
+        if not worktree:
+            g("add", "-A"); g("commit", "-q", "-m", "feat")
+        out = Path(tmp) / "out"
+        with contextlib.redirect_stdout(io.StringIO()):
+            wb.cmd_collect(argparse.Namespace(repo=str(repo), base="main", head=None if worktree else "feat", worktree=worktree,
+                                              out=str(out), pr=None, replace=False))
+        data = json.loads((out / "hunks.json").read_text())
+        by_id, by_file = {h["id"]: h for h in data["hunks"]}, {}
+        for h in data["hunks"]:
+            by_file.setdefault(h["file"], []).append(h["id"])
+        return data, by_id, by_file
+
+    def test_a_rewritten_line_git_printed_no_patch_for_is_not_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, by_id, by_file = self.collect(tmp)
+            # The premise of the reviewer's probe: collect has no changed lines for these two files.
+            for path in ("deps.lock", "app.min.js"):
+                self.assertFalse(any(by_id[i].get("patch") for i in by_file[path]), path)
+            for ref, lines in (("plain.py:L2@head", "L2"), ("deps.lock:L2@head", "L2"), ("app.min.js:L2@head", "L2"),
+                               ("deps.lock:L1-3@head", "L2"), ("added.py:L1-2@head", "L1-2"), ("new_name.py:L6-8@head", "L7")):
+                with self.subTest(ref=ref), self.assertRaises(wb.RefError) as stop:
+                    wb.slice_context(ref, data["meta"], {}, by_id, by_file)
+                self.assertIn(f"is shown as unchanged context, but this change adds or edits {lines} of it", str(stop.exception))
+            # What was compared and found equal is still shown, in the same files.
+            for ref, text in (("deps.lock:L1@head", " left-pad 1.0.0"), ("deps.lock:L3@head", " react 18.0.0"),
+                              ("app.min.js:L1@head", " var a=1;"), ("new_name.py:L8-9@head", " row 8\n row 9"), ("plain.py:L1@head", " x = 1")):
+                with self.subTest(ref=ref):
+                    [x] = wb.slice_context(ref, data["meta"], {}, by_id, by_file)
+                    self.assertEqual(x["patch"], text)
+            # The old side is labelled "before this change", which a rewritten line is.
+            [x] = wb.slice_context("deps.lock:L2@base", data["meta"], {}, by_id, by_file)
+            self.assertEqual(x["patch"], " lodash 4.17.20")
+            with self.assertRaises(wb.RefError) as stop:
+                wb.slice_context("blob.bin:L1@head", data["meta"], {}, by_id, by_file)
+            self.assertIn("is in a binary file, which has no lines to show", str(stop.exception))
+
+    def test_the_page_never_shows_such_a_line_as_unchanged(self):
+        # End to end, as the reviewer's probe r3_nodiff.py does it.
+        with tempfile.TemporaryDirectory() as tmp:
+            data, _, _ = self.collect(tmp)
+            for ref, new in (("plain.py:L2@head", "y = 3"), ("deps.lock:L2@head", "4.17.21-evil"), ("app.min.js:L2@head", "elsewhere.example")):
+                with self.subTest(ref=ref):
+                    spec = spec_fixture()
+                    spec["chapters"][0]["hunks"] = [f["path"] for f in data["files"]]
+                    spec["architecture"]["after"]["pins"][0].pop("lines", None)
+                    spec["chapters"][0]["diagram"]["pins"][0].pop("lines", None)
+                    spec["chapters"][0]["diagram"]["code"] = {"Request": [ref]}
+                    said = render_errors(spec, data)
+                    self.assertIn(f"{ref!r} is shown as unchanged context, but this change adds or edits L2 of it", said)
+                    self.assertNotIn(new, said.split("spec errors")[0])
+
+    def test_uncommitted_work_in_a_file_with_no_patch_is_refused_not_guessed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, by_id, by_file = self.collect(tmp, worktree=True)
+            with self.assertRaises(wb.RefError):
+                wb.slice_context("deps.lock:L2@head", data["meta"], {}, by_id, by_file)
+            with self.assertRaises(wb.RefError):
+                wb.slice_context("deps.lock:L1@head", data["meta"], {}, by_id, by_file)   # its new text cannot be rebuilt: not shown at all
+            [x] = wb.slice_context("plain.py:L1@head", data["meta"], {}, by_id, by_file)
+            self.assertEqual(x["patch"], " x = 1")
+
+    def test_lines_are_compared_not_looked_up(self):
+        same = "a\nb\nc\nd\n"
+        self.assertEqual(wb.rewritten_lines(same, same), [])
+        self.assertEqual(wb.rewritten_lines(same, "a\nB\nc\nd\n"), [2])
+        self.assertEqual(wb.rewritten_lines(same, "a\nb\nnew\nc\nd\n"), [3])
+        self.assertEqual(wb.rewritten_lines(same, "a\nd\n"), [])                 # a removal rewrites no new line
+        self.assertEqual(wb.rewritten_lines("", "a\nb\n"), [1, 2])               # a new file is all new
+        self.assertEqual(len(wb.rewritten_lines("x\ny\n", "y\nx\n")), 1)         # a move: one of the two is new where it stands
+        self.assertEqual(wb.rewritten_lines("a\r\nb\r\n", "a\nb\n"), [])         # line endings apart, as collect compares
+        with mock.patch.object(wb, "COMPARE_MAX", 10):
+            big_old = "".join(f"o{i}\n" for i in range(8)); big_new = "".join(f"n{i}\n" for i in range(8))
+            self.assertIsNone(wb.rewritten_lines(big_old, big_new))             # too much to compare: no answer, never "unchanged"
+            self.assertEqual(wb.rewritten_lines("keep\n" + big_old, "keep\n" + big_old), [])
+
+    def test_when_it_cannot_compare_it_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(wb, "COMPARE_MAX", 1):
+            data, by_id, by_file = self.collect(tmp)
+            with self.assertRaises(wb.RefError) as stop:
+                wb.slice_context("plain.py:L1@head", data["meta"], {}, by_id, by_file)   # line 1 is equal, but line 2 could not be compared
+            self.assertIn("cannot be shown as unchanged context", str(stop.exception))
+
+
+class JumpAndDrawerTests(unittest.TestCase):
+    """Fix round after round 4 (reviewer N14, N16, N17; B16, B17). The browser
+    checks are .workmux/checks/jumps.mjs, keyboard.mjs and drawer.mjs."""
+
+    STUBS = ("const sections = [], plain = s => s, currentIndex = () => 0, updatePill = () => {};"
+             "let scrollY = 0, zoom = 'glance', routing = false; const backStack = [];"
+             "const location = { hash: '' }, states = [];"
+             "const history = { state: null, replaceState(st, t, u) { this.state = st; if (u !== undefined) location.hash = u; states.push(['replace', st, u ?? null]); },"
+             " pushState(st, t, u) { this.state = st; location.hash = u; states.push(['push', st, u]); } };")
+
+    def run_js(self, body):
+        script = self.STUBS + template_parts("BACK_LIMIT", "leaving", "pushBack", "nav") + body + "\nconsole.log(JSON.stringify(states));"
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_back_returns_to_where_the_jump_began_not_where_the_page_had_got_to(self):
+        # A search result for a key spot: the place is recorded, Deep opens, the page scrolls, and only then is the address pushed.
+        states = self.run_js("""
+            scrollY = 0; zoom = 'glance'; pushBack();
+            zoom = 'deep'; scrollY = 3021;
+            nav('#ch-pages', true);                    // the address following the scroll on the way there
+            nav('#spot=ch-pages|6');""")
+        left = [st for kind, st, url in states if kind == "replace" and url is None][-1]
+        self.assertEqual((left["y"], left["zoom"]), (0, "glance"))
+        self.assertEqual(states[-1][0], "push")
+        # A jump that records nothing first leaves from where the page is.
+        states = self.run_js("scrollY = 1500; zoom = 'deep'; nav('#route');")
+        left = [st for kind, st, url in states if kind == "replace" and url is None][-1]
+        self.assertEqual((left["y"], left["zoom"]), (1500, "deep"))
+        # A recorded place is used once: the next jump does not return to it.
+        states = self.run_js("scrollY = 10; pushBack(); nav('#a'); scrollY = 900; nav('#b');")
+        self.assertEqual([st["y"] for kind, st, url in states if kind == "replace" and url is None], [10, 900])
+        template = (HERE / "template.html").read_text()
+        self.assertIn('history.scrollRestoration = "manual"', template)
+        # The picture is fitted as the drawer shuts, before the place is restored, so the page does not move afterwards.
+        self.assertIn("refitBoard(picOf(el)); clearTimeout(selectSpot.t); setTimeout(() => refitBoard(picOf(el)), 260);", template)       # or the browser scrolls back to where the push happened
+        self.assertIn('for (const ev of ["keydown", "pointerdown"]) addEventListener(ev, () => { leaving = null; }, true);', template)
+
+    def test_an_address_that_is_not_valid_encoding_is_read_as_written(self):
+        got = node_eval(["safeDecode", "hashFlags"], '["%E0%A4%A", "a%20b", "", "%", "plain"].map(safeDecode)')
+        self.assertEqual(got, ["%E0%A4%A", "a b", "", "%", "plain"])
+        template = (HERE / "template.html").read_text()
+        self.assertEqual(template.count("decodeURIComponent("), 1, "every address is decoded through safeDecode")
+
+    def test_the_drawer_takes_focus_and_gives_it_back(self):
+        template = (HERE / "template.html").read_text()
+        self.assertIn('aria-label="Key spots" tabindex="-1">', template)
+        self.assertIn("if (!el.contains(document.activeElement)) el.focus({ preventScroll: true });", template)
+        self.assertIn("if (inside && opener?.isConnected) opener.focus({ preventScroll: true });", template)
+
+    def test_the_overview_picture_moves_out_from_under_its_drawer_too(self):
+        template = (HERE / "template.html").read_text()
+        # The class goes on the picture the drawer belongs to (the overview's is outside the drawer's own board).
+        self.assertIn('picOf(el).classList.add("drawer-on")', template)
+        self.assertIn('picOf(el).classList.remove("drawer-on")', template)
+        self.assertIn("\n.board.drawer-on .diagram .canvas, .arch.drawer-on:not(.pair) .diagram .canvas { padding-right: var(--under, 18px); }", template)
+        # The pair: the panel holding the selected node takes the part the drawer leaves free; the other steps aside.
+        self.assertIn(".arch.pair.drawer-on:has(.wb-sel) .diagram:not(:has(.wb-sel)) { display: none; }", template)
+        self.assertNotIn('el.closest(".board").classList', template)
 
 
 class SnapshotContextTests(unittest.TestCase):
@@ -2303,7 +2567,7 @@ class PageAddressTests(unittest.TestCase):
 
     def test_every_pushed_address_can_be_left_with_u(self):
         template = (HERE / "template.html").read_text()
-        self.assertIn("if (backStack.length <= d) pushBack();", template)
+        self.assertIn("if (backStack.length <= d) { pushBack(); leaving = null; }", template)
         self.assertIn("const want = refillBack(st.d);", template)
 
     def test_back_and_forward_end_however_long_the_review(self):

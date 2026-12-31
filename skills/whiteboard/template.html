@@ -294,6 +294,8 @@ button.ev { cursor: pointer; } button.ev:hover { background: var(--panel-2); }
 #age.stale { color: var(--mod); font-weight: 600; }
 details.commits ol { margin: 0; padding: 0 16px 12px 36px; font-size: 13px; color: var(--muted); } details.commits li { margin: 2px 0; }
 .arch { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+/* Before and After side by side: the pair the page leads with. Each panel has its own Enlarge. */
+.arch.pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
 .arch .diagram { margin: 0; display: flex; flex-direction: column; }
 .arch .canvas { flex: 1; align-items: center; }
 .arch-pins { margin: 12px 0 18px; padding-top: 10px; }
@@ -395,8 +397,6 @@ details.allpins .pinindex { margin: 0 6px 8px; width: calc(100% - 12px); }
 .linked { margin: 8px 4px 0; font-size: 13px; color: var(--muted); } .linked a { margin-right: 10px; }
 .bulks .cmp { font-style: normal; color: var(--muted); }
 /* the change map at 30 s: one proportional bar, exact totals in the legend */
-.rolebar { display: flex; height: 12px; gap: 2px; margin: 10px 14px 8px; border-radius: 6px; overflow: hidden; }
-.rolebar i { display: block; min-width: 2px; background: var(--fc, var(--panel-2)); }
 .pinindex, .evidence { width: 100%; border-collapse: collapse; font-size: 14px; }
 .pinindex td, .evidence td { padding: 8px 12px; border-top: 1px solid var(--border); vertical-align: top; }
 .pinindex tr:first-child td, .evidence tr:first-child td { border-top: 0; }
@@ -554,6 +554,7 @@ body[data-zoom="glance"] .diagram header { padding-top: 6px; padding-bottom: 6px
 body[data-zoom="glance"] .arch-pins { margin: 8px 0; padding-top: 2px; }
 body[data-zoom="glance"] .arch-pins .pins { padding-bottom: 2px; }
 body[data-zoom="glance"] .map { margin: 0; }
+body[data-zoom="glance"] .tmap { height: 58px; margin: 8px 12px 6px; }
 body[data-zoom="glance"] .codemark { display: none; }
 body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .zoom { display: inline-flex; padding: 3px; gap: 2px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; }
@@ -572,7 +573,10 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .board { margin: 18px 0; }
 .board > .diagram { margin: 0; }
 .board .diagram .canvas { transition: padding-right .2s ease; }
-.board.drawer-on .diagram .canvas { padding-right: var(--under, 18px); }
+.board.drawer-on .diagram .canvas, .arch.drawer-on:not(.pair) .diagram .canvas { padding-right: var(--under, 18px); }
+/* The overview pair with its drawer open: the panel holding the selected node takes the free part, at full size. */
+.arch.pair.drawer-on { grid-template-columns: minmax(0, 1fr); padding-right: calc(var(--under, 18px) - 18px); }
+.arch.pair.drawer-on:has(.wb-sel) .diagram:not(:has(.wb-sel)) { display: none; }
 .chips { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .chips .lead { font-size: 12.5px; color: var(--faint); margin-right: 4px; }
 .chips .lead b { color: var(--text); font-weight: 600; }
@@ -587,6 +591,7 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .dock { position: fixed; z-index: 33; top: calc(var(--top-h) + 8px); right: 8px; bottom: 8px; width: min(48vw, 760px); overflow: auto; overscroll-behavior: contain;
   box-shadow: var(--shadow-lg); visibility: hidden; transform: translateX(calc(100% + 24px)); transition: transform .2s ease, visibility 0s .2s; }
 .dock.open { visibility: visible; transform: none; transition: transform .2s ease; }
+.dock:focus { outline: none; }  /* focused only so Tab continues inside it */
 @media (max-width: 760px) { .dock { left: 8px; width: auto; } }
 @media (prefers-reduced-motion: reduce) { .dock, .dock.open, .board .diagram .canvas { transition: none; } }
 .dock > header { position: sticky; top: 0; z-index: 2; background: var(--panel); display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--border); font-size: 13.5px; flex-wrap: wrap; }
@@ -760,7 +765,7 @@ const fileFirst = {}; for (const f of D.files) if (f.hunks.length) fileFirst[f.p
 const refTarget = t => H[t] ? t : symIndex[t] || fileFirst[t] || null;
 function linkInline(root) {
   for (const a of $$('a[href^="#hunk:"]', root)) {
-    const t = refTarget(decodeURIComponent(a.getAttribute("href").slice(6)));
+    const t = refTarget(safeDecode(a.getAttribute("href").slice(6)));
     if (t) { a.dataset.hunk = t; a.classList.add("code-link"); a.title = "Jump to code: " + t; }
   }
   for (const c of $$("code", root)) { if (c.closest("pre, a, button, [data-hunk]")) continue; const t = refTarget(c.textContent.trim()); if (t) { c.dataset.hunk = t; c.title = "Jump to code: " + t; } }
@@ -931,7 +936,13 @@ function redrawHunks() { for (const el of $$(".hunk, .xc")) if ($(".hunk-body", 
 
 // ------------------------------------------------------- navigation & back
 let sections = [];
+// The page restores positions itself, from what it recorded when a jump began. Left to the browser, Back would
+// return to wherever the page had scrolled by the time the address was pushed.
+try { history.scrollRestoration = "manual"; } catch {}
 const backStack = [];
+let leaving = null;  // where the jump in progress started; nav() stores it in the history entry being left
+// Each key press or click is a new action: a place recorded for an earlier one is never reused.
+for (const ev of ["keydown", "pointerdown"]) addEventListener(ev, () => { leaving = null; }, true);
 const BACK_LIMIT = 30;  // places `u` remembers; the browser's own history is never cut
 function indexSections() { sections = $$("section.block").filter(el => zoom === "deep" || tierOf(el) !== "deep").map(el => ({ id: el.id, label: el.dataset.label, el })); }
 async function setZoom(z, { persist = true, keep = true } = {}) {
@@ -950,16 +961,19 @@ async function setZoom(z, { persist = true, keep = true } = {}) {
 function showSpotNode() {
   const el = openDock(); if (!el) return;
   const id = el.dataset.dock, dk = docks[id];
-  refitBoard(el.closest(".board"));
+  refitBoard(picOf(el));
   const g = $(`[data-spot="${CSS.escape(id + "|" + dk.sel)}"]`), c = g?.closest(".canvas");
   if (!g || !c || c.scrollWidth <= c.clientWidth) return;
-  const a = g.getBoundingClientRect(), b = c.getBoundingClientRect();
-  c.scrollLeft += a.left + a.width / 2 - (b.left + (c.clientWidth - parseFloat(getComputedStyle(c).paddingRight)) / 2);
+  // The part of the picture the drawer leaves in view. A node goes to its middle; a table row wider
+  // than that part starts at its left edge, so the row's name is what stays in view.
+  const a = (g.matches("tr") ? $("th", g) || g : g).getBoundingClientRect(), b = c.getBoundingClientRect();
+  const free = c.clientWidth - parseFloat(getComputedStyle(c).paddingRight), left = b.left + parseFloat(getComputedStyle(c).paddingLeft);
+  c.scrollLeft += a.width > free - 24 || g.matches("tr") ? a.left - left : a.left + a.width / 2 - (b.left + free / 2);
 }
 // The picture slides out from under the drawer with a transition; fit it again where it comes to rest.
 document.addEventListener("transitionend", e => {
   if (e.propertyName !== "padding-right" || !e.target.classList?.contains("canvas")) return;
-  if (openDock()) showSpotNode(); else refitBoard(e.target.closest(".board"));
+  if (openDock()) showSpotNode(); else refitBoard(e.target.closest(".drawer-on, .board, .arch"));
 });
 function refitBoard(b) {
   for (const c of $$(".diagram[data-n]", b || document)) { const el = $(".canvas", c), svg = el && $("svg", el); if (svg && el.offsetParent) fitDiagram(svg, diagrams[+c.dataset.n], el, false); }
@@ -984,6 +998,7 @@ function goSection(delta) {
 }
 function pushBack() {
   const s = sections[currentIndex()];
+  leaving = { y: scrollY, zoom };
   backStack.push({ y: scrollY, zoom, label: s ? plain(s.label) : "previous position" });
   if (backStack.length > BACK_LIMIT) backStack.shift();
   updatePill();
@@ -1014,21 +1029,26 @@ function updatePill() {
 // and a reload all land on the same pin, spot or hunk, at the right zoom level.
 // "#ch-x&zoom=2&shot" -> { "ch-x": "", zoom: "2", shot: "" }: each part is a key, so a file called
 // expand.ts in a hunk link is a value and never the `expand` flag.
+// An address that is not valid percent-encoding is read as written: it names nothing, and breaks nothing.
+const safeDecode = s => { try { return decodeURIComponent(s); } catch { return String(s); } };
 const hashFlags = hash => Object.fromEntries(String(hash).replace(/^#/, "").split("&").filter(Boolean).map(kv => { const i = kv.indexOf("="); return i < 0 ? [kv, ""] : [kv.slice(0, i), kv.slice(i + 1)]; }));
 let routing = false;
 function nav(hash, replace) {
+  // Back returns to where the jump began. A jump may switch zoom and scroll before it gets here (a search
+  // result opens Deep first), so the place is the one pushBack() recorded, not the one the page is at now.
   if (routing || location.hash === hash) return;
   try {
     const d = history.state?.d || 0;
-    if (replace) return history.replaceState({ ...history.state, d }, "", hash);
-    history.replaceState({ ...history.state, d, y: scrollY, zoom }, "");  // where Back returns to
-    if (backStack.length <= d) pushBack();  // every pushed address can be left with `u`, whoever pushed it
+    if (replace) return history.replaceState({ ...history.state, d }, "", hash);  // the address following the scroll: not a jump
+    const from = leaving || { y: scrollY, zoom }; leaving = null;
+    history.replaceState({ ...history.state, d, ...from }, "");  // where Back returns to
+    if (backStack.length <= d) { pushBack(); leaving = null; }  // every pushed address can be left with `u`, whoever pushed it
     history.pushState({ d: d + 1 }, "", hash);
   } catch {}
 }
 async function applyHash() {
   const raw = location.hash.slice(1); if (!raw) return false;
-  const q = Object.fromEntries(raw.split("&").map(kv => { const i = kv.indexOf("="); return i < 0 ? [kv, ""] : [kv.slice(0, i), decodeURIComponent(kv.slice(i + 1))]; }));
+  const q = Object.fromEntries(raw.split("&").map(kv => { const i = kv.indexOf("="); return i < 0 ? [kv, ""] : [kv.slice(0, i), safeDecode(kv.slice(i + 1))]; }));
   routing = true;
   try {
     if (q.pin) { await goPin(q.pin, { push: false }); return true; }
@@ -1038,7 +1058,7 @@ async function applyHash() {
     }
     if (q.hunk) { await jump(q.hunk, { push: false }); return true; }
     // A section id, alone or with flags after it (#ch-x&zoom=2&shot); the two old index ids land on the pin list.
-    const id = Object.keys(q).map(k => ({ risks: "pins", decisions: "pins" })[decodeURIComponent(k)] || decodeURIComponent(k)).find(k => q[k] === undefined || q[k] === "" ? document.getElementById(k) : false);
+    const id = Object.keys(q).map(k => ({ risks: "pins", decisions: "pins" })[safeDecode(k)] || safeDecode(k)).find(k => q[k] === undefined || q[k] === "" ? document.getElementById(k) : false);
     const el = id && document.getElementById(id);
     if (el) { await reveal(el); shutDock(); if (el.tagName === "DETAILS") el.open = true; el.scrollIntoView({ behavior: "instant", block: "start" }); return true; }
     return false;
@@ -1227,6 +1247,8 @@ function fitViewBox(svg) {  // pins sit on node corners; keep them inside the pi
 }
 // Labels below MIN_LABEL are not read at arm's length: the page never shrinks a
 // picture past it (the canvas scrolls instead) and the check fails the spec.
+// The Before / After pair is the exception: its two panels are always shown
+// whole, side by side, and Enlarge is how their labels are read up close.
 // Labels above MAX_LABEL are larger than the text around them: a picture is
 // never enlarged past that. A chapter's picture also keeps to PICTURE_SHARE of
 // the window, so its pins can be read beside it; one that cannot is reported.
@@ -1243,14 +1265,16 @@ function fitDiagram(svg, d, el, report) {
   svg.style.maxHeight = glanceArch ? "" : `${Math.max(cap, vb.height * MIN_LABEL / base)}px`;
   const r0 = svg.getBoundingClientRect();
   const fit = base * Math.min(r0.width / vb.width, vb.height ? r0.height / vb.height : 1);
-  if (fit < MIN_LABEL - .05) {  // hold the floor: scroll, never shrink further
+  const paired = !!el.closest(".arch.pair:not(.drawer-on)");
+  if (paired) el.classList.remove("scrolls");
+  else if (fit < MIN_LABEL - .05) {  // hold the floor: scroll, never shrink further
     svg.style.minWidth = `${vb.width * MIN_LABEL / base}px`; svg.style.maxHeight = "none"; el.classList.add("scrolls");
     if (report) status.errors.push(`diagram ${name}: labels would render at ${fit.toFixed(1)} px (min ${MIN_LABEL}) at ${zoom === "glance" ? "30 s" : "Deep"}; `
       + `use fewer nodes or shorter labels, or turn a long chain from LR to TD`);
   } else el.classList.remove("scrolls");
   if (!report) return;
-  const px = Math.max(fit, MIN_LABEL);
-  status.labels.push({ title: d.title || "", zoom, px });
+  const px = paired ? fit : Math.max(fit, MIN_LABEL);
+  status.labels.push({ title: d.title || "", zoom, px, ...(paired ? { pair: true } : {}) });
   if (el.closest(".chapter")) status.pictures.push({ title: d.title || "", px: vb.height * px / base, max: cap });
   for (const k of statusesOf(d)) if (!$(`g.node.${k}, g.${k}`, svg))
     status.errors.push(`diagram ${name}: :::${k} coloured no node; this diagram type does not take status classes (draw it as a flowchart)`);
@@ -1403,7 +1427,7 @@ async function qaFetch() {
 async function initQA() {
   const m = inInbox() && location.pathname.match(/^\/wb\/([^/]+)\/([^/]+)\//);
   if (!m) return;
-  QA.report = decodeURIComponent(m[1]) + "/" + decodeURIComponent(m[2]);
+  QA.report = safeDecode(m[1]) + "/" + safeDecode(m[2]);
   try { QA.list = await qaFetch(); } catch { return; }
   QA.on = true; QA.stamp = stampOf(QA.list);
   document.body.classList.add("can-ask");
@@ -1835,7 +1859,7 @@ function dockBlock(id, ds, where = "here") {
   const sub = pinned ? `pinned first, most severe on top` : `no risks or decisions pinned ${where}`;
   const chips = `<ol class="chips"><li class="lead" aria-hidden="true"><b>Key spots</b> · click one, or a node, to open its code</li>${spots.map((sp, k) =>
     `<li data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${pinsOf(sp).map(p => pinBadge(p)).join("")}${refsOf(sp).map(refBadge).join("")}${esc(sp.node)}<span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>`;
-  return `${chips}<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}" aria-label="Key spots"><header><span class="pos">1 of ${spots.length}</span><b class="cur">${esc(spots[0].node)}</b>
+  return `${chips}<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}" aria-label="Key spots" tabindex="-1"><header><span class="pos">1 of ${spots.length}</span><b class="cur">${esc(spots[0].node)}</b>
       <span class="step"><button data-step="${esc(id)}|-1" title="Previous spot (←)" aria-label="Previous spot">‹</button><button data-step="${esc(id)}|1" title="Next spot (→)" aria-label="Next spot">›</button><button data-shut title="Close (Esc)" aria-label="Close">✕</button></span></header>
     <div class="dock-in"><details class="spotlist"><summary>All ${spots.length} key spots <span class="sub">${sub}</span></summary><ol class="spots">${spots.map((sp, k) => `<li class="${[k ? "" : "on", pinned && k === pinned ? "plain1" : ""].join(" ").trim()}" data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${
       pinsOf(sp).map(p => pinBadge(p)).join("")}<span class="sl">${esc(sp.node)}</span><span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol></details>
@@ -1876,7 +1900,9 @@ async function selectSpot(id, k, { scroll = false } = {}) {
   const list = $(".spotlist", el); if (list) list.open = false;
   $$(".chips li[data-spotsel]", el.parentElement).forEach((li, i) => li.classList.toggle("on", i === dk.sel));
   for (const o of $$(".dock.open")) if (o !== el) shutDock(o);
-  el.classList.add("open"); el.closest(".board").classList.add("drawer-on"); fitDrawer();
+  const wasOpen = el.classList.contains("open");
+  if (!wasOpen && !el.contains(document.activeElement)) selectSpot.opener = document.activeElement;
+  el.classList.add("open"); picOf(el).classList.add("drawer-on"); fitDrawer();
   markSelected(id);
   // The drawer narrows the picture: hold its labels at a readable size (it scrolls sideways
   // instead), then bring the selected node into the part the drawer leaves visible.
@@ -1887,6 +1913,8 @@ async function selectSpot(id, k, { scroll = false } = {}) {
   const node = $(`[data-spot="${CSS.escape(id + "|" + dk.sel)}"]`);
   if (node && offView(node)) node.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
   nav(`#spot=${encodeURIComponent(id)}|${dk.sel}`, !scroll);
+  // The drawer is next in the Tab order from wherever it was opened: its tick box and code follow in a few presses.
+  if (!el.contains(document.activeElement)) el.focus({ preventScroll: true });
 }
 // The picture a dock's spots live on: its chapter diagram, or the architecture pair.
 const picOf = el => { const b = el.closest(".board"); return $(".diagram", b) ? b : $(".arch", b.closest("section")) || b; };
@@ -1895,8 +1923,11 @@ const shown = el => !!el?.getClientRects().length;  // not in a hidden tier; a f
 const openDock = () => $$(".dock.open").find(shown);
 function shutDock(el = openDock()) {
   if (!el) return false;
-  el.classList.remove("open"); el.closest(".board").classList.remove("drawer-on");
-  clearTimeout(selectSpot.t); setTimeout(() => refitBoard(el.closest(".board")), 260);
+  const inside = el.contains(document.activeElement), opener = selectSpot.opener;
+  el.classList.remove("open"); picOf(el).classList.remove("drawer-on");
+  if (inside && opener?.isConnected) opener.focus({ preventScroll: true });  // focus goes back to what opened the drawer
+  // Fit the picture now as well as once it has slid back: a place restored after Back must not move under the reader.
+  refitBoard(picOf(el)); clearTimeout(selectSpot.t); setTimeout(() => refitBoard(picOf(el)), 260);
   $$(".chips li.on", el.parentElement).forEach(li => li.classList.remove("on"));
   if (/^#(spot|pin)=/.test(location.hash)) nav("#" + (el.closest("section")?.id || ""), true);  // the address follows the drawer
   markSelected(el.dataset.dock); return true;
@@ -1904,7 +1935,7 @@ function shutDock(el = openDock()) {
 // Pad the picture out from under the open drawer, unless the drawer covers most of it anyway.
 function fitDrawer() {
   const el = openDock(); if (!el) return;
-  const b = el.closest(".board"), under = b.getBoundingClientRect().right - (innerWidth - 8 - el.offsetWidth) + 18;
+  const b = picOf(el), under = b.getBoundingClientRect().right - (innerWidth - 8 - el.offsetWidth) + 18;
   b.style.setProperty("--under", under > 18 && under < b.clientWidth * .7 ? under + "px" : "");
 }
 function markSelected(id) {
@@ -1956,23 +1987,19 @@ function mapBlock() {
   if (!(D.map || []).length) return "";
   return `<div class="card map"><header data-tier="deep"><b>Change map</b><span class="hint hide-sm">box size = changed lines · click a box for its code</span>
     <span class="seg" role="group" aria-label="Color the map by"><button data-map="role">Role</button><button data-map="risk">Risk</button></span></header>
-    <div class="rolebar" id="rolebar" data-only="glance"></div>
-    <div class="tmap" id="tmap" data-tier="deep"></div><div class="legend" id="tlegend"></div>
+    <div class="tmap" id="tmap"></div><div class="legend" id="tlegend"></div>
     ${bulk.length ? `<div class="bulks" data-tier="deep">${bulk.map(b => codeBlock(b.hunks, "", false, null, `<b>${tx(b.label)}</b><span class="badge basis b-${esc(b.basis)}" title="${esc(DEPTHS[b.basis] || "")}">${esc(b.basis)}</span><span class="bt">${mdInline(b.text)}${b.compared ? ` <i class="cmp">Compared: ${mdInline(b.compared)}</i>` : ""}</span>`)).join("")}</div>` : ""}</div>`;
 }
 // Lines per role or risk level, exactly as counted: no minimum size, no rounding.
 function mapSums(key) { const sums = {}; for (const f of D.map.flatMap(a => a.files)) { const k = f[key] || "none"; sums[k] = (sums[k] || 0) + f.lines; } return sums; }
 function drawMap() {
   const el = $("#tmap"); if (!el) return;
-  // At 30 s the map is one proportional bar: how much of the change is product code, tests, docs.
-  const bar = $("#rolebar"), sums0 = mapSums("role"), all = Object.values(sums0).reduce((a, b) => a + b, 0) || 1;
-  bar.className = "rolebar by-role";
-  bar.innerHTML = Object.keys(ROLES).filter(k => sums0[k]).map(k => `<i class="r-${k}" style="flex:${sums0[k]} 0 0" title="${ROLES[k]}: ${sums0[k].toLocaleString()} changed lines"></i>`).join("");
-  const glance = zoom === "glance", mode = glance ? "role" : mapMode;
-  if (glance) return drawLegend(mode);
+  // At 30 s the map is a strip of the same picture: folders as labelled boxes, a box per file sized by
+  // its changed lines and coloured by role. Deep gives it room and the choice of colouring by risk.
+  const mode = zoom === "glance" ? "role" : mapMode;
   if (!el.offsetParent) return;
-  for (const b of $$("[data-map]")) b.classList.toggle("on", b.dataset.map === mapMode);
-  el.className = "tmap by-" + mapMode;
+  for (const b of $$("[data-map]")) b.classList.toggle("on", b.dataset.map === mode);
+  el.className = "tmap by-" + mode;
   const files = D.map.flatMap(a => a.files);
   const areas = D.map.map(a => ({ name: a.name, files: a.files.filter(fileShown) })).filter(a => a.files.length);
   const total = areas.reduce((s, a) => s + a.files.reduce((t, f) => t + f.lines, 0), 0) || 1;
@@ -1990,7 +2017,7 @@ function drawMap() {
     html += `</div>`;
   }
   el.innerHTML = html;
-  drawLegend(mapMode);
+  drawLegend(mode);
 }
 function drawLegend(mapMode) {
   const files = D.map.flatMap(a => a.files);
@@ -2214,12 +2241,12 @@ function verdictStrip() {
 }
 function archBlock() {
   const a = S.architecture || {}, pins = [...(a.before?.pins || []), ...(a.after?.pins || [])];
-  // 30 s shows one picture, full width: the change as it is now, with what it replaced drawn on it
-  // as removed nodes. A separate Before is for Deep.
-  const cards = diagramCard(a.after, { title: a.before ? "After" : a.after.title || "The change", pins: false })
-    + (a.before ? diagramCard(a.before, { title: "Before", pins: false, tier: "deep" }) : "");
+  // The page leads with the pair: Before plain, After coloured by what is new, changed or removed, side by
+  // side at both zoom levels. A change with nothing before it shows After alone.
+  const cards = a.before ? diagramCard(a.before, { title: "Before", pins: false }) + diagramCard(a.after, { title: "After", pins: false })
+                         : diagramCard(a.after, { title: a.after.title || "The change", pins: false });
   const dock = dockBlock("arch", [a.before, a.after].filter(Boolean), "on this picture");
-  return `<div class="arch single">${cards}</div>${pins.length ? `<div class="card arch-pins"${pins.some(p => p.top) ? "" : ' data-tier="deep"'}>${pinList(pins)}</div>` : ""}
+  return `<div class="arch${a.before ? " pair" : ""}">${cards}</div>${pins.length ? `<div class="card arch-pins"${pins.some(p => p.top) ? "" : ' data-tier="deep"'}>${pinList(pins)}</div>` : ""}
     ${dock ? `<div class="board" data-tier="deep">${dock}</div>` : ""}`;
 }
 // The review route: the shortest ordered path to a decision, one stop per

@@ -1,6 +1,6 @@
 ---
 name: whiteboard
-description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a diagram-led page with two zoom levels — a 30-second view (the merge call with its risk and what is left to do, one sentence, one picture of the change with the top risks pinned on it) and a Deep view (a review route, one picture or table per chapter, every pin, a change map, evidence and code) — plus an evidence-backed merge verdict and a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
+description: Quickly review a large code change (branch, PR, commit range, or uncommitted work) through a diagram-led page with two zoom levels — a 30-second view (the merge call with its risk and what is left to do, one sentence, the Before and After pictures side by side with the top risks pinned on After, and a strip of the change map) and a Deep view (a review route, one picture or table per chapter, every pin, a change map, evidence and code) — plus an evidence-backed merge verdict and a PR description. Use when the user says "whiteboard", asks to explain/visualize/walk through a diff, branch or PR, wants to understand a large (often agent-written) change without reading it line by line, or wants a PR description for a big change.
 argument-hint: "[PR number | base..head | --worktree] [focus]"
 ---
 
@@ -10,7 +10,7 @@ Your objective is to make a large, often agent-written change quick for a human 
 
 The page has two zoom levels, and you write both:
 
-- **30 s** answers "can I merge it, how risky, what do I do?" on one screen. You write the `tagline`, the verdict, one picture of the change (`architecture.after`) and its 1-2 **top pins**, each with the reader's action.
+- **30 s** answers "can I merge it, how risky, what do I do?" on one screen. You write the `tagline`, the verdict, the Before and After pictures (`architecture.before`, `architecture.after`) and After's 1-2 **top pins**, each with the reader's action. The pair is what the reader judges the change from; `render` adds a strip of the change map (folders, a box per file) under it.
 - **Deep** adds what 30 s left out. You write the chapters (one picture or table each, with pins, notes and the lines of code behind its nodes), the evidence rows and the bulk groups.
 
 **Pictures carry the story; text annotates them.** If you are writing a paragraph, draw it, or move it into a node note.
@@ -42,7 +42,7 @@ The printed listing (saved as `<out>/listing.txt`) is your reference sheet; copy
 
 Read the actual diff (`git diff <merge-base> <head> -- <paths>`), and the surrounding code where a hunk's meaning depends on callers or callees. Investigate in coherent groups; present behavior and dependency order, not file order. Tests are evidence of intended contracts, not proof the implementation meets them.
 
-Treat the PR description and the author's or agent's explanation as claims to investigate. Distinguish observed behavior, documented intent, inferred rationale and unknowns; never present a plausible reason as the author's decision.
+Treat the PR description and the author's or agent's explanation as claims to investigate, and reconstruct the behavior independently. Distinguish observed behavior, documented intent, inferred rationale and unknowns; never present a plausible reason as the author's decision.
 
 **Run the checks.** Find the repository's own validation commands in its configuration and documentation, and run the relevant ones against the snapshot, not an unrelated checkout (`git archive <head> | tar -x -C <scratch>` gives a clean copy). Do not install dependencies, use credentials or call external services unasked. Record the exact command, the result and its scope; report blocked, skipped and unrelated-failing checks as they are, and, in the evidence row and the PR description, what a check needs that a reader may lack (a runtime version, a browser). A result obtained earlier on this same snapshot may be reused if the row says so; never one from other code.
 
@@ -71,7 +71,7 @@ Write down only what you verified:
 ## 3. Write `<out>/spec.json`
 
 **Write the 30-second view first:**
-1. Draw `architecture.after`: one flowchart of the change as it is now, at most 8 nodes, wide and shallow, with a node for each top risk to sit on. Show what was replaced as `:::removed` nodes on it; add `architecture.before` (Deep only) only when the old structure cannot be shown that way.
+1. Draw the pair, shown side by side, each with its own Enlarge: `architecture.before`, the old structure with no status classes, and `architecture.after`, the same flow as it is now with `:::added`, `:::changed` and `:::removed` on what differs and a node for each top risk to sit on. Keep each to 8 nodes or fewer, `TD`, with matching labels for what did not change so the eye finds the difference. Leave `before` out only when nothing existed before.
 2. Put the **one or two most severe findings** on it as pins with `"top": true`, each with a `do`; one is enough when nothing else is close. The `label` names the effect and the `text` adds what the label lacks: who is affected or when it happens, the condition that changes what the reader does ("If copying a draft fails, reloading again before saving loses it"). Never spend the text on restating the label. Only the implementation goes behind the click, in the note of the node or row where it happens. A finding that only explains a top pin is not a second pin: put its lines in the top pin's `lines`. Never raise or lower a severity to fit two slots: independent findings of equal severity stay in Deep at their true level, and the strip counts them.
 3. Write the `tagline` and set `verdict.call`.
 
@@ -96,7 +96,7 @@ Read those back as a reviewer with 30 seconds. If they do not answer "can I merg
     }],
     "unverified": "≤40 words: what was not verified; say 'nothing identified' if so"
   },
-  "architecture": { "after": DIAGRAM, "before": DIAGRAM },   // after is required
+  "architecture": { "before": DIAGRAM, "after": DIAGRAM },   // the pair; after is required
   "chapters": [{
     "id": "slug",
     "title": "≤12 words, a claim: \"Option now tracks explicit names\"",
@@ -153,7 +153,7 @@ Write a file as its path from the repository root or its short id: `F3`, `F3#2`,
 
 - **Hunks:** `path#N`, `path#N-M`, or `path` (every hunk of the file). Used in `hunks`, `links` and markdown links `[plain words](#hunk:path#N)`. A hunk listed in two chapters counts once, under the first and at that chapter's depth. Code a chapter's spots show from another chapter's hunk is linked there automatically.
 - **Changed lines:** `path:L18-24`, numbered as in the new file, including at least one added or removed line. A range may span hunks.
-- **Context:** `path:L18-24@head` shows lines the change did not touch, marked "unchanged, for context" (a caller, the handler that swallows a failure). `path:L18-24@base` shows the code as it was, marked "before this change", in old-file line numbers. Up to 40 lines, from any file in the snapshot. Use it when the proof is in unchanged code.
+- **Context:** `path:L18-24@head` shows lines the change did not touch, marked "unchanged, for context" (a caller, the handler that swallows a failure). `path:L18-24@base` shows the code as it was, marked "before this change", in old-file line numbers. Up to 40 lines, from any text file in the snapshot. Use it when the proof is in unchanged code; `render` compares the two revisions and refuses `@head` on a line the change added or rewrote.
 - The same ref may appear on several pictures.
 
 ### Pins and actions
@@ -174,11 +174,11 @@ A pin is a consequence with its conditions (`text`: "Link from a worktree, delet
 | `manual` | a scenario you drove by hand | prose: what you did |
 | `inspection` | something established by reading code | prose: what you read. No `status`; what the code does goes in `result`, and a problem it found is a pin |
 
-One row per check; never trim a result to save words. `reused` on a `run` or `manual` row marks a result obtained earlier on this snapshot. Give exact counts in `result` ("22 of 22: 12 dialog, 6 page, 4 declined") and what the check does not cover when that is not obvious ("capture and delivery are off in the rig"). A row that did not pass needs a `label` and a `result` that says why and what covered the same ground; the first screen names up to two of them, failures first, and counts the rest.
+One row per check (the scenario you drove in the challenge pass is a `manual` row); never trim a result to save words. `reused` on a `run` or `manual` row marks a result obtained earlier on this snapshot. Give exact counts in `result` ("22 of 22: 12 dialog, 6 page, 4 declined") and what the check does not cover when that is not obvious ("capture and delivery are off in the rig"). A row that did not pass needs a `label` and a `result` that says why and what covered the same ground; the first screen names up to two of them, failures first, and counts the rest.
 
 ### The change map
 
-`render` guesses each file's role from its path and the first screen states "N lines of product code" from it. Read the `map:` line it prints and move what the path rules got wrong with `roles`: a test helper beside the source, a proposal taken for code, a generated file with an ordinary name.
+The first screen shows the map as a strip: a labelled box per folder, a box per file sized by its changed lines and coloured by role, and each role's line total under it. `render` guesses each file's role from its path. Read the `map:` line it prints and move what the path rules got wrong with `roles`: a test helper beside the source, a proposal taken for code, a generated file with an ordinary name.
 
 ### Coverage and the verdict
 
@@ -205,11 +205,11 @@ Choose by what the reader must understand, not by what is easiest to draw:
 | refactors without behavior change | before/after structure (`flowchart`), same leaves | only real behavior risks |
 | copies, generates or mechanically edits files | no diagram: a **bulk** line | — |
 
-- **Size and direction.** Labels must read at 12 px or more, and a chapter's picture must share one 1440×900 screen with its pins. Use `LR` for up to 5 boxes in a row and `TD` for longer chains; when a picture is still too wide or too tall, use fewer nodes (move a step into a note) or a table. At most 15 nodes outside the overview.
+- **Size and direction.** Labels must read at 12 px or more (the Before / After pair is exempt: its panels are read with Enlarge), and a chapter's picture must share one 1440×900 screen with its pins. Use `LR` for up to 5 boxes in a row and `TD` for longer chains; when a picture is still too wide or too tall, use fewer nodes (move a step into a note) or a table. At most 15 nodes outside the overview.
 - **Labels are plain steps** ("Check the command"), never function names, on one line with no `<br/>`: links, notes and pins key on the rendered text. Quote labels with punctuation (`A["foo(bar)"]`); do not use `end` as a node id or write your own `classDef`.
 - **Arrows say what crosses**, wherever that is not obvious: "an answer on the same batch". Draw an arrow only where something really passes; things affected by an event without receiving it (old tabs, saved data) hang off their own branch.
 - **Cases with different outcomes get separate nodes or rows.** A table cell states its condition ("own URL, if saved"); a cell that differs by reader names the readers ("Inbox: open; app: answered").
-- **The first click lands on the decisive lines.** Every pin gets the lines that prove it; give `code` to the 2-6 nodes a reviewer must read to trust the picture (the guard, the default, the wiring, the test). Point at the operation or assertion that carries the point, not setup or a neighbouring test, and check the first and last line of each range against the listing. About 3-20 changed lines per spot, never a whole file.
+- **The first click lands on the decisive lines.** Every pin gets the lines that prove it; give `code` to the 2-6 nodes a reviewer must read to trust the picture (the guard, the default, the wiring, the test). Point at the operation or assertion that carries the point, not setup or a neighbouring test; check the first and last line of each range against the listing, then open the excerpt and check it shows what its label claims. About 3-20 changed lines per spot, never a whole file.
 - **Notes are the click-to-reveal layer**: mechanisms, edge cases, limits and the "how", in plain words. When you replace a note, check that the fact it held is still on the page.
 
 ## Voice
@@ -221,7 +221,7 @@ In every visible field:
 
 ### The PR description
 
-`pr_description` must keep, in full: what changed and what did not (a new guarantee, such as a lock, is a change); what was deliberately left out; known limits and operating conditions as the change documents them; new dependencies and requirements with versions; and the exact commands to set up and run the checks, each complete and with its directory. Do not write the reviewer's actions or a verification, testing or test-plan section: `render` appends both from the route and the evidence rows, so they always match the page.
+`pr_description` must keep, in full: what changed and what did not (a new guarantee, such as a lock, is a change); what was deliberately left out; known limits and operating conditions as the change documents them; new dependencies and requirements with versions; and the exact commands to set up and run the checks, each complete and with its directory. Write neither the reviewer's actions nor the results of checks: `render` opens the description with a count of the recorded checks and appends the actions and "Verification (generated)" from the route and the evidence rows, so they always match the page. Whatever you write about testing is kept as your own summary beside that record; describe tests the change adds, and leave results to the rows.
 
 ## 4. Render and verify
 
@@ -231,9 +231,9 @@ wb.py render --out <out> --check --shot --no-open   # once the check passes
 ```
 
 - **Exit 1**: the spec was refused. Every problem is listed in one pass with what to change.
-- **Exit 2**: the page failed its browser check (a label under 12 px, overlapping or cut-off arrow labels, a node label or status colour that matched nothing, a first screen taller than 900 px, or no browser: name one with `--browser PATH` or `WB_BROWSER`). The message gives the measured size. The page needs network access for its CDN libraries.
+- **Exit 2**: the page failed its browser check (a label under 12 px outside the Before / After pair, overlapping or cut-off arrow labels, a node label or status colour that matched nothing, a first screen taller than 900 px, or no browser: name one with `--browser PATH` or `WB_BROWSER`). The message gives the measured size. The page needs network access for its CDN libraries.
 - Lines that begin `words:`, `plain language:`, `actions:`, `repeat:`, `code:` or `check: warning:` are not errors. Each names one thing that is long, repeated, missing code or too tall; fix it, or leave it when the fact needs the room.
-- `--shot` writes `screenshot.png` (30 s), `screenshot-drawer.png` (Deep with a key spot open), `screenshot-deep.png` (the whole page) and, once the check passes, `screenshot-ch-<id>.png` per chapter. **Read the first two and every chapter shot on the final run.** First screen: the call, the risk and what is left to do read at a glance, nothing is said twice, the pins sit on the right nodes. Chapter shots: picture, caption and pins on one screen. Drawer: the excerpt shows the decisive lines.
+- `--shot` writes `screenshot.png` (30 s), `screenshot-drawer.png` (Deep with a key spot open), `screenshot-deep.png` (the whole page) and, once the check passes, `screenshot-ch-<id>.png` per chapter. **Read the first two and every chapter shot on the final run.** First screen: the call, the risk and what is left to do read at a glance, nothing is said twice, the pins sit on the right nodes. Chapter shots: picture, caption and pins on one screen. Drawer: the excerpt shows the decisive lines and the selected node is in view beside it.
 - Drop `--no-open` on the final run so the page opens in the user's browser.
 
 ## 5. Report back
@@ -243,7 +243,7 @@ Tell the user, briefly:
 - The verdict, the evidence that decides it and the material limits of that evidence.
 - The review route, one line per stop, in order.
 - The `words:` and `coverage:` lines, the second as accounting rather than proof of correctness.
-- On first use, the keys: `z` switches 30 s and Deep, `j`/`k` move between chapters, `←`/`→` step through a chapter's key spots, `/` searches, `u` goes back, `?` lists the rest. If the Screenshot Inbox runs, its Whiteboard tab serves the report with Ask buttons and a Review panel (`r`).
+- On first use, the keys: `z` switches 30 s and Deep, `j`/`k` move between chapters, `←`/`→` step through a chapter's key spots, `/` searches, `u` goes back, `c` recolors the change map by risk, `?` lists the rest. The address bar always links to the open pin, spot or hunk, so a copied link lands there. If the Screenshot Inbox runs, its Whiteboard tab serves the report (`http://localhost:8877/wb/<repo>/<report>/`) with Ask buttons and a Review panel (`r`).
 
 Do not paste the walkthrough into the terminal; the page is the deliverable.
 
