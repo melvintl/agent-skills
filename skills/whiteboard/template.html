@@ -260,6 +260,8 @@ section.chapter.is-done h3.ch { color: var(--muted); }
 .verdict { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 14px 18px; margin: 0 0 18px; border-left: 4px solid var(--v); }
 .verdict .sentence { font-size: 16.5px; line-height: 1.5; }
 .tally .grp { display: contents; }
+/* The evidence pills move to the next line together: one left alone reads as a label for the line under it. */
+.tally .evgrp { display: inline-flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .v-ready { --v: var(--add); } .v-changes { --v: var(--del); } .v-insufficient { --v: var(--mod); }
 .vhead { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .verdict .call { font-weight: 700; font-size: 17px; line-height: 1.2; padding: 5px 13px; border-radius: 8px; background: var(--v); color: var(--on-accent); white-space: nowrap; }
@@ -930,6 +932,7 @@ function redrawHunks() { for (const el of $$(".hunk, .xc")) if ($(".hunk-body", 
 // ------------------------------------------------------- navigation & back
 let sections = [];
 const backStack = [];
+const BACK_LIMIT = 30;  // places `u` remembers; the browser's own history is never cut
 function indexSections() { sections = $$("section.block").filter(el => zoom === "deep" || tierOf(el) !== "deep").map(el => ({ id: el.id, label: el.dataset.label, el })); }
 async function setZoom(z, { persist = true, keep = true } = {}) {
   if (persist) prefs.set("zoom", z);
@@ -982,8 +985,15 @@ function goSection(delta) {
 function pushBack() {
   const s = sections[currentIndex()];
   backStack.push({ y: scrollY, zoom, label: s ? plain(s.label) : "previous position" });
-  if (backStack.length > 30) backStack.shift();
+  if (backStack.length > BACK_LIMIT) backStack.shift();
   updatePill();
+}
+// After Back or Forward to an entry `depth` jumps into the page: hold one place per entry, up to the
+// limit. A counted fill, so it ends however deep the browser's history is.
+function refillBack(depth) {
+  const want = Math.min(depth || 0, BACK_LIMIT);
+  for (let i = backStack.length; i < want; i++) pushBack();
+  return want;
 }
 // `u`, the Back pill and the browser's Back are one command: each returns to the address the
 // jump left from (pin, drawer, section) and the exact scroll position recorded for it.
@@ -1037,13 +1047,13 @@ async function applyHash() {
 addEventListener("popstate", e => {
   const st = e.state || {};
   // Forward again: the place being left is where `u` goes back to.
-  while (backStack.length < (st.d || 0)) pushBack();
+  const want = refillBack(st.d);
   closePop(); closeOverlays();
   applyHash().then(async ok => {
     if (!ok) shutDock();
     if (st.zoom && st.zoom !== zoom) await setZoom(st.zoom, { persist: false, keep: false });
     if (typeof st.y === "number") scrollTo({ top: st.y, behavior: "instant" });
-    backStack.length = Math.min(backStack.length, st.d || 0); updatePill();
+    backStack.length = Math.min(backStack.length, want); updatePill();
   });
 });
 async function jump(id, { push = true } = {}) {
@@ -2197,7 +2207,7 @@ function verdictStrip() {
       <span class="grp"${decisions.some(p => p.top) ? "" : ' data-tier="deep"'}><span class="sep"></span><a href="#pins" data-goto="pins">Decisions</a>${
         decisions.map(p => pinBadge(p, true)).join("") || `<span class="none">none</span>`}</span>
       ${hidden ? `<a class="more" href="#deep" data-only="glance" data-setzoom="deep">${hidden} in Deep</a>` : ""}
-      <span class="sep"></span><a href="#evidence" data-goto="evidence">Evidence</a>${evidenceTally()}
+      <span class="sep"></span><span class="evgrp"><a href="#evidence" data-goto="evidence">Evidence</a>${evidenceTally()}</span>
       ${D.unexplained.length ? `<span class="sep"></span><a href="#unexplained" data-goto="unexplained" class="del">${D.unexplained.length} unexplained</a>` : ""}
       ${askBtn("verdict", "Ask about the verdict")}
     </div><p class="why" data-tier="deep">${mdInline(v.because)}</p></div>`;

@@ -9,7 +9,7 @@ screenshot-inbox review <folder> R1                                     # the re
 screenshot-inbox review <folder> R1 --c 2 --status VERDICT --reply "..."  # your verdict on C2; the page shows it next to the comment
 ```
 
-1. Read every comment before you touch anything. Read its lines in the checkout the header names, not only the quoted excerpt; for a pin, read the pin in `spec.json`.
+1. Read every comment before you touch anything. Read its lines at the revision the report shows, not only the quoted excerpt: old-file lines ("before this change") against `meta.merge_base` in `hunks.json`, new-file lines against `meta.head_sha` (`git show <sha>:<path>`); for uncommitted work, use the collected patch and the quoted excerpt. The same line number in the checkout may be other code, so read the checkout separately before you propose or make an edit. For a pin, read the pin in `spec.json`.
 2. Give every comment a verdict, still without changing code:
    - `will-change`: you agree and will change it. Say what you will do, in a sentence.
    - `not-a-bug`: the code is right as it is. Give the evidence: a `file:line`, a test, or a command you ran and what it printed. A Concern often ends here.

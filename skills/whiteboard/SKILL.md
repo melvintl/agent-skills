@@ -64,7 +64,7 @@ Write down only what you verified:
 - What was deliberately left out, and the limits and operating conditions the change documents (unsupported environments, fallbacks, timers, new dependencies, hard-coded paths). Look in the PR body and any design notes the change adds.
 - Per behavior: trigger, outcome, failure behavior and test evidence. These become nodes, branches and pins.
 - Which hunks are copied, generated or mechanical. Prove it by a comparison you can name (diff against the source, regenerate and diff); a generated file you read but did not compare belongs to a chapter.
-- How closely you read each part. A 600-line test file you ran but skimmed is `sampled`.
+- How closely you read each part. The page says a chapter's hunks were read line by line unless you list them as `sampled`: a 600-line test file you ran but skimmed is `sampled`.
 - Non-obvious decisions, edge behavior and anything a human must judge: one pin each.
 - The order a reader needs: the new concept, where it is wired in, what tests cover it.
 
@@ -72,10 +72,10 @@ Write down only what you verified:
 
 **Write the 30-second view first:**
 1. Draw `architecture.after`: one flowchart of the change as it is now, at most 8 nodes, wide and shallow, with a node for each top risk to sit on. Show what was replaced as `:::removed` nodes on it; add `architecture.before` (Deep only) only when the old structure cannot be shown that way.
-2. Put the **two most severe findings** on it as pins with `"top": true`, each with a `do`. A top pin's `text` is the effect on the reader, in their words, with no mechanism; the exact conditions go in the note of the node or row where it happens, one click away. A finding that only explains a top pin is not a second pin: put its lines in the top pin's `lines`. Never raise or lower a severity to fit two slots: independent findings of equal severity stay in Deep at their true level, and the strip counts them.
+2. Put the **one or two most severe findings** on it as pins with `"top": true`, each with a `do`; one is enough when nothing else is close. The `label` names the effect and the `text` adds what the label lacks: who is affected or when it happens, the condition that changes what the reader does ("If copying a draft fails, reloading again before saving loses it"). Never spend the text on restating the label. Only the implementation goes behind the click, in the note of the node or row where it happens. A finding that only explains a top pin is not a second pin: put its lines in the top pin's `lines`. Never raise or lower a severity to fit two slots: independent findings of equal severity stay in Deep at their true level, and the strip counts them.
 3. Write the `tagline` and set `verdict.call`.
 
-Read those back as a reviewer with 30 seconds. If they do not answer "what changed, is it safe, what do I do?", fix them before writing Deep.
+Read those back as a reviewer with 30 seconds. If they do not answer "can I merge it, how risky, what do I do?", fix them before writing Deep.
 
 ```jsonc
 {
@@ -105,7 +105,7 @@ Read those back as a reviewer with 30 seconds. If they do not answer "what chang
     "diagram": DIAGRAM,                               // exactly one
     "caption": "optional, ≤2 sentences, ≤45 words; leave it out when the picture says it all",
     "hunks": ["path#N", "path#2-5", "whole/file.py"], // all the code behind this chapter
-    "sampled": ["tests/big_test.py"],                 // those of its hunks you ran or skimmed, not read in full
+    "sampled": ["tests/big_test.py"],                 // every hunk not read in full; the page calls the rest "read line by line"
     "hunk_notes": { "path#N": "optional one-line note above that hunk" }
   }],
   "bulk": [{                                          // changes that need no chapter
@@ -135,7 +135,7 @@ DIAGRAM = {
     "basis": "documented|inferred|unknown",           // decision pins only
     "top": true,                                      // at most 2, on architecture.after
     "label": "≤8 words: the point",
-    "text": "the consequence for the reader",
+    "text": "the consequence for the reader, with its conditions",
     "do": "≤8 words, verb first",                      // required on top pins; text + do ≤30 words (≤20 if top)
     "when": "before merge|after merge",               // with do; default before merge
     "lines": ["path:L18-24"],                         // the lines that prove the point ([] = about a whole area)
@@ -151,14 +151,14 @@ The first screen holds **80 words** in total: the tagline, the top pins with the
 
 Write a file as its path from the repository root or its short id: `F3`, `F3#2`, `F3:L120-131`.
 
-- **Hunks:** `path#N`, `path#N-M`, or `path` (every hunk of the file). Used in `hunks`, `links` and markdown links `[plain words](#hunk:path#N)`. A hunk listed in two chapters counts once, under the first. Code a chapter's spots show from another chapter's hunk is linked there automatically.
+- **Hunks:** `path#N`, `path#N-M`, or `path` (every hunk of the file). Used in `hunks`, `links` and markdown links `[plain words](#hunk:path#N)`. A hunk listed in two chapters counts once, under the first and at that chapter's depth. Code a chapter's spots show from another chapter's hunk is linked there automatically.
 - **Changed lines:** `path:L18-24`, numbered as in the new file, including at least one added or removed line. A range may span hunks.
 - **Context:** `path:L18-24@head` shows lines the change did not touch, marked "unchanged, for context" (a caller, the handler that swallows a failure). `path:L18-24@base` shows the code as it was, marked "before this change", in old-file line numbers. Up to 40 lines, from any file in the snapshot. Use it when the proof is in unchanged code.
 - The same ref may appear on several pictures.
 
 ### Pins and actions
 
-A pin is a consequence (`text`) plus, where the reader can act, what to do (`do`). Pins with a `do` are the **review route**, the one list every count of the reader's work is taken from: `before merge` pins are checks, most severe first; `after merge` pins are rollout steps, in the order you wrote them. `render` adds the route to the PR description.
+A pin is a consequence with its conditions (`text`: "Link from a worktree, delete it, and both agents lose every skill") plus, where the reader can act, what to do (`do`). Pins with a `do` are the **review route**, the one list every count of the reader's work is taken from: `before merge` pins are checks, most severe first; `after merge` pins are rollout steps, in the order you wrote them. `render` adds the route to the PR description.
 
 - **One action, one stop.** Several findings can support one action: it goes on the most severe pin and the others carry no `do`. The same action twice in one phase is refused; two that merely read alike get a warning, and two real steps (staging, then production) stay two.
 - Write a rollout action as the whole ordered sequence, so no step can be read out of order.
@@ -185,7 +185,7 @@ One row per check; never trim a result to save words. `reused` on a `run` or `ma
 - **Cover every non-noise hunk**, metadata hunks included, in a chapter or a bulk group. Never stretch a chapter over a hunk you do not understand; leaving it unexplained is the honest result, and the page shows it in red.
 - **Bulk** is for copies, generated files and mechanical edits you compared (`mechanical`, with `compared`), documents read as context (`reference`), and files not read in full (`sampled`). Anything with new behavior gets a chapter. A line of policy that a pin turns on is a link from that pin, not only a bulk line.
 - **As few chapters as the behavior requires**, each a claim about one contract, in dependency order. Merge chapters that describe one contract from two sides. Four is often plenty; give a very large change a `group` per subsystem.
-- **`changes needed` requires a `blocker` pin**: a concrete correctness, security, compatibility or operational defect the evidence supports under conditions users will meet. Style is a low risk. Use `insufficient evidence` when critical behavior is unverified; do not invent a defect. `ready to merge` means the investigated scope supports merging; blockers or unexplained hunks rule it out. Coverage is accounting: 100% is never a reason to approve.
+- **`changes needed` requires a `blocker` pin**: a concrete correctness, security, compatibility or operational defect the evidence supports under conditions users will meet. Style is a low risk. Use `insufficient evidence` when critical behavior is unverified; do not invent a defect. `ready to merge` means the investigated scope supports merging; blockers or unexplained hunks rule it out. Set the call the same way for a change already merged; the page words it "Merged · no blocker found" or "Merged · needs a fix". Coverage is accounting: 100% is never a reason to approve.
 
 ## Pick the diagram for the change
 

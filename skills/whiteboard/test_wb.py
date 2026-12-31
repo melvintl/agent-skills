@@ -1620,6 +1620,17 @@ class TighterPageTests(unittest.TestCase):
         self.assertNotRegex(template, r"svg \.wb-node > :is\(rect, polygon, path\.basic, circle\) \{ stroke: var\(--accent\)")
         self.assertIn("svg .edgeLabel rect", template)
 
+    def test_the_evidence_pills_wrap_together(self):
+        """Round 4. A pill left alone on the strip's second line reads as a label for the sentence under it."""
+        restored, _, _ = render_spec(spec_fixture())
+        page = page_html(restored)
+        group = re.search(r'<span class="evgrp"><a href="#evidence" data-goto="evidence">Evidence</a>(.*?)</span>\s*(?:<span class="sep">|<button class="ask|</div>)', page, re.S)
+        self.assertIsNotNone(group)
+        self.assertEqual(page.count("data-evpop="), group.group(1).count("data-evpop="), "every evidence pill is inside the group")
+        self.assertGreater(group.group(1).count("data-evpop="), 0)
+        rule = re.search(r"\.tally \.evgrp \{([^}]*)\}", (HERE / "template.html").read_text()).group(1)
+        self.assertIn("inline-flex", rule)
+
     def test_an_arrow_label_is_never_pushed_out_of_its_box(self):
         # The label's paragraph keeps no margin (a margin moves the words out of the label's
         # own box, leaving a gap in the arrow), and the check reports a label that is cut off.
@@ -2137,6 +2148,21 @@ class RankAndRouteTests(unittest.TestCase):
         self.assertEqual(len(restored["route"]), 2)
         self.assertIn("actions: pin 'Refused callers retry at once' (\"Verify replies in production\") reads like", said)
 
+    def test_an_identical_action_is_refused_even_behind_a_similar_one(self):
+        """Round 4. Linux, Windows, Windows: the third reads like the first and is the second."""
+        spec = spec_fixture()
+        pins = spec["chapters"][0]["diagram"]["pins"]
+        spec["architecture"]["after"]["pins"][0].update(do="Check migration on Linux", when="after merge")
+        pins[0].update(do="Check migration on Windows", when="after merge")
+        self.assertEqual(wb.spec_errors(spec), [], "two platforms are two stops")
+        pins.append({"node": "Request", "kind": "risk", "level": "low", "label": "Third", "text": "A small doubt.",
+                     "do": "Check migration on Windows", "when": "after merge"})
+        errors = wb.spec_errors(spec)
+        self.assertEqual(len([e for e in errors if "repeats the action of pin" in e]), 1, errors)
+        self.assertIn("pin 'Third' repeats the action of pin 'Refused callers retry at once'", "\n".join(errors))
+        pins[-1].pop("when")                      # the same words before merging are another stop
+        self.assertEqual(wb.spec_errors(spec), [])
+
     def test_rollout_steps_keep_the_order_they_were_written_in(self):
         spec = spec_fixture()
         pins = spec["chapters"][0]["diagram"]["pins"]
@@ -2278,7 +2304,30 @@ class PageAddressTests(unittest.TestCase):
     def test_every_pushed_address_can_be_left_with_u(self):
         template = (HERE / "template.html").read_text()
         self.assertIn("if (backStack.length <= d) pushBack();", template)
-        self.assertIn("while (backStack.length < (st.d || 0)) pushBack();", template)
+        self.assertIn("const want = refillBack(st.d);", template)
+
+    def test_back_and_forward_end_however_long_the_review(self):
+        """Round 4. The page remembers 30 places and the browser any number: restoring
+        an entry deeper than 30 must not try to hold more than the page can."""
+        stubs = ("const backStack = [], sections = [], plain = s => s; let pushes = 0, zoom = 2; const scrollY = 0;"
+                 "const currentIndex = () => 0, updatePill = () => { if (++pushes > 1000) throw new Error('never ends'); };")
+        script = stubs + template_parts("BACK_LIMIT", "pushBack", "refillBack") + """
+            const out = [];
+            for (const depth of [0, 3, 30, 31, 34, 500, undefined]) {
+              backStack.length = 0; pushes = 0;
+              const want = refillBack(depth);
+              out.push([want, backStack.length, pushes]);
+            }
+            backStack.length = 0; for (let i = 0; i < 40; i++) pushBack();   // 40 jumps
+            pushes = 0; const want = refillBack(39);                         // then Back
+            out.push([want, backStack.length, pushes]);
+            console.log(JSON.stringify(out));"""
+        got = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(got[:7], [[0, 0, 0], [3, 3, 3], [30, 30, 30], [30, 30, 30], [30, 30, 30], [30, 30, 30], [0, 0, 0]])
+        self.assertEqual(got[7], [30, 30, 0], "a full cache is left alone")
+        template = (HERE / "template.html").read_text()
+        self.assertNotIn("while (backStack.length <", template)
+        self.assertNotIn("backStack.length > 30", template)
 
 
 class ChapterShotTests(unittest.TestCase):

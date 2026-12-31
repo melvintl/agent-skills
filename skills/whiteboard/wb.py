@@ -1126,15 +1126,15 @@ def action_pairs(spec):
     production), so those are for the author to judge."""
     acts = [(where, p, action_words(p["do"])) for where, d in spec_diagrams(spec)
             for p in d.get("pins") or [] if isinstance(p, dict) and is_text(p.get("do"))]
+    def alike(a, b):
+        return a and b and a[0] == b[0] and len(set(a) & set(b)) >= max(2, -(-3 * min(len(set(a)), len(set(b))) // 5))
+
     for i, (where, p, a) in enumerate(acts):
-        for _, q, b in acts[:i]:
-            shared = set(a) & set(b)
-            if action_key(p) == action_key(q):
-                yield where, p, q, True
-                break
-            if a and b and a[0] == b[0] and len(shared) >= max(2, -(-3 * min(len(set(a)), len(set(b))) // 5)):
-                yield where, p, q, False
-                break
+        # An identical earlier action wins over one that only reads alike, wherever each sits in the list.
+        same = next((q for _, q, _ in acts[:i] if action_key(p) == action_key(q)), None)
+        near = same or next((q for _, q, b in acts[:i] if alike(a, b)), None)
+        if near:
+            yield where, p, near, same is not None
 
 
 def action_errors(spec):
