@@ -353,7 +353,10 @@ svg .wb-node .nodeLabel, svg .wb-node > text { text-decoration: underline dotted
 /* legend: only what the picture uses, and the two pin shapes */
 .legend .pk { display: inline-flex; gap: 6px; align-items: center; } .legend .pk:first-of-type:not(:first-child) { margin-left: 10px; }
 .legend .pin-n { min-width: 12px; width: 12px; height: 12px; padding: 0; cursor: default; }
-.pk-risk { background: var(--risk-medium); } .pk-decision { background: var(--accent); }
+.pk-decision { background: var(--accent); }
+.pin-n.ref { background: none; color: var(--pc); box-shadow: inset 0 0 0 1.5px var(--pc); margin-left: 7px; }
+.chips .pin-n.ref, .spin .pin-n.ref { margin-left: 0; }
+a.see { color: var(--muted); font-size: 12.5px; white-space: nowrap; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; } a.see:hover { color: var(--text); }
 /* chapter numbers are plain: colour means risk or status, nothing else */
 .chip.num { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border-strong); cursor: default; }
 .badge.sampled, .badge.basis { color: var(--mod); border-color: var(--mod); } .badge.b-mechanical { color: var(--muted); border-color: var(--border-strong); }
@@ -634,6 +637,7 @@ body[data-zoom="glance"] .map .legend { padding-bottom: 8px; }
 .xc .d2h-code-line-prefix { flex: none; width: 1.1em; }
 .xc .d2h-code-line-ctn { flex: 1; min-width: 0; display: block; width: auto; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
   padding-left: var(--hang, 2ch); text-indent: calc(-1 * var(--hang, 2ch)); }
+.xc .d2h-code-line-ctn * { text-indent: 0; }  /* a changed word is an inline block: it must not take the line's hanging indent again and slide over the +/- sign */
 .xc tr:has(> .d2h-info) { display: none; }
 body[data-zoom="deep"] svg .wb-node.wb-sel > :is(rect, polygon, path.basic, circle) { stroke: var(--accent) !important; stroke-width: 3.5px !important; fill: var(--accent-soft) !important; }
 body[data-zoom="deep"] svg .wb-node.wb-sel { filter: drop-shadow(0 0 5px color-mix(in srgb, var(--accent) 70%, transparent)); }
@@ -735,6 +739,8 @@ const PIN_ORDER = p => ({ blocker: 0, high: 1, medium: 2, question: 3, low: 4, d
 // order wb.py worked out (judgments first, most severe first, then rollout
 // steps). Every count of the reader's work on this page is taken from it.
 const pinKey = p => `${p.where}:${plain(p.label)}`;  // survives renumbering
+// A tick belongs to the action it settled: reword the action or move it to the other phase and it is a new stop.
+const settleKey = p => `${pinKey(p)}|${p.when === "after merge" ? "after" : "before"}|${(plain(p.do || "").toLowerCase().match(/[a-z0-9']+/g) || []).join(" ")}`;
 const ROUTE = D.route ? D.route.map(n => PINS.find(p => p.n === n)).filter(Boolean) : PINS.filter(p => p.do).sort((a, b) => (a.when === "after merge") - (b.when === "after merge") || PIN_ORDER(a) - PIN_ORDER(b) || a.n - b.n);
 const SAMPLED = new Set(D.depth ? Object.keys(D.depth).filter(h => D.depth[h] === "sampled") : chapters.flatMap(c => c.sampled || []));
 const hunkChapter = {};
@@ -820,7 +826,7 @@ function renderSide() {
 // Progress is measured in judgments, not chapters read: a pin with a "do" is
 // something the reviewer settles before approving (or a rollout step). Ticking
 // chapters stays possible and never counts as approval.
-const settled = p => !!store.get("settled:" + pinKey(p));
+const settled = p => !!store.get("settled:" + settleKey(p));
 function routeState() {
   const before = ROUTE.filter(p => p.when !== "after merge"), after = ROUTE.filter(p => p.when === "after merge");
   const open = before.filter(p => !settled(p)), todo = after.filter(p => !settled(p));
@@ -996,6 +1002,9 @@ function updatePill() {
 // The address of where the reader is: #pin=3, #spot=ch-x|2, #hunk=path%231, or
 // a section id. Explicit jumps push it, so the browser's Back, a copied link
 // and a reload all land on the same pin, spot or hunk, at the right zoom level.
+// "#ch-x&zoom=2&shot" -> { "ch-x": "", zoom: "2", shot: "" }: each part is a key, so a file called
+// expand.ts in a hunk link is a value and never the `expand` flag.
+const hashFlags = hash => Object.fromEntries(String(hash).replace(/^#/, "").split("&").filter(Boolean).map(kv => { const i = kv.indexOf("="); return i < 0 ? [kv, ""] : [kv.slice(0, i), kv.slice(i + 1)]; }));
 let routing = false;
 function nav(hash, replace) {
   if (routing || location.hash === hash) return;
@@ -1003,6 +1012,7 @@ function nav(hash, replace) {
     const d = history.state?.d || 0;
     if (replace) return history.replaceState({ ...history.state, d }, "", hash);
     history.replaceState({ ...history.state, d, y: scrollY, zoom }, "");  // where Back returns to
+    if (backStack.length <= d) pushBack();  // every pushed address can be left with `u`, whoever pushed it
     history.pushState({ d: d + 1 }, "", hash);
   } catch {}
 }
@@ -1026,6 +1036,8 @@ async function applyHash() {
 }
 addEventListener("popstate", e => {
   const st = e.state || {};
+  // Forward again: the place being left is where `u` goes back to.
+  while (backStack.length < (st.d || 0)) pushBack();
   closePop(); closeOverlays();
   applyHash().then(async ok => {
     if (!ok) shutDock();
@@ -1109,8 +1121,15 @@ function legendFor(d) {
   const st = statusesOf(d).map(k => `<span><i class="sw st-${k}"></i>${STATUS_NAMES[k]}</span>`);
   const pins = d.pins || [], key = [];
   const tier = list => list.some(p => p.top) ? "" : ' data-tier="deep"';  // a key for pins 30 s does not show waits for Deep
-  const risks = pins.filter(p => p.kind !== "decision"), decisions = pins.filter(p => p.kind === "decision");
-  if (risks.length) key.push(`<span class="pk"${tier(risks)}><i class="pin-n pk-risk"></i>risk or question</span>`);
+  const decisions = pins.filter(p => p.kind === "decision");
+  // One key per kind of pin the picture carries, in that pin's own colour: a legend never shows a colour the picture lacks.
+  for (const [name, is] of [["blocker", p => p.kind === "blocker"], ["high risk", p => p.kind === "risk" && p.level === "high"], ["medium risk", p => p.kind === "risk" && p.level === "medium"],
+    ["question", p => p.kind === "question"], ["low risk", p => p.kind === "risk" && p.level === "low"]]) {
+    const some = pins.filter(is);
+    if (some.length) key.push(`<span class="pk"${tier(some)}><i class="pin-n ${pinClass(some[0])}"></i>${name}</span>`);
+  }
+  const refs = d.table ? (d.spots || []).flatMap(refsOf) : [];  // hollow numbers are drawn on table rows
+  if (refs.length) key.push(`<span class="pk" data-tier="deep"><i class="pin-n ref ${pinClass(refs[0])}"></i>proof for a pin elsewhere</span>`);
   if (decisions.length) key.push(`<span class="pk"${tier(decisions)}><i class="pin-n sq pk-decision"></i>decision</span>`);
   return st.length || key.length ? `<div class="legend status-legend">${st.join("")}${key.join("")}</div>` : "";
 }
@@ -1135,7 +1154,7 @@ function tableHtml(d, n) {
     const live = act || spot ? " wb-node" : "";
     return `<tr class="${r.status || ""}${live}"${act}${spot}${info.note ? ` title="${esc(plainNote(info.note))}"` : ""}><th scope="row"><span class="rl">${tx(r.label)}</span>${
       info.pins.map(p => `<span class="pinmark ${pinClass(p)}" data-pinmark="${p.n}"${p.top ? "" : ' data-tier="deep"'}>${pinBadge(p)}</span>`).join("")}${
-      info.spot ? `<span class="codemark">&lt;/&gt;</span>` : ""}</th>${r.cells.map(c => `<td>${mdInline(c)}</td>`).join("")}</tr>`; };
+      refsOf(info.spot).map(refBadge).join("")}${info.spot ? `<span class="codemark">&lt;/&gt;</span>` : ""}</th>${r.cells.map(c => `<td>${mdInline(c)}</td>`).join("")}</tr>`; };
   return `<table class="wb-table"><thead><tr>${t.columns.map(c => `<th scope="col">${tx(c)}</th>`).join("")}</tr></thead><tbody>${t.rows.map(row).join("")}</tbody></table>`;
 }
 function nodeIndex(d) {  // lower-cased label -> { label, link, note, pins }
@@ -1278,13 +1297,23 @@ const pinKind = p => p.kind === "risk" ? `${p.level} risk` : p.kind === "decisio
 const whenLabel = p => p.when === "after merge" ? (M.merged ? "rollout" : "after merge") : (M.merged ? "check" : "before merge");
 const pinDo = p => p.do ? `<span class="do"><span class="arr">→</span> ${mdInline(p.do)}<span class="when w-${p.when === "after merge" ? "after" : "before"}">${whenLabel(p)}</span></span>` : "";
 const tierAttr = p => p.top ? "" : ' data-tier="deep"';
+// A pin's "see": the key spot in a chapter that proves or limits it. The pin links there; the spot
+// shows the pin's number hollow, as a way back to the warning and its tick, never as a second finding.
+const pinSee = p => p.see?.dock ? ` <a class="see" href="#" data-see="${p.n}" data-tier="deep" title="${esc(p.see.chapter)}">proof: ${esc(p.see.node)} ↗</a>` : "";
+const refBadge = p => `<span class="pin-n ref ${pinClass(p)}${p.kind === "decision" ? " sq" : ""}" data-pin="${p.n}" data-tier="deep" title="Bears on pin ${p.n}: ${esc(plain(p.label))}">${p.n}</span>`;
+const refsOf = sp => (sp?.refs || []).map(n => PINS.find(p => p.n === n)).filter(Boolean);
+function goSee(n) {
+  const p = PINS.find(x => x.n === +n), dk = p?.see && docks[p.see.dock]; if (!dk) return;
+  const k = dk.spots.findIndex(sp => sp.node === p.see.node); if (k < 0) return;
+  pushBack(); return selectSpot(p.see.dock, k, { scroll: true });
+}
 const pinBadge = (p, tiered) => `<span class="pin-n ${pinClass(p)}${p.kind === "decision" ? " sq" : ""}" data-pin="${p.n}"${tiered ? tierAttr(p) : ""} title="${esc(plain(p.label))}">${p.n}</span>`;
 function pinList(pins) {
   if (!pins.length) return "";
   const to = p => pinSpot[p.n] ? ` data-spotsel="${esc(pinSpot[p.n])}" title="Show its code"`
     : p.hunks?.length ? ` data-hunk="${esc(p.hunks[0])}" title="Jump to code"` : "";
   return `<ul class="pins">${pins.map(p => `<li class="${pinClass(p)}"${tierAttr(p)}${to(p)}>${pinBadge(p)}
-    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span>${pinDo(p)}${askBtn("pin:" + p.n)}${rvBtn("pin:" + p.n)}</div></li>`).join("")}</ul>`;
+    <div><b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span> <span class="t">${mdInline(p.text)}</span>${pinDo(p)}${pinSee(p)}${askBtn("pin:" + p.n)}${rvBtn("pin:" + p.n)}</div></li>`).join("")}</ul>`;
 }
 async function goPin(n, { push = true } = {}) {
   if (push) pushBack(); closePop(); closeOverlays();
@@ -1646,6 +1675,9 @@ function rvRowInfo(tr) {
   return { o, n, text: sign + ($(".d2h-code-line-ctn", code)?.textContent ?? "") };
 }
 const rvCardOf = el => el.closest(".xc, .hunk");
+// Which file a card's lines belong to: the old one for "before this change" context, the new one for
+// "unchanged" context, and for a diff whichever side the selected rows have.
+const rvSideOf = (card, hasNew) => { const c = card?.classList.contains("xc") ? X[card.dataset.x]?.context : null; return c === "base" ? "old" : c === "head" ? "new" : hasNew ? "new" : "old"; };
 const rvFileOf = card => (card.classList.contains("xc") ? X[card.dataset.x] : H[card.dataset.id])?.file;
 function rvSelect(tr, extend) {
   const rows = $$(":scope > tr", tr.parentElement).filter(x => rvRowInfo(x));
@@ -1658,7 +1690,7 @@ function rvSelect(tr, extend) {
 function rvSelection() {
   const s = RV.sel; if (!s?.rows.length) return null;
   const card = rvCardOf(s.tbody), info = s.rows.map(rvRowInfo), news = info.map(i => i.n).filter(Boolean);
-  const side = news.length ? "new" : "old", nums = news.length ? news : info.map(i => i.o).filter(Boolean);
+  const side = rvSideOf(card, news.length > 0), nums = side === "new" ? news : info.map(i => i.o).filter(Boolean);
   const lo = Math.min(...nums), hi = Math.max(...nums);
   return { card, file: rvFileOf(card), side, lines: lo === hi ? `L${lo}` : `L${lo}-${hi}`, excerpt: info.map(i => i.text).join("\n") };
 }
@@ -1718,7 +1750,9 @@ function rvDecorate(card) {
   $$(".rv-row:not(.rv-compose), .rv-below:not(.rv-compose)", body).forEach(x => x.remove());
   const file = rvFileOf(card), mine = rvItems().filter(c => c.target === "lines" && c.file === file); if (!mine.length) return;
   const rows = $$("tr", body).map(tr => [tr, rvRowInfo(tr)]).filter(([, i]) => i), below = [];
+  const only = card.classList.contains("xc") && X[card.dataset.x]?.context ? rvSideOf(card) : null;
   for (const c of mine) {
+    if (only && (c.side || "new") !== only) continue;  // the same line number in the other revision is other code
     const m = /^L(\d+)(?:-(\d+))?$/.exec(c.lines); if (!m) continue;
     const end = +(m[2] || m[1]), hit = rows.find(([, i]) => (c.side === "old" ? i.o : i.n) === end); if (!hit) continue;
     if (hit[0].closest(".d2h-file-side-diff")) below.push(c);
@@ -1790,7 +1824,7 @@ function dockBlock(id, ds, where = "here") {
   const pinned = spots.filter(sp => sp.pins.length).length;
   const sub = pinned ? `pinned first, most severe on top` : `no risks or decisions pinned ${where}`;
   const chips = `<ol class="chips"><li class="lead" aria-hidden="true"><b>Key spots</b> · click one, or a node, to open its code</li>${spots.map((sp, k) =>
-    `<li data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${pinsOf(sp).map(p => pinBadge(p)).join("")}${esc(sp.node)}<span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>`;
+    `<li data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${pinsOf(sp).map(p => pinBadge(p)).join("")}${refsOf(sp).map(refBadge).join("")}${esc(sp.node)}<span class="d">${delta(sp.excerpts)}</span></li>`).join("")}</ol>`;
   return `${chips}<aside class="card dock" id="dock-${esc(id)}" data-dock="${esc(id)}" aria-label="Key spots"><header><span class="pos">1 of ${spots.length}</span><b class="cur">${esc(spots[0].node)}</b>
       <span class="step"><button data-step="${esc(id)}|-1" title="Previous spot (←)" aria-label="Previous spot">‹</button><button data-step="${esc(id)}|1" title="Next spot (→)" aria-label="Next spot">›</button><button data-shut title="Close (Esc)" aria-label="Close">✕</button></span></header>
     <div class="dock-in"><details class="spotlist"><summary>All ${spots.length} key spots <span class="sub">${sub}</span></summary><ol class="spots">${spots.map((sp, k) => `<li class="${[k ? "" : "on", pinned && k === pinned ? "plain1" : ""].join(" ").trim()}" data-spotsel="${esc(id)}|${k}"><span class="sn">${k + 1}</span>${
@@ -1800,19 +1834,25 @@ function dockBlock(id, ds, where = "here") {
       // stays beside the code while the drawer covers the caption and the list under the diagram.
       const pins = pinsOf(sp), why = pins.map(p => `<div class="spin ${pinClass(p)}">${pinBadge(p)}<b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))}</span>
         ${p.do ? `<label class="settle"><input type="checkbox" data-settle="${p.n}" aria-label="Settled: ${esc(plain(p.do))}"> settled</label>` : ""}
-        <p class="st">${mdInline(p.text)}${pinDo(p)}</p></div>`).join("");
+        <p class="st">${mdInline(p.text)}${pinDo(p)}${pinSee(p)}</p></div>`).join("")
+        + refsOf(sp).map(p => `<div class="spin ref ${pinClass(p)}">${refBadge(p)}<b>${tx(p.label)}</b><span class="k">${esc(pinKind(p))} · this spot is its proof</span>
+        ${p.do ? `<label class="settle"><input type="checkbox" data-settle="${p.n}" aria-label="Settled: ${esc(plain(p.do))}"> settled</label>` : ""}
+        ${p.do ? `<p class="st">${pinDo(p)}</p>` : ""}</div>`).join("");
       const badge = x => PINS.find(p => p.n === (sp.badges || {})[x]);
       return `<div class="spot-pane${pins.length ? " pinned " + pinClass(pins[0]) : ""}" data-pane="${k}"${k ? " hidden" : ""}>${why}${note ? `<div class="snote prose">${md(note)}</div>` : ""}<p class="rv-hint rv-only">Click or drag line numbers to comment; comments collect into a review you send at once.</p>${
         sp.excerpts.map(x => excerptCard(x, badge(x))).join("")}</div>`; }).join("")}</div></div></aside>`;
 }
+// The command a context excerpt copies shows the very revision on screen, whatever is checked
+// out: the old toast at line 1292 of the parent is other code at line 1292 of the head.
+const showCommand = e => { const [a, b = a] = e.lines.slice(1).split("-"); return `git -C ${shellQuote(M.repo)} show ${e.rev.slice(0, 12)}:${shellQuote(e.file)} | sed -n '${a},${b}p'`; };
 function excerptCard(x, pin) {  // pin: the pin whose own lines these are
-  const e = X[x], cmd = editorCommand(e.new_start || 1, `${M.repo}/${e.file}`);
+  const e = X[x], pinned = e.context && e.rev, cmd = pinned ? showCommand(e) : editorCommand(e.new_start || 1, `${M.repo}/${e.file}`);
   const tip = `${e.file}:${e.lines}` + (e.dedent ? ` · ${e.dedent} columns of shared indentation hidden` : "");
   // Lines the change did not touch (a caller, a swallowed error) or the code as it was before.
   const ctx = e.context === "base" ? "before this change" : e.context === "head" ? "unchanged, for context" : "";
   return `<div class="xc${pin ? " badged " + pinClass(pin) : ""}${ctx ? " ctx" : ""}" data-x="${esc(x)}"><div class="xc-head">${pin ? pinBadge(pin) : ""}<span class="p" title="${esc(tip)}">${esc(e.file.split("/").pop())}<span>:${esc(e.lines)}</span></span>
     ${ctx ? `<span class="ctx-tag">${ctx}</span>` : `<span class="delta"><span class="add">+${e.added}</span> <span class="del">−${e.removed}</span></span>`}
-    ${e.of ? `<button data-hunk="${esc(e.of)}" title="Open the whole hunk this comes from">hunk ↗</button>` : ""}<button data-copy="${esc(cmd)}" title="${esc(cmd)}">nvim</button></div>
+    ${e.of ? `<button data-hunk="${esc(e.of)}" title="Open the whole hunk this comes from">hunk ↗</button>` : ""}<button data-copy="${esc(cmd)}" title="${esc(cmd)}">${pinned ? "git show" : "nvim"}</button></div>
     <div class="hunk-body"></div></div>`;
 }
 async function selectSpot(id, k, { scroll = false } = {}) {
@@ -2011,7 +2051,7 @@ function buildPalette() {
   diagrams.forEach((d, n) => { for (const [label, note] of Object.entries(d.notes || {})) {
     if ((d.spots || []).some(sp => sp.node.trim().toLowerCase() === label.trim().toLowerCase())) continue;  // found as a spot
     items.push({ type: "note", label, sub: plainNote(note), go: () => goNode(n, label), rank: 1 }); } });
-  (S.verdict.evidence || []).forEach(e => items.push({ type: "check", label: plain(e.label || e.command), sub: `${e.status} · ${plain(e.result)}`, go: () => goTo("evidence", { push: true }), rank: 2 }));
+  (S.verdict.evidence || []).forEach(e => items.push({ type: "check", label: plain(e.label || e.command), sub: `${evRead(e) ? "read" : e.status} · ${plain(e.result)}`, go: () => goTo("evidence", { push: true }), rank: 2 }));
   const mapHunk = Object.fromEntries((D.map || []).flatMap(a => a.files).map(f => [f.path, f.hunk]));
   for (const f of D.files) if (f.hunks.length) {
     const chs = [...new Set(f.hunks.map(x => hunkChapter[x]).filter(x => x !== undefined))].map(i => i + 1);
@@ -2130,12 +2170,18 @@ function evidenceTally() {
   const ev = S.verdict.evidence || [];
   if (!ev.length) return `<span class="none">no checks run</span>`;
   const passed = evidencePick("passed"), read = evidencePick("inspection").length;
-  // Fresh means run or driven by hand for this page; a count made only of earlier results says so.
-  const fresh = passed.some(e => ["run", "manual"].includes(evGroup(e)));
-  // Checks that passed are a count; readings are counted apart, in a neutral pill; each check that did not pass is named.
-  return (passed.length ? `<button class="ev ev-passed" data-evpop="passed">${passed.length} passed${fresh ? "" : " earlier"}</button>` : "")
+  // Fresh means run or driven by hand for this page; results from before it (reused, or CI) are counted as earlier.
+  const fresh = passed.filter(e => ["run", "manual"].includes(evGroup(e))).length, earlier = passed.length - fresh;
+  const count = !earlier ? `${fresh} passed` : !fresh ? `${earlier} passed earlier` : `${fresh} passed now · ${earlier} earlier`;
+  // Readings are counted apart, in a neutral pill. Of the checks that did not pass, wb.py marks the ones to name
+  // (failures first); any others are counted by status, one click from their rows.
+  const gaps = ev.filter(e => !evRead(e) && e.status !== "passed"), worst = ["failed", "blocked", "skipped"];
+  const named = (gaps.some(e => "named" in e) ? gaps.filter(e => e.named) : gaps).sort((a, b) => worst.indexOf(a.status) - worst.indexOf(b.status));
+  const more = worst.map(st => [st, gaps.filter(e => e.status === st && !named.includes(e)).length]).filter(([, n]) => n);
+  return (passed.length ? `<button class="ev ev-passed" data-evpop="passed">${count}</button>` : "")
     + (read ? `<button class="ev ev-read" data-evpop="inspection">${read} read, not run</button>` : "")
-    + ev.filter(e => !evRead(e) && e.status !== "passed").map(e => `<button class="ev ev-${esc(e.status)}" data-evpop="${esc(e.status)}">${esc(e.status)}: ${tx(e.label || e.command)}</button>`).join("")
+    + named.map(e => `<button class="ev ev-${esc(e.status)}" data-evpop="${esc(e.status)}">${esc(e.status)}: ${tx(e.label || e.command)}</button>`).join("")
+    + more.map(([st, n]) => `<button class="ev ev-${st}" data-evpop="${st}">+${n} ${st}</button>`).join("")
     + `<button class="ev ev-gap" data-evpop="all">not verified…</button>`;
 }
 function verdictStrip() {
@@ -2310,6 +2356,8 @@ document.addEventListener("click", e => {
   if (rvClick(e, t)) return;
   if (t.closest("#pop .x")) return closePop();
   const evp = t.closest("[data-evpop]"); if (evp) { e.preventDefault(); const r = evp.getBoundingClientRect(); return openEvidencePop(evp.dataset.evpop, r.left + 40, r.bottom - 8); }  // under the pill, by mouse or keyboard
+  const rf = t.closest(".pin-n.ref[data-pin]"); if (rf) { e.preventDefault(); return goPin(rf.dataset.pin); }  // a hollow number is the way back to its pin
+  const see = t.closest("[data-see]"); if (see) { e.preventDefault(); return goSee(see.dataset.see); }
   const ss = t.closest("[data-spotsel]"); if (ss) { e.preventDefault(); const [d, k] = ss.dataset.spotsel.split("|"); return selectSpot(d, +k, { scroll: !ss.closest(".dock, .chips") }); }
   if (t.closest("[data-shut]")) return shutDock();
   const st = t.closest("[data-step]"); if (st) { const [d, k] = st.dataset.step.split("|"); return selectSpot(d, docks[d].sel + +k); }
@@ -2349,7 +2397,7 @@ $("#scrim").addEventListener("click", () => toggleSide(false));
 function toggleMode() { diffMode = diffMode === "side-by-side" ? "line-by-line" : "side-by-side"; prefs.set("mode", diffMode); updateModeBtn(); redrawHunks(); toast(`Diff layout: ${diffMode === "side-by-side" ? "split" : "unified"}`); }
 document.addEventListener("change", e => {
   const id = e.target.dataset.done; if (id) setDone(id, e.target.checked);
-  const n = e.target.dataset.settle; if (n) { const p = PINS.find(x => x.n === +n); if (p) { store.set("settled:" + pinKey(p), e.target.checked); updateProgress(); } }
+  const n = e.target.dataset.settle; if (n) { const p = PINS.find(x => x.n === +n); if (p) { store.set("settled:" + settleKey(p), e.target.checked); updateProgress(); } }
 });
 document.addEventListener("keydown", e => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.id === "qa-text") { e.preventDefault(); return qaSend(); }
@@ -2395,8 +2443,8 @@ addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => {
   }
   if (prefs.get("side") === "collapsed") document.body.classList.add("side-collapsed");
   // #expand (the page check) and #zoom=N (screenshots) pick a level without saving it.
-  const hz = location.hash.match(/zoom=([12])/);
-  if (location.hash.includes("expand")) zoom = "deep"; else if (hz) zoom = hz[1] === "2" ? "deep" : "glance";
+  const flags = hashFlags(location.hash), hz = flags.zoom;
+  if ("expand" in flags) zoom = "deep"; else if (hz === "1" || hz === "2") zoom = hz === "2" ? "deep" : "glance";
   else if (/^#(pin|spot|hunk)=|^#(ch-|route|pins|risks|decisions|evidence|pr|unexplained|noise)/.test(location.hash)) zoom = "deep";
   document.body.dataset.zoom = zoom;
   applyTheme();
@@ -2405,7 +2453,7 @@ addEventListener("resize", () => { clearTimeout(mapT); mapT = setTimeout(() => {
   drawMap();
   await renderDiagrams();
   for (const p of $$(".spot-pane:not([hidden])")) drawIn(p);
-  if (location.hash.includes("expand")) { for (const d of $$("details.code")) { d.open = true; drawIn(d); } for (const p of $$(".spot-pane")) drawIn(p); }
+  if ("expand" in flags) { for (const d of $$("details.code")) { d.open = true; drawIn(d); } for (const p of $$(".spot-pane")) drawIn(p); }
   else if (!(await applyHash())) restorePos();
   onScroll();
   initQA();

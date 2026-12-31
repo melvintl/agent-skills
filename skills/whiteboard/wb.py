@@ -32,6 +32,9 @@ Stdlib only. difftastic (`difft`) is optional but strongly recommended.
 """
 
 import argparse
+import html
+import posixpath
+import unicodedata
 import codecs
 import datetime
 import hashlib
@@ -424,11 +427,13 @@ def cmd_collect(a):
             return p.read_text(errors="replace") if p.is_file() else ""
         return git(repo, "show", f"{rev}:{path}", check=False)
 
-    files_out, hunks_out = [], []
+    files_out, hunks_out, file_keys = [], [], {}
     for f in parse_diff(text):
         path = f["new"] if f["status"] != "deleted" else f["old"]
         old_text = "" if f["status"] == "added" else read(mb, f["old"])
         new_text = "" if f["status"] == "deleted" else read(head, f["new"])
+        if a.worktree and f["status"] != "deleted":
+            file_keys[path] = text_key(new_text)  # render rebuilds this file from the patch and checks it against this
         old_owner = symbol_table(old_text.splitlines())
         new_owner = symbol_table(new_text.splitlines())
         old_defs, new_defs = set(filter(None, old_owner)), set(filter(None, new_owner))
@@ -490,7 +495,7 @@ def cmd_collect(a):
     meta = {
         "repo": str(repo), "repo_name": repo_name(repo), "base": base, "merge_base": mb,
         "head": head_label, "worktree": a.worktree,
-        "head_sha": sha, "snapshot": snap,
+        "head_sha": sha, "snapshot": snap, **({"file_keys": file_keys} if a.worktree else {}),
         "commits": [] if a.worktree else git(repo, "log", "--format=%h %s", f"{mb}..{head}").splitlines(),
         "difftastic": bool(shutil.which("difft")),
         **identity(repo, None if a.worktree else head, getattr(a, "pr", None)),
@@ -532,25 +537,48 @@ def listing_lines(meta, files, hunks, base, mb, head_label):
 
 # --------------------------------------------------------------------- render
 
-FID_RE = re.compile(r"^(F\d+)(?=$|#|:L)")
+# A reference is a file plus an optional tail: `#2`, `#2-5`, `:L10-14`, `:L10@head`.
+REF_TAIL = re.compile(r"(?:#\d+(?:-\d+)?|:L\d+(?:-\d+)?(?:@\w*)?)$")
 
 
-def canonical_refs(spec, files):
-    """Replace a file's short id (F3, from the collect listing) by its path
-    wherever the spec refers to code: `F3`, `F3#2`, `F3:L10-14@head`. Done
-    before anything else reads the spec, so the page and every message use
-    full paths."""
+def repo_path(path, ids=None, root=None):
+    """The one spelling of a file: its path from the repository root, as git
+    lists it. A file id (F3), `./a`, `a//b`, `a/x/../b` and an absolute path
+    inside the repository all become that spelling, so every later check and
+    every excerpt works from the same key. A path that leaves the repository
+    keeps its `..` or leading `/` and is refused where it is used."""
+    if ids and path in ids:
+        return ids[path]
+    if not path or not path.strip():
+        return path
+    clean = posixpath.normpath(path)
+    if root and clean.startswith(str(root).rstrip("/") + "/"):
+        clean = clean[len(str(root).rstrip("/")) + 1:]
+    return clean
+
+
+def outside_repo(path):
+    return path.startswith("/") or path == ".." or path.startswith("../")
+
+
+def canonical_refs(spec, files, root=None):
+    """Rewrite every code reference in the spec to its one spelling (see
+    repo_path): `F3`, `F3#2`, `./src/a.py:L10-14@head`. Done before anything
+    else reads the spec, so no check ever sees the author's spelling."""
     paths = {f.get("fid") or f"F{i + 1}": f["path"] for i, f in enumerate(files)}
 
     def one(ref):
-        m = FID_RE.match(ref) if isinstance(ref, str) else None
-        return paths[m.group(1)] + ref[m.end():] if m and m.group(1) in paths else ref
+        if not isinstance(ref, str):
+            return ref
+        m = REF_TAIL.search(ref)
+        head, tail = (ref[:m.start()], m.group()) if m else (ref, "")
+        return repo_path(head, paths, root) + tail
 
     def many(value):
         return [one(r) for r in value] if isinstance(value, list) else one(value)
 
     def text(value):
-        return re.sub(r"\(#hunk:(F\d+)(?=[#)])", lambda m: "(#hunk:" + paths.get(m.group(1), m.group(1)), value)
+        return re.sub(r"\(#hunk:([^)\s]+)\)", lambda m: "(#hunk:" + one(m.group(1)) + ")", value)
 
     def walk(value):
         if isinstance(value, str):
@@ -602,14 +630,36 @@ def new_side_changes(h):
     return out
 
 
-def touched_lines(ref, by_id, by_file):
-    """For a `@head` ref: the lines in its range that this change added or
-    edited. Such lines are not "unchanged context"."""
-    m = LINES_RE.match(ref)
-    if not m or m["rev"] != "head" or m["path"] not in by_file:
-        return []
-    a = int(m["a"]); b = int(m["b"] or a)
-    return ranges([n for hid in by_file[m["path"]] for n in new_side_changes(by_id[hid]) if a <= n <= b])
+class RefError(ValueError):
+    """A line reference that cannot be shown; the message says why and what to write."""
+
+
+def touched_lines(path, a, b, by_id, by_file):
+    """The lines of path within a..b (new-file numbers) that this change added
+    or edited. Such lines are not "unchanged context"."""
+    return ranges([n for hid in by_file.get(path, ()) for n in new_side_changes(by_id[hid]) if a <= n <= b])
+
+
+def text_key(text):
+    """A file's text as compared between collect and render: line endings apart."""
+    return hashlib.sha1(text.rstrip("\n").encode("utf-8", "replace")).hexdigest()
+
+
+def patched_text(base_text, hunks):
+    """The new file, rebuilt from the base file and the collected hunks. An
+    uncommitted page shows its context from this, never from the disk at
+    render time, which may have moved on since collect."""
+    old, out, at = base_text.split("\n"), [], 0
+    if old and old[-1] == "":
+        old.pop()
+    for h in sorted((h for h in hunks if h.get("type") != "metadata"), key=lambda h: (h["old_start"], h["new_start"])):
+        lines = [l for l in (h.get("patch") or "").split("\n") if l[:1] in (" ", "+", "-")]
+        takes = sum(1 for l in lines if l[:1] in " -")
+        start = h["old_start"] - 1 if takes else h["old_start"]  # a pure insertion is numbered by the line before it
+        out += old[at:start]
+        out += [l[1:] for l in lines if l[:1] in " +"]
+        at = start + takes
+    return "\n".join(out + old[at:])
 
 
 def nearest_changed(ref, by_id, by_file):
@@ -707,35 +757,63 @@ def slice_lines(ref, by_id, by_file):
     return excerpts or None
 
 
-def slice_context(ref, meta, cache):
+def context_text(rev, path, meta, by_id, by_file, cache):
+    """A file as the page's snapshot has it: at the merge base, or at the head.
+    Always from git objects and the collected patch; nothing is read from the
+    working tree, so a page never mixes in an edit made after collect."""
+    if (rev, path) in cache:
+        return cache[rev, path]
+    repo, mb = meta.get("repo") or ".", meta.get("merge_base")
+    show = lambda sha, name: git(repo, "show", f"{sha}:{name}", check=False) if sha else ""
+    if rev == "base" or not meta.get("worktree"):
+        text = show(mb if rev == "base" else meta.get("head_sha"), path)
+    elif path not in by_file:
+        text = show(mb, path)  # the collected patch does not touch it: the base commit has it as it was collected
+    else:
+        hunks = [by_id[i] for i in by_file[path]]
+        text = patched_text(show(mb, hunks[0].get("old_path") or path), hunks)
+        if text_key(text) != (meta.get("file_keys") or {}).get(path):
+            raise RefError("cannot be rebuilt from this folder's collected patch (it was collected by an older "
+                           "wb.py, or the file is not plain text); run collect again, into a new folder if the "
+                           "code has changed")
+    cache[rev, path] = text
+    return text
+
+
+def slice_context(ref, meta, cache, by_id=None, by_file=None):
     """`path:L18-24@head` or `@base` -> one excerpt of lines as they stand at
-    that revision, changed or not: the unchanged code a claim depends on (a
-    caller, a swallowed error), or the old behaviour a pin is about. Read from
-    git, never from the spec. None if the file or the lines are not there."""
+    that revision of the snapshot: the unchanged code a claim depends on (a
+    caller, a swallowed error), or the old behaviour a pin is about. Raises
+    RefError when the lines cannot be shown as that: a path outside the
+    repository or not in its one spelling, lines that are not there, and for
+    @head any line this change added or edited."""
+    by_id, by_file = by_id or {}, by_file or {}
     m = LINES_RE.match(ref)
     if not m or not m["rev"]:
-        return None
+        raise RefError("is not a line reference with @head or @base")
     path, rev = m["path"], m["rev"]
     a = int(m["a"]); b = int(m["b"] or a)
-    if a < 1 or b < a or b - a + 1 > CONTEXT_MAX:
-        return None
-    if (rev, path) not in cache:
-        repo = meta.get("repo") or "."
-        if rev == "head" and meta.get("worktree"):
-            f = Path(repo) / path
-            cache[rev, path] = f.read_text(errors="replace") if f.is_file() else ""
-        else:
-            sha = meta.get("head_sha") if rev == "head" else meta.get("merge_base")
-            cache[rev, path] = git(repo, "show", f"{sha}:{path}", check=False) if sha else ""
-    lines = cache[rev, path].splitlines()
+    if outside_repo(path) or repo_path(path) != path:
+        raise RefError("is not a file inside this repository, named by its path from the repository root")
+    if a < 1 or b < a:
+        raise RefError("has a line range that runs backwards or starts before line 1")
+    if b - a + 1 > CONTEXT_MAX:
+        raise RefError(f"asks for {b - a + 1} lines of context (max {CONTEXT_MAX}); show the few lines the claim depends on")
+    if rev == "head":
+        hit = touched_lines(path, a, b, by_id, by_file)
+        if hit:
+            raise RefError(f"is shown as unchanged context, but this change adds or edits {ranges_text(hit)} of it; "
+                           "drop @head so the lines show as the change they are")
+    lines = context_text(rev, path, meta, by_id, by_file, cache).splitlines()
     if b > len(lines):
-        return None
+        raise RefError("names no lines at that revision (the file is missing there, or shorter than the range)")
     kept = lines[a - 1:b]
     indents = [re.match(r"[ \t]*", l).group() for l in kept if l.strip()]
     cut = len(os.path.commonprefix(indents)) if indents else 0
     return [{
         "file": path, "old_path": path, "new_path": path, "symbols": [], "noise": False,
         "id": f"{path}:L{a}-{b}@{rev}", "of": None, "ref": ref, "dedent": cut, "context": rev,
+        "rev": (meta.get("merge_base") if rev == "base" else meta.get("head_sha")) or "",
         "lines": f"L{a}" + (f"-{b}" if b > a else ""),
         "header": f"@@ -{a},{len(kept)} +{a},{len(kept)} @@",
         "old_start": a, "new_start": a, "added": 0, "removed": 0,
@@ -797,6 +875,7 @@ EVIDENCE_GROUPS = {"run": "Run for this review", "reused": "Earlier result on th
                    "inspection": "Read, not run", "not run": "Not run"}
 BULK_BASIS = ("mechanical", "reference", "sampled")
 TABLE_ROWS, TABLE_COLS = 8, 6
+NOTE_LIMIT = 75  # a node note is behind a click: over its 50-word budget is a warning, over this an error
 SHINGLE = 6  # this many words in a row, found in two fields, is a restated fact
 VERDICTS = ("ready to merge", "changes needed", "insufficient evidence")
 PIN_KINDS = ("blocker", "risk", "question", "decision")
@@ -879,8 +958,9 @@ def visible_fields(spec):
             yield "30s", f"{where} pin {i + 1} text", "top pin text", p.get("text")
             yield "30s", f"{where} pin {i + 1} do", "top pin do", p.get("do")
     evidence = [e for e in verdict.get("evidence") or [] if isinstance(e, dict)]
-    named = lambda e: e.get("kind") != "inspection" and e.get("status") in ("failed", "blocked", "skipped")
-    for i, e in enumerate(evidence):  # a check that did not pass is named on the first screen
+    first = {id(e) for e in named_gaps(evidence)}
+    named = lambda e: id(e) in first
+    for i, e in enumerate(evidence):  # the checks that did not pass and are named on the first screen
         if named(e):
             yield "30s", f"evidence {i + 1} label", "evidence label", e.get("label")
     yield "deep", "verdict.because", "verdict.because", verdict.get("because")
@@ -912,6 +992,19 @@ def visible_fields(spec):
             yield "deep", f"{where} pin {i + 1} label", "pin label", p.get("label")
             yield "deep", f"{where} pin {i + 1} text", "pin text", p.get("text")
             yield "deep", f"{where} pin {i + 1} do", "pin do", p.get("do")
+
+
+NAMED_GAPS = 2  # checks that did not pass, named on the first screen; more are counted by status
+
+
+def named_gaps(evidence):
+    """The checks that did not pass which the first screen names: failures
+    first, then blocked, then skipped. Any others are counted beside them and
+    listed one click away, so ten skipped checks cannot push the picture off
+    the screen."""
+    gaps = [e for e in evidence if isinstance(e, dict) and e.get("kind") != "inspection"
+            and e.get("status") in ("failed", "blocked", "skipped")]
+    return sorted(gaps, key=lambda e: ("failed", "blocked", "skipped").index(e["status"]))[:NAMED_GAPS]
 
 
 def plain_language_report(spec):
@@ -956,10 +1049,10 @@ def shingles(text):
     return {" ".join(tokens[i:i + SHINGLE]) for i in range(len(tokens) - SHINGLE + 1)}
 
 
-def repetition_errors(spec):
+def repetition_errors(spec, warnings=None):
     """Each fact is written once. Deep adds to the 30-second view; a pin, note
     or caption that restates another field is refused."""
-    seen, errors = {}, []
+    seen, errors, warnings = {}, [], [] if warnings is None else warnings
     for tier, where, _, text in visible_fields(spec):
         if not isinstance(text, str):
             continue
@@ -969,31 +1062,34 @@ def repetition_errors(spec):
             first_tier, first = seen[clash]
             hint = ("Deep adds to the 30-second view and never restates it"
                     if first_tier != tier else "say it once, where it belongs")
-            errors.append(f"repeat: {where} restates {first} (\"{clash} …\"); {hint}")
+            # The verdict's reason may need a pin's condition to be true on its own: that pair is the author's call.
+            soft = "verdict.because" in (where, first) and " pin " in where + first
+            (warnings if soft else errors).append(f"repeat: {where} restates {first} (\"{clash} …\"); {hint}")
         for s in own:
             seen.setdefault(s, (tier, where))
     return errors
 
 
 def top_pin_errors(spec):
-    """The 30-second view shows 1-2 top pins on the architecture picture, and
-    nothing hidden behind Deep may outrank them."""
+    """The 30-second view shows 1-2 top pins on the After picture, the only
+    one it draws, and no pin left for Deep is more severe than one it shows.
+    Ties stay in Deep at their true severity; the strip counts them by level."""
     pins = [(where, p) for where, d in spec_diagrams(spec) for p in d.get("pins") or [] if isinstance(p, dict)]
     errors = [f"{where}: \"top\" must be true or absent" for where, p in pins if p.get("top") not in (None, True)]
     top = [(where, p) for where, p in pins if p.get("top") is True]
     if len(top) > MAX_TOP_PINS:
         errors.append(f"{len(top)} top pins; the 30-second view shows at most {MAX_TOP_PINS}")
     for where, p in top:
-        if not where.startswith("architecture."):
-            errors.append(f"{where}: top pin {p.get('label')!r} must sit on the architecture picture, "
-                          "the only diagram shown at 30 seconds; add a node for it there")
+        if where != "architecture.after":
+            errors.append(f"{where}: top pin {p.get('label')!r} must sit on architecture.after, "
+                          "the only picture shown at 30 seconds; add a node for it there")
     if pins and not top:
         errors.append("mark the 1-2 pins that matter most \"top\": true; they are the 30-second view's only pins")
     elif top:
-        worst = min(pin_rank(p) for _, p in top)
+        _, weakest = max(top, key=lambda t: pin_rank(t[1]))
         for where, p in pins:
-            if p.get("top") is not True and pin_rank(p) < worst:
-                errors.append(f"{where}: pin {p.get('label')!r} outranks every top pin; "
+            if p.get("top") is not True and pin_rank(p) < pin_rank(weakest):
+                errors.append(f"{where}: pin {p.get('label')!r} is more severe than top pin {weakest.get('label')!r}; "
                               "the 30-second view must show the most severe pins")
     return errors
 
@@ -1017,22 +1113,42 @@ def action_words(text):
     return out
 
 
-def action_errors(spec):
-    """One action is one stop on the review route. Two pins that ask for the
-    same step (same verb, mostly the same words) make the reader do it twice
-    and make every count of the work disagree."""
+def action_key(p):
+    """What makes two actions the same stop: the same words, markup and case
+    apart, in the same phase. The page keys a stop's tick by it too."""
+    return (p.get("when") or WHEN[0], " ".join(re.findall(r"[a-z0-9']+", p["do"].lower())))
+
+
+def action_pairs(spec):
+    """(where, pin, earlier pin, identical) for each pin whose action repeats
+    an earlier one. Identical actions are one stop written twice. Actions that
+    only share a verb and most words may be two real steps (staging and
+    production), so those are for the author to judge."""
     acts = [(where, p, action_words(p["do"])) for where, d in spec_diagrams(spec)
             for p in d.get("pins") or [] if isinstance(p, dict) and is_text(p.get("do"))]
-    errors = []
     for i, (where, p, a) in enumerate(acts):
         for _, q, b in acts[:i]:
             shared = set(a) & set(b)
-            if a and b and a[0] == b[0] and len(shared) >= max(2, -(-3 * min(len(set(a)), len(set(b))) // 5)):
-                errors.append(f"{where}: pin {p.get('label')!r} repeats the action of pin {q.get('label')!r} "
-                              f"(\"{p['do']}\" / \"{q['do']}\"); several findings can support one action: keep "
-                              "the action on one pin and drop this \"do\", or fold this pin into the other's lines")
+            if action_key(p) == action_key(q):
+                yield where, p, q, True
                 break
-    return errors
+            if a and b and a[0] == b[0] and len(shared) >= max(2, -(-3 * min(len(set(a)), len(set(b))) // 5)):
+                yield where, p, q, False
+                break
+
+
+def action_errors(spec):
+    """One action is one stop on the review route: the same action on two pins
+    makes the reader do it twice and every count of the work disagree."""
+    return [f"{where}: pin {p.get('label')!r} repeats the action of pin {q.get('label')!r} (\"{p['do']}\"); "
+            "several findings can support one action: keep it on one pin and drop this \"do\""
+            for where, p, q, same in action_pairs(spec) if same]
+
+
+def action_warnings(spec):
+    return [f"actions: pin {p.get('label')!r} (\"{p['do']}\") reads like pin {q.get('label')!r} (\"{q['do']}\"). "
+            "If they are one step, keep the action on one pin; two real steps stay as they are"
+            for _, p, q, same in action_pairs(spec) if not same]
 
 
 def review_route(pins):
@@ -1040,8 +1156,10 @@ def review_route(pins):
     the reader's work: judgments first (most severe first), then rollout
     steps. The page's strip, next step, route and progress and the PR
     description's action sections are all this list."""
+    after = lambda p: p.get("when") == "after merge"
+    # Judgments by severity; rollout steps in the order the spec lists them, since one may depend on another.
     return sorted((p for p in pins if p.get("do")),
-                  key=lambda p: (p.get("when") == "after merge", pin_rank(p), p.get("n", 0)))
+                  key=lambda p: (after(p), p.get("order", 0) if after(p) else pin_rank(p), p.get("n", 0)))
 
 
 def pin_rank(p):
@@ -1085,6 +1203,8 @@ def diagram_errors(where, d):
                 errors.append(f"{at}: {key} must be non-empty text")
         if "do" in p and not is_text(p["do"]):
             errors.append(f"{at}: do must be non-empty text: what the reader does, starting with a verb")
+        if "see" in p and not (is_text(p["see"]) and "/" in p["see"]):
+            errors.append(f"{at}: see names the key spot that proves or limits this pin, as \"<chapter id>/<node or row label>\"")
         if "when" in p and (p["when"] not in WHEN or "do" not in p):
             errors.append(f"{at}: when must be one of {', '.join(WHEN)}, and goes with a \"do\"")
         if p.get("top") is True and not is_text(p.get("do")):
@@ -1148,8 +1268,9 @@ def spec_errors(spec):
     broken = any(not e.startswith("budget:") for e in errors)
     try:  # a field over its budget is reported even beside a structural error
         for tier, where, key, text in visible_fields(spec):
-            if isinstance(text, str) and words(text) > BUDGET[key]:
-                errors.append(f"budget: {where} has {words(text)} words (max {BUDGET[key]}"
+            limit = NOTE_LIMIT if key == "node note" else BUDGET[key]
+            if isinstance(text, str) and words(text) > limit:
+                errors.append(f"budget: {where} has {words(text)} words (max {limit}"
                               f"{' at 30s' if tier == '30s' else ''}); cut it, or move detail into a node note")
     except (AttributeError, TypeError, KeyError):
         pass  # too malformed to walk: the structural errors above say why
@@ -1162,12 +1283,60 @@ def spec_errors(spec):
     return errors + top_pin_errors(spec) + action_errors(spec) + repetition_errors(spec)
 
 
-# A verification heading in any markdown form: "## Verification", a Setext heading
-# (the word underlined with = or -), or the word alone in bold on its own line.
-VERIFICATION_HEADING = re.compile(
-    r"^[ \t]{0,3}(?:#+[ \t]*(?:\*\*|__)?(?:Verification|Verified|Not verified|Test plan|Checks run|Tests run)\b"
-    r"|(?:Verification|Verified|Not verified|Test plan|Checks run|Tests run)\b[^\n]*\n[ \t]{0,3}(?:=+|-+)[ \t]*$"
-    r"|(?:\*\*|__)(?:Verification|Verified|Not verified|Test plan|Checks run|Tests run)(?![A-Za-z])[^\n]*(?:\*\*|__)[ \t]*:?[ \t]*$)", re.M | re.I)
+# render writes the verification section itself. These are the names such a
+# section goes by, compared with a line's plain text (see md_lines), never with its markup.
+VERIFICATION_NAMES = ("verification", "verified", "not verified", "test plan", "testing", "tested", "tests run",
+                      "checks run", "test results", "verification steps", "verification results", "how tested",
+                      "how this was tested", "qa")
+INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u2060\ufeff]")
+
+
+def md_lines(text):
+    """(plain text, is a heading) for each line of markdown: the words a
+    reader sees once the markup is rendered. Headings are ATX (#), Setext
+    (underlined) and HTML (<h2>); emphasis, code marks, links, entities,
+    escapes, quote and list markers and invisible characters are removed, so
+    one piece of text has one form however it was written."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for i, raw in enumerate(lines):
+        line = INVISIBLE.sub("", unicodedata.normalize("NFKC", html.unescape(raw)))
+        line = re.sub(r"^(?:[ \t]*(?:>|[-+*][ \t]+|\d+[.)][ \t]+))*[ \t]*", "", line)  # quote and list markers
+        under = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        heading = bool(re.match(r"#{1,6}(?:[ \t]|$)|<h[1-6]\b", line, re.I)
+                       or (line.strip() and re.fullmatch(r"=+|-+", under)))
+        line = re.sub(r"^#{1,6}[ \t]*|[ \t]*#*[ \t]*$", "", line)
+        line = re.sub(r"<[^>]*>", "", line)
+        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"\\(.)", r"\1", line)
+        yield " ".join(re.sub(r"[*_~`]+", "", line).split()), heading
+
+
+def verification_line(text):
+    """The first line of a PR body that opens a verification section of the
+    author's own: one of VERIFICATION_NAMES standing as a heading or a label
+    (alone on its line, or followed by a colon, dash or bracket)."""
+    for plain, heading in md_lines(text):
+        low = plain.lower().rstrip(" .")
+        name = next((n for n in sorted(VERIFICATION_NAMES, key=len, reverse=True)
+                     if low == n or (low.startswith(n) and not low[len(n)].isalnum())), None)
+        if name is None:
+            continue
+        rest = low[len(name):].strip()
+        if not rest or rest[0] in ":-–—(/|":
+            return plain
+    return None
+
+
+def inline(text):
+    """Author text placed inside one markdown line: on one line."""
+    return " ".join(str(text).split())
+
+
+def code_span(text):
+    """An inline code span that shows text exactly, whatever backticks it holds."""
+    ticks = "`" * (max(map(len, re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text[:1] == "`" or text[-1:] == "`" else ""
+    return f"{ticks}{pad}{text}{pad}{ticks}"
 
 
 def structure_errors(spec):
@@ -1217,6 +1386,11 @@ def structure_errors(spec):
             if kind == "inspection" and "status" in e:
                 errors.append(f"{at}: an inspection is a reading, not a check that passed or failed: leave out "
                               "\"status\". Its result says what the code does; a problem it found is a pin")
+            if kind in ("run", "ci") and re.search(r"[\x00-\x1f\x7f\u2028\u2029]", e["command"]):
+                errors.append(f"{at}: command is one command on one line, ready to paste; this one has a line break "
+                              "or control character. Give each command its own evidence row")
+            elif kind in ("run", "ci") and e["command"] != e["command"].strip():
+                errors.append(f"{at}: command starts or ends with a space; give the raw command")
             if kind in ("run", "ci") and "`" in e["command"]:
                 errors.append(f"{at}: command is the raw command, ready to paste: no backticks or notes inside it. "
                               "Say the revision and directory once in verdict.scope, the rest in result")
@@ -1276,8 +1450,9 @@ def structure_errors(spec):
         if is_text(ch.get("caption")) and sentences(ch["caption"]) > CAPTION_SENTENCES:
             errors.append(f"{at}: caption has {sentences(ch['caption'])} sentences; "
                           f"keep {CAPTION_SENTENCES} and move the rest into node notes")
-    if is_text(spec.get("pr_description")) and VERIFICATION_HEADING.search(spec["pr_description"]):
-        errors.append("pr_description: leave out the verification section; render writes it from "
+    own = verification_line(spec["pr_description"]) if is_text(spec.get("pr_description")) else None
+    if own is not None:
+        errors.append(f"pr_description: leave out the verification section ({own!r}); render writes it from "
                       "verdict.evidence and verdict.unverified, so the two cannot disagree")
     return errors
 
@@ -1295,10 +1470,37 @@ def collect_pins(spec):
             if not p.get("hunks") and links.get(p["node"].strip().lower()):
                 p["hunks"] = [links[p["node"].strip().lower()]]
             pins.append(p)
+    for i, p in enumerate(pins):
+        p["order"] = i  # as the spec lists them
     pins.sort(key=lambda p: not p["top"])  # stable: page order within each tier
     for i, p in enumerate(pins):
         p["n"] = i + 1
     return pins
+
+
+def link_proof(spec, pins):
+    """A pin's "see" points at the key spot, in a chapter, that proves or
+    limits it. The spot then shows the pin's number as a way back, so a reader
+    who starts in that chapter finds the warning and its action. Returns the
+    errors for targets that do not exist."""
+    errors = []
+    chapters = {ch["id"]: ch for ch in spec["chapters"]}
+    for p in pins:
+        if "see" not in p:
+            continue
+        cid, _, node = p["see"].partition("/")
+        ch = chapters.get(cid.strip())
+        spots = ch["diagram"].get("spots", []) if ch else []
+        spot = next((s for s in spots if s["node"].strip().lower() == node.strip().lower()), None)
+        if spot is None:
+            have = ", ".join(repr(s["node"]) for s in spots) or "none"
+            errors.append(f"pin {p['label']!r}: see {p['see']!r} is not a key spot" + (
+                f" of chapter {cid!r} (nodes with code there: {have})" if ch else
+                f"; no chapter has the id {cid!r} (ids: {', '.join(map(repr, chapters))})"))
+            continue
+        p["see"] = {"dock": f"ch-{ch['id']}", "node": spot["node"], "chapter": ch["title"]}
+        spot.setdefault("refs", []).append(p["n"])
+    return errors
 
 
 def diagram_spots(d):
@@ -1362,6 +1564,15 @@ def verdict_errors(spec, pins, unexplained):
     if call == "changes needed" and not blockers:
         return ["changes needed requires a blocker pin; use insufficient evidence for uncertainty"]
     return []
+
+
+def spec_warnings(spec):
+    """What render says without refusing: the author's call, made knowingly."""
+    out = [f"words: {where} has {words(text)} words (aim for {BUDGET[key]}; over {NOTE_LIMIT} is refused)"
+           for _, where, key, text in visible_fields(spec)
+           if key == "node note" and isinstance(text, str) and BUDGET[key] < words(text) <= NOTE_LIMIT]
+    repetition_errors(spec, out)
+    return out + action_warnings(spec)
 
 
 # Roles for the change map. Order matters: a lockfile under docs/ is bulk,
@@ -1478,7 +1689,7 @@ def cmd_render(a):
         print("wb: spec errors (fix these and re-run render):", *errors, sep="\n  ", file=sys.stderr)
         sys.exit(1)
 
-    spec = canonical_refs(spec, data["files"])
+    spec = canonical_refs(spec, data["files"], data["meta"].get("repo"))
     browser = find_browser(getattr(a, "browser", None)) if a.check or a.shot else None
     if (a.check or a.shot) and not browser:
         print(NO_BROWSER)
@@ -1531,19 +1742,19 @@ def cmd_render(a):
             errors.append(f"roles: {path!r} is not a file in this diff")
     context_cache = {}
 
+    why = {}
+
     def excerpt(ref):
-        if LINES_RE.match(ref)["rev"] and touched_lines(ref, by_id, by_file):
-            return None
-        return slice_context(ref, data["meta"], context_cache) if LINES_RE.match(ref)["rev"] else slice_lines(ref, by_id, by_file)
+        if not LINES_RE.match(ref)["rev"]:
+            return slice_lines(ref, by_id, by_file)
+        try:
+            return slice_context(ref, data["meta"], context_cache, by_id, by_file)
+        except RefError as e:
+            why[ref] = str(e)
 
     def no_lines(where, ref):
-        hit = touched_lines(ref, by_id, by_file)
-        if hit:
-            return (f"{where}: {ref!r} is shown as unchanged context, but this change adds or edits {ranges_text(hit)} "
-                    f"of it; drop @head so the lines show as the change they are")
-        if LINES_RE.match(ref)["rev"]:
-            return (f"{where}: {ref!r} names no lines at that revision (the file or lines are missing, "
-                    f"or the range is over {CONTEXT_MAX} lines)")
+        if ref in why:
+            return f"{where}: {ref!r} {why[ref]}"
         return (f"{where}: {ref!r} names no changed line in this diff (line refs use new-file numbers and must "
                 "include a + or - line; for unchanged code a claim depends on, add @head or @base)"
                 + nearest_changed(ref, by_id, by_file))
@@ -1610,6 +1821,7 @@ def cmd_render(a):
     pins = collect_pins(spec)
     for _, d in spec_diagrams(spec):
         d["spots"] = diagram_spots(d)
+    errors.extend(link_proof(spec, pins))
     errors.extend(verdict_errors(spec, pins, unexplained))
     if errors:
         fail(errors)
@@ -1617,8 +1829,9 @@ def cmd_render(a):
     counts = word_count(spec)
     coverage = {k: sum(1 for h in data["hunks"] if depth.get(h["id"]) == k) for k in ("read", *reversed(BULK_BASIS))}
     coverage.update(total=len(data["hunks"]), noise=len(noise), unexplained=len(unexplained))
+    first = {id(e) for e in named_gaps(spec["verdict"]["evidence"])}
     for e in spec["verdict"]["evidence"]:
-        e["group"] = evidence_group(e)
+        e["group"], e["named"] = evidence_group(e), id(e) in first
     if spec.get("pr_description"):
         spec["pr_description"] = pr_description(spec, pins, data["meta"])
     page = {"meta": data["meta"], "files": data["files"], "hunks": by_id, "spec": spec,
@@ -1649,6 +1862,8 @@ def cmd_render(a):
         if n > CHAPTER_WORDS:
             print(f"words: chapter {cid!r} shows {n} words (aim for {CHAPTER_WORDS} or fewer per chapter); "
                   "turn sentences into nodes, rows or notes")
+    for line in spec_warnings(spec):
+        print(line)
     for where, n, count in plain_language_report(spec):
         print(f"plain language: {where} has {n} code terms per 100 words (aim for 5 or fewer; "
               f"say it in everyday words and let the node link reach the code)")
@@ -1730,22 +1945,22 @@ def pr_description(spec, pins, meta=None):
                         ("after merge", "Rollout" if merged else "After merging")):
         rows = [p for p in route if p.get("when", "before merge") == when]
         if rows:
-            out.append(f"## {title}\n\n" + "\n".join(f"- **{p['do'].rstrip('.')}.** {p['text']}" for p in rows))
+            out.append(f"## {title}\n\n" + "\n".join(f"- **{inline(p['do']).rstrip('.')}.** {inline(p['text'])}" for p in rows))
     verdict, parts = spec["verdict"], ["## Verification"]
     if verdict.get("scope"):
-        parts.append(verdict["scope"])
+        parts.append(inline(verdict["scope"]))
     for group, title in EVIDENCE_GROUPS.items():
         rows = [e for e in verdict["evidence"] if evidence_group(e) == group]
         if not rows:
             continue
         lines = [f"**{title}**", ""]
         for e in rows:
-            what = f"`{e['command']}`" if e.get("kind", "run") in ("run", "ci") else e["command"].rstrip(".") + "."
+            what = code_span(e["command"]) if e.get("kind", "run") in ("run", "ci") else inline(e["command"]).rstrip(".") + "."
             head = "" if group == "inspection" else f"{e['status']}: "
             sep = ":" if what.endswith("`") else ""
-            lines.append(f"- {head}{what}{sep} {e['result']}" + (f" ({e['reused']})" if e.get("reused") else ""))
+            lines.append(f"- {head}{what}{sep} {inline(e['result'])}" + (f" ({inline(e['reused'])})" if e.get("reused") else ""))
         parts.append("\n".join(lines))
-    parts.append(f"**Not verified:** {verdict['unverified']}")
+    parts.append(f"**Not verified:** {inline(verdict['unverified'])}")
     return "\n\n".join(out + parts) + "\n"
 
 
@@ -1787,6 +2002,12 @@ def check_page(out, shot, browser=None, chapters=()):
                 "--virtual-time-budget=25000", "--hide-scrollbars"]
         deep = page_status(base, page + "#expand")        # every diagram, every code card
         glance = page_status(base, page + "#zoom=1")      # the first screen as it opens
+        errors = None
+        if deep and glance:
+            errors = list(deep["errors"]) + [e for e in glance["errors"] if e not in deep["errors"]]
+            if glance.get("height", 0) > SCREEN[1] + 2:
+                errors.append(f"the 30-second view is {glance['height']} px tall on a {SCREEN[1]} px screen; "
+                              "shorten the tagline or the top pins, or simplify the picture")
         plain = page_status(base, page + "#zoom=2") if shot and deep else None
         if shot:
             height = min(max((plain or {}).get("height") or 7000, SCREEN[1]), MAX_SHOT)
@@ -1796,19 +2017,18 @@ def check_page(out, shot, browser=None, chapters=()):
                                        page + frag], capture_output=True, text=True, timeout=180)
                 print(f"screenshot: {out / name}")
             # One screen per chapter, so each can be read at desk scale without cutting up the long image.
-            for cid in chapters:
+            # Taken once the check passes: while it fails, the errors below are what to fix first.
+            for cid in () if errors or errors is None else chapters:
                 name = f"screenshot-ch-{slug(cid)}.png"
                 subprocess.run(base + [f"--window-size={SCREEN[0]},{SCREEN[1]}", f"--screenshot={out / name}",
                                        page + f"#ch-{urllib.parse.quote(cid)}&zoom=2&shot"], capture_output=True, text=True, timeout=180)
-            if chapters:
+            if chapters and not errors and errors is not None:
                 print(f"screenshot: {out}/screenshot-ch-<id>.png, one per chapter ({len(chapters)})")
-    if not deep or not glance:
+            elif chapters:
+                print("screenshot: chapter shots wait until the check passes")
+    if errors is None:
         print("check: page did not finish rendering (CDN unreachable or script error)")
         return True
-    errors = list(deep["errors"]) + [e for e in glance["errors"] if e not in deep["errors"]]
-    if glance.get("height", 0) > SCREEN[1] + 2:
-        errors.append(f"the 30-second view is {glance['height']} px tall on a {SCREEN[1]} px screen; "
-                      "shorten the tagline or the top pins, or simplify the picture")
     sizes = sorted({round(l["px"], 1) for st in (glance, deep) for l in st.get("labels", [])})
     print(f"check: {deep['diagrams']} diagram(s) rendered, {len(errors)} error(s)"
           + (f"; diagram labels {sizes[0]}-{sizes[-1]} px" if sizes else ""))
