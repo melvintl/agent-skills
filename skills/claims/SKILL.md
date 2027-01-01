@@ -58,6 +58,10 @@ Say which level you picked, in one line, when you dispatch.
   alters a rule much other code relies on (pricing, ordering, persistence,
   concurrency, data repair), when it spans many files, or when the user
   asks: its V claims catch a fix proven only on the case it was tested on.
+- **Not yet.** When the work is exploratory (a design, a UI variation, a
+  prototype whose value is undecided), show the user the result first and
+  spawn no reviewer until they say keep. Once they do, pick Light or Strict
+  as usual.
 
 ## Dispatch
 
